@@ -1,0 +1,467 @@
+//! Procedural macro `#[collection(...)]` for Loam CRDT **Document**s.
+
+use proc_macro::TokenStream;
+use proc_macro_crate::{FoundCrate, crate_name};
+use proc_macro2::Span;
+use quote::quote;
+use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
+use syn::{
+    Data, DeriveInput, Fields, GenericArgument, Ident, LitBool, LitStr, PathArguments, Token, Type,
+    parse_macro_input,
+};
+
+/// Declares a Loam **Document** **Collection** projected onto a SQL **Present Table**
+/// (`replicated = true` by default).
+///
+/// Loam manages the primary key automatically in column `_id` so domain structs contain only
+/// domain fields. Pass `replicated = false` to persist **Document**s locally in SQLite without
+/// emitting CRDT **EventBlock**s or **Sync MST** entries.
+///
+/// # Macro Arguments
+/// - `"collection_name"` (or `name = "..."` / `collection = "..."`) — sets the **Collection**
+///   name; defaults to the lowercase struct name.
+/// - `replicated = false` — marks the **Collection** local-only (`true` by default).
+/// - `index("idx_name", "field1", "field2")` — adds a non-unique secondary B-tree index.
+///
+/// # Field Attributes
+/// - `#[loam(index)]` — creates a single-field non-unique index `idx_<collection>_<field>`.
+///
+/// # Examples
+///
+/// ```ignore
+/// use loam::collection;
+///
+/// #[collection("projects")]
+/// #[derive(Debug, Clone, PartialEq)]
+/// struct Project {
+///     #[loam(index)]
+///     code: String,
+///     name: String,
+/// }
+///
+/// #[collection("ui_drafts", replicated = false)]
+/// #[derive(Debug, Clone, PartialEq)]
+/// struct UiDraft {
+///     body: String,
+/// }
+/// ```
+///
+/// Secondary `UNIQUE`, `FOREIGN KEY`, and reserved `_id` fields fail at compile time:
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_unique")]
+/// struct BadUnique {
+///     #[loam(unique)]
+///     email: String,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_fk")]
+/// struct BadFk {
+///     #[loam(foreign_key = "users._id")]
+///     user_id: String,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_reserved_id")]
+/// struct BadReservedId {
+///     _id: String,
+///     name: String,
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn collection(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(attr as CollectionAttrArgs);
+    let mut ast = parse_macro_input!(item as DeriveInput);
+    match expand_collection_attr(args, &mut ast) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+#[derive(Default)]
+struct CollectionAttrArgs {
+    name: Option<String>,
+    replicated: Option<bool>,
+    indexes: Vec<(String, Vec<String>)>,
+}
+
+impl Parse for CollectionAttrArgs {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut out = Self::default();
+        let mut first = true;
+        while !input.is_empty() {
+            if !first {
+                input.parse::<Token![,]>()?;
+                if input.is_empty() {
+                    break;
+                }
+            }
+            first = false;
+
+            if input.peek(LitStr) {
+                let s: LitStr = input.parse()?;
+                if out.name.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        s,
+                        "duplicate collection name in #[collection(...)]",
+                    ));
+                }
+                out.name = Some(s.value());
+                continue;
+            }
+
+            let key: Ident = input.parse()?;
+            if key == "name" || key == "collection" {
+                input.parse::<Token![=]>()?;
+                let s: LitStr = input.parse()?;
+                out.name = Some(s.value());
+            } else if key == "replicated" {
+                input.parse::<Token![=]>()?;
+                let b: LitBool = input.parse()?;
+                out.replicated = Some(b.value());
+            } else if key == "index" {
+                let content;
+                syn::parenthesized!(content in input);
+                out.indexes.push(parse_index_args(&content)?);
+            } else {
+                return Err(syn::Error::new_spanned(
+                    key,
+                    "unsupported argument in #[collection(...)]; expected \"name\", replicated = bool, or index(...)",
+                ));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn parse_index_args(content: ParseStream<'_>) -> syn::Result<(String, Vec<String>)> {
+    let args: Punctuated<LitStr, Token![,]> =
+        content.parse_terminated(|input| input.parse::<LitStr>(), Token![,])?;
+    let mut iter = args.into_iter();
+    let Some(idx_name) = iter.next() else {
+        return Err(content.error("index(\"name\", \"field\", ...) requires an index name"));
+    };
+    let fields: Vec<String> = iter.map(|s| s.value()).collect();
+    if fields.is_empty() {
+        return Err(content.error("index(...) requires at least one field name"));
+    }
+    Ok((idx_name.value(), fields))
+}
+
+fn expand_collection_attr(
+    args: CollectionAttrArgs,
+    ast: &mut DeriveInput,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let impl_tokens = impl_document(ast, args)?;
+    if let Data::Struct(data_struct) = &mut ast.data
+        && let Fields::Named(fields_named) = &mut data_struct.fields
+    {
+        for field in &mut fields_named.named {
+            field.attrs.retain(|attr| !attr.path().is_ident("loam"));
+        }
+    }
+    Ok(quote! {
+        #ast
+        #impl_tokens
+    })
+}
+
+fn resolve_runtime_crate() -> proc_macro2::TokenStream {
+    match crate_name("loam") {
+        Ok(FoundCrate::Itself) => quote!(::loam),
+        Ok(FoundCrate::Name(name)) => {
+            let ident = Ident::new(&name, Span::call_site());
+            quote!(::#ident)
+        }
+        Err(_) => match crate_name("loam-db") {
+            Ok(FoundCrate::Itself) => quote!(crate),
+            Ok(FoundCrate::Name(name)) => {
+                let ident = Ident::new(&name, Span::call_site());
+                quote!(::#ident)
+            }
+            Err(_) => quote!(::loam),
+        },
+    }
+}
+
+fn impl_document(
+    ast: &DeriveInput,
+    args: CollectionAttrArgs,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let rt = resolve_runtime_crate();
+    let struct_name = &ast.ident;
+    let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
+    let collection_name = args
+        .name
+        .unwrap_or_else(|| struct_name.to_string().to_lowercase());
+    let replicated = args.replicated.unwrap_or(true);
+    let struct_indexes = args.indexes;
+
+    for attr in &ast.attrs {
+        if attr.path().is_ident("loam") {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "struct-level #[loam(...)] is unsupported; pass options directly to #[collection(...)]",
+            ));
+        }
+    }
+
+    let Data::Struct(data_struct) = &ast.data else {
+        return Err(syn::Error::new_spanned(
+            ast,
+            "#[collection] can only be applied to structs",
+        ));
+    };
+
+    let Fields::Named(fields_named) = &data_struct.fields else {
+        return Err(syn::Error::new_spanned(
+            ast,
+            "#[collection] requires named struct fields",
+        ));
+    };
+
+    if fields_named.named.is_empty() {
+        return Err(syn::Error::new_spanned(
+            ast,
+            "#[collection] requires at least one domain field",
+        ));
+    }
+
+    let mut field_builders = Vec::new();
+    let mut idx_builders = Vec::new();
+    let mut to_field_inserts = Vec::new();
+    let mut from_row_fields = Vec::new();
+
+    for (idx, field) in fields_named.named.iter().enumerate() {
+        let col_idx = idx + 1;
+        let f_ident = field.ident.clone().expect("named field");
+        let f_name = f_ident.to_string();
+
+        if f_name == "_id" {
+            return Err(syn::Error::new_spanned(
+                &f_ident,
+                "field name '_id' is reserved for Loam's primary key column",
+            ));
+        }
+
+        let mut is_indexed = false;
+
+        for attr in &field.attrs {
+            if attr.path().is_ident("loam") {
+                attr.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("index") {
+                        is_indexed = true;
+                        Ok(())
+                    } else if meta.path.is_ident("id") {
+                        Err(meta.error(
+                            "#[loam(id)] is not supported; Loam manages the '_id' primary key automatically",
+                        ))
+                    } else if meta.path.is_ident("unique") || meta.path.is_ident("foreign_key") {
+                        Err(meta.error(
+                            "Present Tables forbid secondary UNIQUE and FOREIGN KEY constraints (ADR 0002)",
+                        ))
+                    } else {
+                        Err(meta.error("unknown #[loam(...)] field attribute"))
+                    }
+                })?;
+            }
+        }
+
+        if is_indexed {
+            let auto_idx_name = format!("idx_{collection_name}_{f_name}");
+            idx_builders.push(quote! {
+                .index(#rt::IndexDef::new(#auto_idx_name, vec![#f_name]))
+            });
+        }
+
+        let (field_type_expr, nullable, to_val_expr, from_row_expr) =
+            classify_field_type(&rt, &f_ident, col_idx, &field.ty)?;
+
+        field_builders.push(quote! {
+            .field(#rt::FieldDef::new(#f_name, #field_type_expr, #nullable))
+        });
+
+        to_field_inserts.push(quote! {
+            map.insert(#f_name.to_owned(), #to_val_expr);
+        });
+
+        from_row_fields.push(quote! {
+            #f_ident: #from_row_expr
+        });
+    }
+
+    for (idx_name, fields) in struct_indexes {
+        idx_builders.push(quote! {
+            .index(#rt::IndexDef::new(#idx_name, vec![#(#fields),*]))
+        });
+    }
+
+    Ok(quote! {
+        impl #impl_generics #rt::Document for #struct_name #ty_generics #where_clause {
+            fn collection_name() -> &'static str {
+                #collection_name
+            }
+
+            fn is_replicated() -> bool {
+                #replicated
+            }
+
+            fn schema() -> #rt::CollectionSchema {
+                #rt::CollectionSchema::new(#collection_name)
+                    .with_replicated(#replicated)
+                    #(#field_builders)*
+                    #(#idx_builders)*
+            }
+
+            fn to_fields(&self) -> ::std::collections::BTreeMap<::std::string::String, #rt::Value> {
+                let mut map = ::std::collections::BTreeMap::new();
+                #(#to_field_inserts)*
+                map
+            }
+
+            fn from_sql_row(row: &#rt::rusqlite::Row<'_>) -> #rt::rusqlite::Result<Self> {
+                Ok(Self {
+                    #(#from_row_fields),*
+                })
+            }
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ScalarKind {
+    String,
+    I64,
+    I32,
+    Bool,
+    F64,
+    Bytes,
+}
+
+fn unwrap_option_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(tp) = ty else {
+        return None;
+    };
+    let last = tp.path.segments.last()?;
+    if last.ident != "Option" {
+        return None;
+    }
+    let PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    match args.args.first()? {
+        GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+fn parse_scalar_kind(ty: &Type) -> Option<ScalarKind> {
+    let Type::Path(tp) = ty else {
+        return None;
+    };
+    let last = tp.path.segments.last()?;
+    match last.ident.to_string().as_str() {
+        "String" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::String),
+        "i64" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::I64),
+        "i32" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::I32),
+        "bool" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::Bool),
+        "f64" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::F64),
+        "Vec" => {
+            let PathArguments::AngleBracketed(args) = &last.arguments else {
+                return None;
+            };
+            if args.args.len() != 1 {
+                return None;
+            }
+            if let GenericArgument::Type(Type::Path(inner_tp)) = args.args.first()?
+                && inner_tp
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "u8" && matches!(s.arguments, PathArguments::None))
+            {
+                return Some(ScalarKind::Bytes);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn classify_field_type(
+    rt: &proc_macro2::TokenStream,
+    f_ident: &Ident,
+    col_idx: usize,
+    ty: &Type,
+) -> syn::Result<(
+    proc_macro2::TokenStream,
+    bool,
+    proc_macro2::TokenStream,
+    proc_macro2::TokenStream,
+)> {
+    let (inner_ty, is_option) = match unwrap_option_type(ty) {
+        Some(inner) => (inner, true),
+        None => (ty, false),
+    };
+    let Some(kind) = parse_scalar_kind(inner_ty) else {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "unsupported field type in #[collection] (supported: String, i64, i32, bool, f64, Vec<u8>, Option<T>)",
+        ));
+    };
+
+    let field_ty = match kind {
+        ScalarKind::String => quote!(#rt::FieldType::Text),
+        ScalarKind::I64 | ScalarKind::I32 => quote!(#rt::FieldType::Integer),
+        ScalarKind::Bool => quote!(#rt::FieldType::Bool),
+        ScalarKind::F64 => quote!(#rt::FieldType::Real),
+        ScalarKind::Bytes => quote!(#rt::FieldType::Bytes),
+    };
+
+    let val_ident = Ident::new("__loam_val", Span::call_site());
+    let wrap_val = match kind {
+        ScalarKind::String => quote!(#rt::Value::Text(#val_ident.clone())),
+        ScalarKind::I64 => quote!(#rt::Value::Integer(*#val_ident)),
+        ScalarKind::I32 => quote!(#rt::Value::Integer(::std::convert::From::from(*#val_ident))),
+        ScalarKind::Bool => quote!(#rt::Value::Bool(*#val_ident)),
+        ScalarKind::F64 => quote!(#rt::Value::Real(*#val_ident)),
+        ScalarKind::Bytes => quote!(#rt::Value::Bytes(#val_ident.clone())),
+    };
+
+    let to_val = if is_option {
+        quote! {
+            match &self.#f_ident {
+                ::std::option::Option::Some(#val_ident) => #wrap_val,
+                ::std::option::Option::None => #rt::Value::Null,
+            }
+        }
+    } else {
+        quote! {{
+            let #val_ident = &self.#f_ident;
+            #wrap_val
+        }}
+    };
+
+    let from_row = match (kind, is_option) {
+        (ScalarKind::Bool, false) => quote!(row.get::<_, i64>(#col_idx)? != 0),
+        (ScalarKind::Bool, true) => {
+            quote!(row.get::<_, ::std::option::Option<i64>>(#col_idx)?.map(|v| v != 0))
+        }
+        _ => quote!(row.get(#col_idx)?),
+    };
+
+    Ok((field_ty, is_option, to_val, from_row))
+}

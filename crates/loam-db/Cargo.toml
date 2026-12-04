@@ -1,0 +1,16 @@
+[package]
+name = "loam-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded SQLite engine, CRDT Document runtime, and C preupdate hooks for Loam"
+
+[dependencies]
+loam-core = { path = "../loam-core" }
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

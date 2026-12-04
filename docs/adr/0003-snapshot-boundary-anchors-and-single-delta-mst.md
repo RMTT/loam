@@ -1,0 +1,3 @@
+# Snapshot Boundary Anchors and Single Active Delta MST
+
+Each **SnapshotBlock** published at a **Stability Horizon** embeds **Compacted Boundary Anchor**s—the pre-horizon **EventBlock** identifiers still referenced as direct causal parents by surviving post-horizon **Causally Stable Event**s—while `sync_mst` indexes only the active post-horizon delta log alongside immutable snapshots in `_loam_snapshots`. Without boundary anchors, cold-starting or compacted replicas would stall indefinitely waiting for garbage-collected pre-horizon parents, whereas blindly trusting any missing pre-horizon parent would admit tentative branches rooted in rejected stale history.

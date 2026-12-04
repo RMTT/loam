@@ -1,0 +1,34 @@
+use loam_core::CoreError;
+use thiserror::Error;
+
+/// Errors returned by `loam-db` operations.
+#[derive(Debug, Error)]
+pub enum LoamError {
+    /// Underlying SQLite engine error.
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    /// Core encoding, HLC, or cryptographic verification error.
+    #[error("core error: {0}")]
+    Core(#[from] CoreError),
+
+    /// **Collection** schema violated **Present Table** rules (e.g. secondary `UNIQUE` or `FOREIGN KEY`).
+    #[error("invalid Collection schema: {0}")]
+    InvalidSchema(String),
+
+    /// Operation referenced an unregistered **Collection** or unknown field.
+    #[error("unknown collection or field: {0}")]
+    UnknownSchemaItem(String),
+
+    /// Caller or callback explicitly aborted a transaction.
+    #[error("transaction aborted: {0}")]
+    Aborted(String),
+
+    /// Reader connection is unavailable (e.g. unnamed in-memory database without file backing).
+    #[error("reader connection unavailable: {0}")]
+    ReaderUnavailable(String),
+
+    /// Internal synchronization primitive was poisoned or worker failed.
+    #[error("internal state error: {0}")]
+    Internal(String),
+}
