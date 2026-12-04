@@ -1,6 +1,6 @@
 # Loam Architecture
 
-Loam is a local-first, causal-consistent key-value CRDT **Document** database built on Rust and SQLite. Applications declare typed **Collection**s with `#[collection(...)]`, interact with **Document**s through `LoamDb`, `LoamTx`, `LoamReader`, and `Doc<T>`, and query live state with native SQL over **Present Table**s.
+Loam is a local-first, causal-consistent key-value CRDT **Document** database built on Rust and SQLite. Applications declare typed **Collection**s with `#[collection(...)]`, operate on **Document**s directly via universal `Id<T = Fields>` addresses across `LoamDb`, `LoamTx`, and `LoamReader` (with optional sealed `Reader` / `Writer` traits for generic helpers), and query live state with native SQL over **Present Table**s.
 
 For domain terminology, see [`GLOSSARY.md`](GLOSSARY.md). For design rationale, see [`docs/adr/`](docs/adr/).
 
@@ -12,8 +12,8 @@ For domain terminology, see [`GLOSSARY.md`](GLOSSARY.md). For design rationale, 
 | :--- | :--- | :--- |
 | `loam` | Public façade re-exporting core types, DB runtime, `#[collection]`, and `rusqlite` | `crates/loam/src/lib.rs` |
 | `loam-macros` | `#[collection(...)]` proc-macro generating `Document` impls and enforcing ADR 0002 rules at compile time | `crates/loam-macros/src/lib.rs` |
-| `loam-core` | Pure CRDT & causal primitives (zero SQLite dependency): 32-byte `NodeId`, 10-byte big-endian `Hlc`, `LwwStamp`, `Cid`, `DocKey`, `DocOp`, `EventBlock`, deterministic binary codecs | `clock.rs`, `model.rs`, `codec.rs`, `error.rs` |
-| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, per-Document LWW `DocState`, transactions/savepoints, and concurrent WAL readers | `engine.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `doc_state.rs`, `document.rs`, `schema.rs` |
+| `loam-core` | Pure CRDT & causal primitives (zero SQLite dependency): 32-byte `NodeId`, 10-byte big-endian `Hlc`, `LwwStamp`, `Cid`, `Id<T = Fields>`, `Fields`, `DocOp`, `EventBlock`, deterministic binary codecs | `clock.rs`, `model.rs`, `codec.rs`, `error.rs` |
+| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, per-Document LWW `DocState`, key-addressed ops + optional `Reader`/`Writer` traits, `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `engine.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `doc_state.rs`, `document.rs`, `schema.rs` |
 
 ---
 
@@ -23,9 +23,9 @@ For domain terminology, see [`GLOSSARY.md`](GLOSSARY.md). For design rationale, 
 flowchart TD
     subgraph App["1. Loam Operation Primitives"]
         REG["db.register::&lt;T&gt;() / register_collection()"]
-        WRITE["db.insert / insert_with_id / put / delete\nor db.transaction(|tx| ...)"]
-        READ["get / query / query_with_params"]
-        META["get_meta / SQL &lt;col&gt;_meta"]
+        WRITE["create / create_raw / put / update / patch / delete\nor db.tx(|tx| ...) -&gt; R"]
+        READ["get(&amp;id) / query / query_with_params"]
+        META["meta(&amp;id) / SQL &lt;col&gt;_meta"]
         EXP["db.export_blocks()"]
     end
 
@@ -36,8 +36,8 @@ flowchart TD
     end
 
     subgraph TxPath["3. Write Transaction (BEGIN IMMEDIATE; capture_enabled = true)"]
-        TX_OPEN["LoamDb::transaction()\nreset_tx() + TxAbortGuard"]
-        TX_OPS["LoamTx methods\ninsert / insert_with_id / put / delete\nput_doc / patch_doc / delete_doc / execute"]
+        TX_OPEN["LoamDb::tx()\nreset_tx() + TxAbortGuard"]
+        TX_OPS["LoamTx key-addressed ops\ncreate / create_raw / put / update / patch / delete / execute"]
         SP["tx.savepoint(|sp| ...)\nSAVEPOINT + snapshot HookState.docs"]
         RUN["LoamTx::run_statement()\n1. begin_stmt()\n2. conn.execute()\n3. Ok -&gt; commit_stmt() | Err -&gt; discard_stmt()"]
 
@@ -49,7 +49,7 @@ flowchart TD
         PRE["sqlite3_preupdate_hook\nskip _*, sync_mst,\nand replicated = false"]
         RB["sqlite3_rollback_hook\nreset_tx() + capture_enabled = false"]
         STMT["HookState.stmt_ops\n(per-statement staging)"]
-        DOCS["HookState.docs\n(baseline vs. current per DocKey)"]
+        DOCS["HookState.docs\n(baseline vs. current per Id)"]
 
         PRE --> STMT
         RUN -- "Ok: commit_stmt()" --> DOCS
@@ -58,7 +58,7 @@ flowchart TD
 
     subgraph Seal["5. Coalesce &amp; Seal (same SQLite tx, capture_enabled = false)"]
         DISARM["disarm_capture() + keep_open()"]
-        COAL["HookState::take_coalesced()\ndiff baseline vs. current -&gt; BTreeMap&lt;DocKey, DocOp&gt;"]
+        COAL["HookState::take_coalesced()\ndiff baseline vs. current -&gt; BTreeMap&lt;Id, DocOp&gt;"]
         EMPTY{"mutations.is_empty()?\n(no-op or local-only)"}
         SEAL["seal_local_mutations()\n1. hlc.tick()\n2. EventBlock::new(frontier, mutations, hlc, node_id)\n3. DocState::apply_* -&gt; evaluate(schema)"]
         COMMIT["SQLite COMMIT;\nupdate self.frontier"]
@@ -118,14 +118,14 @@ File-backed databases run in WAL mode (`journal_mode = WAL`, `synchronous = NORM
 
 ## 4. Write Pipeline, Hooks, and Atomicity
 
-All application writes (`db.insert`, `db.insert_with_id`, `db.put`, `db.delete`, and `db.transaction`) execute through a single SQLite write transaction so **Present Table mutations and internal CRDT table updates always commit or roll back atomically in one WAL frame**:
+All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delete`, and `db.tx`) execute through a single SQLite write transaction so **Present Table mutations and internal CRDT table updates always commit or roll back atomically in one WAL frame**:
 
 1. **Hook registration (`install_hooks`)**: On `LoamDb::open`, SQLite's C `sqlite3_preupdate_hook` and `sqlite3_rollback_hook` are bound to a shared `Arc<Mutex<HookState>>` (`Arc<Mutex<_>>` satisfies `rusqlite`'s `Send + 'static` closure bound; guards are always dropped before calling into SQLite to prevent self-deadlock).
 2. **Per-statement staging (`LoamTx::run_statement`)**:
    - Calls `hook_state.begin_stmt()`, runs the SQL statement against SQLite, and synchronously captures row diffs into `stmt_ops` via `preupdate_hook` (skipping internal tables and `replicated = false` collections).
    - If SQLite returns `Ok`, `commit_stmt()` folds `stmt_ops` into `HookState.docs`. If SQLite returns `Err` (e.g., constraint violation mid-statement), `discard_stmt()` drops `stmt_ops` so SQLite's statement-journal rollback never leaves phantom mutations in memory.
 3. **Intra-transaction coalescing (`HookState::take_coalesced`)**:
-   - Tracks `{ baseline, current, id_rename_target }` per `DocKey(collection, _id)`.
+   - Tracks `{ baseline, current, id_rename_target }` per `Id` (`(collection, _id)`).
    - Repeated updates to one document preserve the starting `baseline` and emit only fields whose final value differs from `baseline` (no-op `put`s emit nothing).
    - Insert-then-delete within the same transaction cancels to zero net effect.
    - Changing `_id` via SQL `UPDATE` decomposes into `DeleteDoc(old_id)` + `Upsert(new_id)`.
@@ -135,7 +135,7 @@ All application writes (`db.insert`, `db.insert_with_id`, `db.put`, `db.delete`,
    - **Outer transaction error or panic**: `TxAbortGuard::drop` and `rollback_hook` disarm capture, clear `HookState`, and run `ROLLBACK;`.
 5. **Sealing (`seal_local_mutations`)**:
    - After the user closure returns `Ok`, `disarm_capture()` turns `capture_enabled = false` and `keep_open()` keeps the SQLite transaction open.
-   - If `mutations` is empty (no-op or local-only `replicated = false` writes), SQLite commits immediately and returns `None` for the `EventBlock`.
+   - If `mutations` is empty (no-op or local-only `replicated = false` writes), SQLite commits immediately without emitting an `EventBlock`.
    - Otherwise, `seal_local_mutations` ticks `self.hlc`, constructs one `EventBlock` anchored to `self.frontier`, updates `_loam_doc_state`, inserts into `_loam_history_log`, saves `[block.cid]` to `_loam_meta`, and commits SQLite—updating `self.frontier` in memory only after `COMMIT;` succeeds.
 
 ---
@@ -157,11 +157,11 @@ All application writes (`db.insert`, `db.insert_with_id`, `db.put`, `db.delete`,
 | Primitive | Hook Capture | Tables / Views Touched |
 | :--- | :--- | :--- |
 | `register::<T>()` / `register_collection()` | Off | Creates `<col>`, indexes, `<col>_meta`; upserts `_loam_collections` |
-| `insert` / `insert_with_id` / `put` / `delete` (replicated) | On (`preupdate_hook`) | `<col>`, `_loam_doc_state`, `_loam_history_log`, `_loam_meta` (atomic single tx) |
-| Same writes on `replicated = false` | Ignored | `<col>` only (returns `None` `EventBlock`) |
-| `tx.savepoint(...)` | Snapshotted | Rolls back SQLite + `HookState.docs` on `Err`/panic |
-| `get` / `query` / `query_with_params` | Read-only | Reads `<col>` → returns `Doc<T> { id, data }` |
-| `get_meta` | Read-only | Reads `_loam_doc_state` → returns `DocMetaSummary` |
+| `create` / `create_raw` / `put` / `update` / `patch` / `delete` (replicated) | On (`preupdate_hook`) | `<col>`, `_loam_doc_state`, `_loam_history_log`, `_loam_meta` (atomic single tx) |
+| Same writes on `replicated = false` | Ignored | `<col>` only (no `EventBlock` emitted) |
+| `db.tx(...)` / `tx.savepoint(...)` | On / Snapshotted | Returns `R` directly; rolls back SQLite + `HookState.docs` on `Err`/panic |
+| `get(&id)` / `query` / `query_with_params` | Read-only | Reads `<col>` → returns `Doc<T>` (or `Doc` = `Doc<Fields>`) |
+| `meta(&id)` | Read-only | Reads `_loam_doc_state` → returns `DocMetaSummary` |
 | `export_blocks` | Read-only | Reads `_loam_history_log` ordered by `(hlc_ts, cid)` |
 | `with_read_conn` / `open_reader` (`LoamReader`) | Read-only (`query_only = ON`) | Concurrent WAL snapshot reads & cross-collection SQL `JOIN`s |
 
@@ -173,3 +173,4 @@ All application writes (`db.insert`, `db.insert_with_id`, `db.put`, `db.delete`,
 - [ADR 0002 — Per-Column LWW Shadow State and Constraint-Free Present Tables](docs/adr/0002-per-column-lww-shadow-state-and-constraint-free-present-tables.md)
 - [ADR 0003 — Snapshot Boundary Anchors and Single Active Delta MST](docs/adr/0003-snapshot-boundary-anchors-and-single-delta-mst.md)
 - [ADR 0004 — Typed CRDT Documents in Collections Projected to SQL Present Tables](docs/adr/0004-typed-crdt-documents-projected-to-present-tables.md)
+- [ADR 0005 — Key-Addressed Id<T = Fields> Primitives, Fields Builder, and Direct db.tx](docs/adr/0005-key-addressed-id-primitives-fields-and-direct-tx.md)

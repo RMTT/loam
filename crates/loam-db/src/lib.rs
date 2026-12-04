@@ -1,6 +1,6 @@
 //! Embedded SQLite engine, CRDT **Document** runtime, and C preupdate hooks for Loam.
 
-pub use loam_core::{FieldType, Value};
+pub use loam_core::{FieldType, Fields, Id, Value};
 pub use rusqlite;
 
 /// Per-**Document** Last-Write-Wins CRDT shadow state (`_loam_doc_state`).
@@ -12,17 +12,20 @@ pub mod engine;
 /// Error definitions for `loam-db`.
 pub mod error;
 pub(crate) mod hooks;
+/// Key-addressed [`Reader`] / [`Writer`] capability traits and [`DocTarget`] dispatch.
+pub mod ops;
 /// Concurrent read-only WAL [`LoamReader`] connection.
 pub mod reader;
 /// Declarative **Collection** schema registration and **Present Table** DDL projection.
 pub mod schema;
-/// Transactional [`LoamTx`] handle supporting typed CRUD, savepoints, and raw SQL.
+/// Transactional [`LoamTx`] handle supporting key-addressed CRUD, savepoints, and raw SQL.
 pub mod tx;
 
 pub use doc_state::DocMetaSummary;
 pub use document::{Doc, Document, generate_uuid_v7};
 pub use engine::{LoamConfig, LoamDb};
 pub use error::LoamError;
+pub use ops::{DocTarget, Reader, Writer};
 pub use reader::LoamReader;
 pub use schema::{CollectionSchema, DOC_ID_COLUMN, FieldDef, IndexDef};
 pub use tx::LoamTx;

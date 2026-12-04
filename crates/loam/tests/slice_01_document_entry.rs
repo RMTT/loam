@@ -1,9 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use loam::{
-    Doc, DocKey, DocOp, LoamConfig, LoamDb, ManualClock, NodeId, Value, collection, params,
-};
+use loam::{Doc, DocOp, Id, LoamConfig, LoamDb, ManualClock, NodeId, Value, collection, params};
 
 #[collection("projects")]
 #[derive(Debug, Clone, PartialEq)]
@@ -17,7 +15,7 @@ struct Project {
 #[derive(Debug, Clone, PartialEq)]
 #[collection("tasks", index("idx_tasks_proj_done", "project_id", "done"))]
 struct Task {
-    project_id: String,
+    project_id: Id<Project>,
     title: String,
     votes: i64,
     priority: i32,
@@ -52,21 +50,20 @@ fn document_main_entry_crud_uuidv7_and_c_hook_field_diffing() {
         .unwrap();
     assert_eq!(proj_cols, vec!["_id", "code", "name", "budget"]);
 
-    // Top-level insert generates RFC 9562 UUIDv7 without mutating the domain struct.
+    // Direct create generates RFC 9562 UUIDv7 Id<Project> without mutating the domain struct.
     let project = Project {
         code: "LOAM".to_string(),
         name: "Loam Document Engine".to_string(),
         budget: Some(42_500.5),
     };
-    let (proj_id, proj_block) = db.insert(&project).unwrap();
-    assert_eq!(proj_id.len(), 36);
-    assert!(proj_block.is_some());
+    let proj_id = db.create(&project).unwrap();
+    assert_eq!(proj_id.as_str().len(), 36);
+    assert_eq!(db.export_blocks().unwrap().len(), 1);
 
-    // Multi-document transaction inserting two tasks (auto UUIDv7 and explicit ID).
-    let mut t1_id = String::new();
-    let t2_id = "task-explicit".to_string();
-    let (_, tx_block) = db
-        .transaction(|tx| {
+    // Multi-document transaction creating two tasks (auto UUIDv7 and explicit Id).
+    let t2_id = Task::id("task-explicit");
+    let t1_id = db
+        .tx(|tx| {
             let t1 = Task {
                 project_id: proj_id.clone(),
                 title: "Build Document collection macro".to_string(),
@@ -76,7 +73,7 @@ fn document_main_entry_crud_uuidv7_and_c_hook_field_diffing() {
                 attachment: vec![0xCA, 0xFE],
                 notes: None,
             };
-            t1_id = tx.insert(&t1)?;
+            let t1_id = tx.create(&t1)?;
 
             let t2 = Task {
                 project_id: proj_id.clone(),
@@ -87,61 +84,62 @@ fn document_main_entry_crud_uuidv7_and_c_hook_field_diffing() {
                 attachment: Vec::new(),
                 notes: Some("verified".to_string()),
             };
-            tx.insert_with_id(&t2_id, &t2)?;
+            tx.put(&t2_id, &t2)?;
             assert_eq!(
-                tx.get::<Project>(&proj_id)?,
-                Some(Doc::new(&proj_id, project.clone()))
+                tx.get(&proj_id)?,
+                Some(Doc::new(proj_id.clone(), project.clone()))
             );
-            Ok(())
+            Ok(t1_id)
         })
         .unwrap();
-    assert_eq!(tx_block.unwrap().mutations.len(), 2);
+    let blocks = db.export_blocks().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[1].mutations.len(), 2);
 
     // Mutate ONE field of `Doc<Task>` via DerefMut and call `put`:
     // C preupdate_hook diffs old vs new and records ONLY `votes` in the EventBlock!
-    let mut fetched = db.get::<Task>(&t1_id).unwrap().expect("t1 exists");
+    let mut fetched = db.get(&t1_id).unwrap().expect("t1 exists");
     assert_eq!(fetched.id, t1_id);
     fetched.votes = 99;
-    let edit_block = db
-        .put(&fetched.id, &fetched.data)
-        .unwrap()
-        .expect("votes changed");
+    db.put(&fetched.id, &fetched).unwrap();
+
+    let blocks = db.export_blocks().unwrap();
+    assert_eq!(blocks.len(), 3);
     assert_eq!(
-        edit_block.mutations,
+        blocks[2].mutations,
         BTreeMap::from([(
-            DocKey::new("tasks", &t1_id),
+            t1_id.untyped(),
             DocOp::Upsert(BTreeMap::from([("votes".to_string(), Value::Integer(99))])),
         )])
     );
 
-    // Calling put again without changing any field produces None (no-op EventBlock elided).
-    assert!(db.put(&fetched.id, &fetched.data).unwrap().is_none());
+    // Calling put again without changing any field emits no new EventBlock.
+    db.put(&fetched.id, &fetched).unwrap();
+    assert_eq!(db.export_blocks().unwrap().len(), 3);
 
     // Typed queries and CRDT metadata lookup.
     let high_vote_tasks = db
         .query_with_params::<Task, _>(
             Some("project_id = ?1 AND votes >= ?2"),
-            params![&proj_id, 50i64],
+            params![proj_id.as_str(), 50i64],
         )
         .unwrap();
     assert_eq!(high_vote_tasks, vec![fetched]);
 
-    let meta = db.get_meta::<Task>(&t1_id).unwrap().expect("meta exists");
+    let meta = db.meta(&t1_id).unwrap().expect("meta exists");
     assert!(meta.is_live);
     assert!(!meta.is_stable);
     assert_eq!(meta.updated_by, NodeId([5u8; 32]));
 
     // Typed deletion.
-    let (deleted_docs, del_block) = db.delete::<Task>(&t2_id).unwrap();
-    assert_eq!(deleted_docs, 1);
+    assert!(db.delete(&t2_id).unwrap());
+    let blocks = db.export_blocks().unwrap();
+    assert_eq!(blocks.len(), 4);
     assert_eq!(
-        del_block
-            .unwrap()
-            .mutations
-            .get(&DocKey::new("tasks", &t2_id)),
+        blocks[3].mutations.get(&t2_id.untyped()),
         Some(&DocOp::DeleteDoc)
     );
-    assert!(db.get::<Task>(&t2_id).unwrap().is_none());
+    assert!(db.get(&t2_id).unwrap().is_none());
     assert_eq!(db.query::<Task>(None).unwrap().len(), 1);
 }
 
@@ -150,23 +148,23 @@ fn delete_reinsert_noop_panic_safe_read_guard_and_sorted_parents_validation() {
     let mut db = LoamDb::open_in_memory(NodeId([8u8; 32])).unwrap();
     db.register::<Project>().unwrap();
 
+    let p1 = Project::id("p1");
     let mut proj = Project {
         code: "C1".to_string(),
         name: "Initial".to_string(),
         budget: Some(10.0),
     };
-    let b1 = db.insert_with_id("p1", &proj).unwrap();
-    let mut valid_block = b1.unwrap();
+    db.put(&p1, &proj).unwrap();
+    let mut valid_block = db.export_blocks().unwrap().pop().unwrap();
 
-    // Deleting and re-inserting identical values inside one tx coalesces to a no-op (None).
-    let (_, noop_block) = db
-        .transaction(|tx| {
-            tx.delete::<Project>("p1")?;
-            tx.put("p1", &proj)?;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(noop_block, None);
+    // Deleting and re-inserting identical values inside one tx coalesces to a no-op (no new block).
+    db.tx(|tx| {
+        tx.delete(&p1)?;
+        tx.put(&p1, &proj)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.export_blocks().unwrap().len(), 1);
 
     // Panic inside with_read_conn restores query_only = false so subsequent writes succeed.
     let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -177,7 +175,8 @@ fn delete_reinsert_noop_panic_safe_read_guard_and_sorted_parents_validation() {
     assert!(panic_res.is_err());
 
     proj.name = "After Panic".to_string();
-    assert!(db.put("p1", &proj).unwrap().is_some());
+    db.put(&p1, &proj).unwrap();
+    assert_eq!(db.export_blocks().unwrap().len(), 2);
 
     // EventBlock::verify rejects unsorted or duplicate parents.
     valid_block.parents = vec![loam::Cid([9u8; 32]), loam::Cid([1u8; 32])];
@@ -185,38 +184,38 @@ fn delete_reinsert_noop_panic_safe_read_guard_and_sorted_parents_validation() {
 }
 
 #[test]
-fn insert_duplicate_conflict_tx_panic_safety_strict_types_and_typed_wal_reader() {
+fn empty_id_rejection_tx_panic_safety_strict_types_and_typed_wal_reader() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("doc_wal.sqlite");
 
     let mut db = LoamDb::open(&db_path, NodeId([4u8; 32])).unwrap();
     db.register::<Project>().unwrap();
 
+    let proj_dup = Project::id("proj-dup");
     let mut p1 = Project {
         code: "P1".to_string(),
         name: "Original".to_string(),
         budget: Some(100.0),
     };
-    db.insert_with_id("proj-dup", &p1).unwrap();
+    db.put(&proj_dup, &p1).unwrap();
 
-    // Empty explicit IDs are rejected by both insert_with_id and put.
-    assert!(db.insert_with_id("", &p1).is_err());
-    assert!(db.put("", &p1).is_err());
+    // Empty explicit IDs are rejected by put.
+    assert!(db.put(&Project::id(""), &p1).is_err());
 
-    // insert_with_id with duplicate explicit ID must fail with PK constraint, not overwrite.
-    let dup = Project {
-        code: "P2".to_string(),
-        name: "Overwrite Attempt".to_string(),
-        budget: None,
+    // put with an existing ID is an idempotent upsert.
+    let updated_p1 = Project {
+        code: "P1".to_string(),
+        name: "Upserted".to_string(),
+        budget: Some(150.0),
     };
-    assert!(db.insert_with_id("proj-dup", &dup).is_err());
+    db.put(&proj_dup, &updated_p1).unwrap();
     assert_eq!(
-        db.get::<Project>("proj-dup").unwrap(),
-        Some(Doc::new("proj-dup", p1.clone()))
+        db.get(&proj_dup).unwrap(),
+        Some(Doc::new(proj_dup.clone(), updated_p1))
     );
 
     // STRICT Present Table rejects wrong storage class (TEXT in REAL column) during raw SQL write.
-    let bad_type = db.transaction(|tx| {
+    let bad_type = db.tx(|tx| {
         tx.execute(
             "INSERT INTO projects (_id, code, name, budget) VALUES ('p_bad', 'C', 'N', 'nan_str')",
             [],
@@ -225,33 +224,36 @@ fn insert_duplicate_conflict_tx_panic_safety_strict_types_and_typed_wal_reader()
     });
     assert!(bad_type.is_err());
 
-    // Panic inside db.transaction rolls back active SQLite transaction and resets hook state.
+    // Panic inside db.tx rolls back active SQLite transaction and resets hook state.
+    let ghost_id = Project::id("ghost");
     let tx_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = db.transaction(|tx| -> Result<(), loam::LoamError> {
+        let _ = db.tx(|tx| -> Result<(), loam::LoamError> {
             let ghost = Project {
                 code: "G".to_string(),
                 name: "Ghost".to_string(),
                 budget: None,
             };
-            tx.insert_with_id("ghost", &ghost)?;
+            tx.put(&ghost_id, &ghost)?;
             panic!("simulated tx panic");
         });
     }));
     assert!(tx_panic.is_err());
-    assert!(db.get::<Project>("ghost").unwrap().is_none());
+    assert!(db.get(&ghost_id).unwrap().is_none());
 
     // Subsequent transaction succeeds cleanly after panic recovery.
     p1.name = "Updated Cleanly".to_string();
-    assert!(db.put("proj-dup", &p1).unwrap().is_some());
+    let blocks_before = db.export_blocks().unwrap().len();
+    db.put(&proj_dup, &p1).unwrap();
+    assert_eq!(db.export_blocks().unwrap().len(), blocks_before + 1);
 
-    // Concurrent WAL LoamReader supports typed get / query / get_meta!
+    // Concurrent WAL LoamReader supports direct get / query / meta with zero trait imports!
     let reader = db.open_reader().unwrap();
     assert_eq!(
-        reader.get::<Project>("proj-dup").unwrap(),
-        Some(Doc::new("proj-dup", p1))
+        reader.get(&proj_dup).unwrap(),
+        Some(Doc::new(proj_dup.clone(), p1))
     );
     assert_eq!(reader.query::<Project>(None).unwrap().len(), 1);
-    assert!(reader.get_meta::<Project>("proj-dup").unwrap().is_some());
+    assert!(reader.meta(&proj_dup).unwrap().is_some());
 }
 
 #[test]
@@ -260,55 +262,49 @@ fn non_replicated_local_collection_skips_event_blocks_and_joins_with_replicated(
     let db_path = dir.path().join("mixed_collections.sqlite");
 
     let mut db = LoamDb::open(&db_path, NodeId([6u8; 32])).unwrap();
+    db.register::<Project>().unwrap();
     db.register::<Task>().unwrap();
     db.register::<UiDraft>().unwrap();
 
     // Purely local collection writes commit to SQLite without emitting EventBlocks.
+    let draft_id = UiDraft::id("t-local");
     let mut draft = UiDraft {
         draft_title: "Unsynced WIP".to_string(),
     };
-    let draft_block = db.insert_with_id("t-local", &draft).unwrap();
-    assert!(draft_block.is_none());
+    db.put(&draft_id, &draft).unwrap();
     assert!(db.export_blocks().unwrap().is_empty());
     assert!(db.materialized_frontier().is_empty());
-    assert!(db.get_meta::<UiDraft>("t-local").unwrap().is_none());
+    assert!(db.meta(&draft_id).unwrap().is_none());
     assert_eq!(
-        db.get::<UiDraft>("t-local").unwrap(),
-        Some(Doc::new("t-local", draft.clone()))
+        db.get(&draft_id).unwrap(),
+        Some(Doc::new(draft_id.clone(), draft.clone()))
     );
 
     // Mixed transaction: updates replicated Task AND local UiDraft atomically,
     // emitting ONLY the replicated Task in the EventBlock!
-    let (_, mixed_block) = db
-        .transaction(|tx| {
-            let task = Task {
-                project_id: "p1".to_string(),
-                title: "Published Title".to_string(),
-                votes: 1,
-                priority: 1,
-                done: false,
-                attachment: Vec::new(),
-                notes: None,
-            };
-            tx.insert_with_id("t-local", &task)?;
-            draft.draft_title = "Edited Locally".to_string();
-            tx.put("t-local", &draft)?;
-            Ok(())
-        })
-        .unwrap();
+    let task_id = Task::id("t-local");
+    db.tx(|tx| {
+        let task = Task {
+            project_id: Project::id("p1"),
+            title: "Published Title".to_string(),
+            votes: 1,
+            priority: 1,
+            done: false,
+            attachment: Vec::new(),
+            notes: None,
+        };
+        tx.put(&task_id, &task)?;
+        draft.draft_title = "Edited Locally".to_string();
+        tx.put(&draft_id, &draft)?;
+        Ok(())
+    })
+    .unwrap();
 
-    let mixed_block = mixed_block.expect("replicated Task mutated");
-    assert_eq!(mixed_block.mutations.len(), 1);
-    assert!(
-        mixed_block
-            .mutations
-            .contains_key(&DocKey::new("tasks", "t-local"))
-    );
-    assert!(
-        !mixed_block
-            .mutations
-            .contains_key(&DocKey::new("ui_drafts", "t-local"))
-    );
+    let blocks = db.export_blocks().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].mutations.len(), 1);
+    assert!(blocks[0].mutations.contains_key(&task_id.untyped()));
+    assert!(!blocks[0].mutations.contains_key(&draft_id.untyped()));
 
     // Cross-collection SQL JOIN between replicated `tasks` and local-only `ui_drafts` works!
     let reader = db.open_reader().unwrap();
@@ -324,12 +320,12 @@ fn non_replicated_local_collection_skips_event_blocks_and_joins_with_replicated(
     assert_eq!(joined, "Published Title / Edited Locally");
 
     // Rolled-back mixed transaction rolls back BOTH replicated and local collections.
-    let err_res: Result<((), Option<_>), loam::LoamError> = db.transaction(|tx| {
-        tx.delete::<Task>("t-local")?;
-        tx.delete::<UiDraft>("t-local")?;
+    let err_res: Result<(), loam::LoamError> = db.tx(|tx| {
+        tx.delete(&task_id)?;
+        tx.delete(&draft_id)?;
         Err(loam::LoamError::Aborted("cancel both".to_string()))
     });
     assert!(err_res.is_err());
-    assert!(db.get::<Task>("t-local").unwrap().is_some());
-    assert!(db.get::<UiDraft>("t-local").unwrap().is_some());
+    assert!(db.get(&task_id).unwrap().is_some());
+    assert!(db.get(&draft_id).unwrap().is_some());
 }

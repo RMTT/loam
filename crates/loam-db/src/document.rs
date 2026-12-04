@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 
-use loam_core::{Hlc, NodeId, Value};
+use loam_core::{Fields, Hlc, Id, NodeId, Value};
 use rusqlite::{Connection, OptionalExtension, Params, params};
 use uuid::{NoContext, Timestamp, Uuid};
 
 use crate::doc_state::DocMetaSummary;
 use crate::error::LoamError;
+use crate::hooks::value_ref_to_value;
 use crate::schema::{CollectionSchema, DOC_ID_COLUMN};
 
 /// Generates a canonical 36-character lowercase RFC 9562 UUIDv7 string from `timestamp_ms`.
@@ -27,36 +28,35 @@ pub fn generate_uuid_v7(timestamp_ms: u64) -> String {
     Uuid::new_v7(ts).to_string()
 }
 
-/// A persisted **Document** paired with its Loam-managed `_id`.
+/// A persisted **Document** paired with its typed [`Id`] (parameterized by `T`, defaulting to
+/// dynamic [`Fields`]).
 ///
 /// Implements [`Deref`] and [`DerefMut`] to `T` so domain fields can be read and mutated directly.
 ///
 /// # Examples
 ///
 /// ```
+/// use loam_core::{Fields, Id, Value};
 /// use loam_db::Doc;
 ///
-/// let mut doc = Doc::new("tag-1", String::from("rust"));
-/// assert_eq!(doc.id, "tag-1");
-/// doc.push_str("-lang");
-/// assert_eq!(doc.data, "rust-lang");
+/// let mut doc = Doc::new(Id::raw("tags", "tag-1"), Fields::new().set("label", "rust"));
+/// assert_eq!(doc.id.as_str(), "tag-1");
+/// doc.insert_value("label", "rust-lang");
+/// assert_eq!(doc.get("label"), Some(&Value::Text("rust-lang".to_string())));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Doc<T> {
-    /// Unique **Document** identifier within its **Collection** (stored in column `_id`).
-    pub id: String,
-    /// Domain payload of the **Document**.
+pub struct Doc<T = Fields> {
+    /// Unique **Document** address within its **Collection** (stored in column `_id`).
+    pub id: Id<T>,
+    /// Domain payload of the **Document** (typed struct or dynamic [`Fields`]).
     pub data: T,
 }
 
 impl<T> Doc<T> {
     /// Creates a new [`Doc`] wrapping `id` and `data`.
     #[must_use]
-    pub fn new(id: impl Into<String>, data: T) -> Self {
-        Self {
-            id: id.into(),
-            data,
-        }
+    pub const fn new(id: Id<T>, data: T) -> Self {
+        Self { id, data }
     }
 }
 
@@ -104,10 +104,17 @@ impl<T> DerefMut for Doc<T> {
 ///     }
 /// }
 /// assert_eq!(Tag::collection_name(), "tags");
+/// assert_eq!(Tag::id("t1").collection(), "tags");
 /// ```
 pub trait Document: Sized {
     /// Name of the **Collection** (and its projected **Present Table**).
     fn collection_name() -> &'static str;
+
+    /// Constructs a typed [`Id<Self>`] addressing `id` in this **Collection**.
+    #[must_use]
+    fn id(id: impl Into<String>) -> Id<Self> {
+        Id::from_parts(Self::collection_name(), id)
+    }
 
     /// Returns `true` if mutations to this **Collection** emit CRDT **EventBlock**s (`true` by default).
     #[must_use]
@@ -131,24 +138,30 @@ pub trait Document: Sized {
 }
 
 /// Borrowed `(conn, schemas)` context shared across [`crate::LoamDb`], [`crate::LoamTx`], and
-/// [`crate::LoamReader`] for typed **Document** reads.
+/// [`crate::LoamReader`] for typed and dynamic **Document** reads.
 pub(crate) struct DocReadCtx<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) schemas: &'a HashMap<String, CollectionSchema>,
 }
 
 impl DocReadCtx<'_> {
-    fn require_collection<D: Document>(&self) -> Result<&CollectionSchema, LoamError> {
-        self.schemas.get(D::collection_name()).ok_or_else(|| {
-            LoamError::UnknownSchemaItem(format!(
-                "unregistered Document Collection '{}'",
-                D::collection_name()
-            ))
+    fn require_collection_by_name(&self, name: &str) -> Result<&CollectionSchema, LoamError> {
+        self.schemas.get(name).ok_or_else(|| {
+            LoamError::UnknownSchemaItem(format!("unregistered Document Collection '{name}'"))
         })
     }
 
-    pub(crate) fn get<D: Document>(&self, id: &str) -> Result<Option<Doc<D>>, LoamError> {
-        let schema = self.require_collection::<D>()?;
+    fn get_by_id<T, F>(
+        &self,
+        collection: &str,
+        id: &str,
+        make_id: impl Fn(String) -> Id<T>,
+        decode: F,
+    ) -> Result<Option<Doc<T>>, LoamError>
+    where
+        F: Fn(&CollectionSchema, &rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    {
+        let schema = self.require_collection_by_name(collection)?;
         let cols = select_fields_csv(schema);
         let sql = format!(
             "SELECT {cols} FROM \"{col_table}\" WHERE \"{id_col}\" = ?1",
@@ -158,19 +171,38 @@ impl DocReadCtx<'_> {
         Ok(self
             .conn
             .query_row(&sql, params![id], |row| {
+                let raw_id: String = row.get(0usize)?;
                 Ok(Doc {
-                    id: row.get(0usize)?,
-                    data: D::from_sql_row(row)?,
+                    id: make_id(raw_id),
+                    data: decode(schema, row)?,
                 })
             })
             .optional()?)
     }
 
-    pub(crate) fn get_meta<D: Document>(
+    pub(crate) fn get_typed<D: Document>(&self, id: &Id<D>) -> Result<Option<Doc<D>>, LoamError> {
+        validate_typed_id::<D>(id)?;
+        self.get_by_id(D::collection_name(), id.as_str(), D::id, |_, row| {
+            D::from_sql_row(row)
+        })
+    }
+
+    pub(crate) fn get_raw(&self, id: &Id) -> Result<Option<Doc>, LoamError> {
+        let collection = id.collection();
+        self.get_by_id(
+            collection,
+            id.as_str(),
+            |raw_id| Id::raw(collection.to_owned(), raw_id),
+            raw_fields_from_row,
+        )
+    }
+
+    pub(crate) fn get_meta_by_name(
         &self,
+        collection: &str,
         id: &str,
     ) -> Result<Option<DocMetaSummary>, LoamError> {
-        let schema = self.require_collection::<D>()?;
+        let schema = self.require_collection_by_name(collection)?;
         if !schema.replicated {
             return Ok(None);
         }
@@ -200,7 +232,7 @@ impl DocReadCtx<'_> {
         where_clause: Option<&str>,
         params: P,
     ) -> Result<Vec<Doc<D>>, LoamError> {
-        let schema = self.require_collection::<D>()?;
+        let schema = self.require_collection_by_name(D::collection_name())?;
         let cols = select_fields_csv(schema);
         let sql = match where_clause {
             Some(w) => format!("SELECT {cols} FROM \"{}\" WHERE {w}", schema.name),
@@ -208,8 +240,9 @@ impl DocReadCtx<'_> {
         };
         let mut stmt = self.conn.prepare(&sql)?;
         let mapped = stmt.query_map(params, |row| {
+            let raw_id: String = row.get(0usize)?;
             Ok(Doc {
-                id: row.get(0usize)?,
+                id: D::id(raw_id),
                 data: D::from_sql_row(row)?,
             })
         })?;
@@ -221,59 +254,37 @@ impl DocReadCtx<'_> {
     }
 }
 
-macro_rules! impl_doc_read_methods {
-    ($($lifetime:lifetime)?) => {
-        /// Queries a single live **Document** by ID from its **Present Table**.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`LoamError`] if the **Collection** is unregistered or extraction fails.
-        pub fn get<D: $crate::document::Document>(
-            &self,
-            id: &str,
-        ) -> Result<Option<$crate::document::Doc<D>>, $crate::error::LoamError> {
-            self.read_ctx().get(id)
-        }
-
-        /// Returns CRDT metadata (`updated_hlc`, `updated_by`, `is_stable`) for `id` if present.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`LoamError`] if the **Collection** is unregistered or metadata decoding fails.
-        pub fn get_meta<D: $crate::document::Document>(
-            &self,
-            id: &str,
-        ) -> Result<Option<$crate::doc_state::DocMetaSummary>, $crate::error::LoamError> {
-            self.read_ctx().get_meta::<D>(id)
-        }
-
-        /// Queries live **Document**s matching an optional SQL `WHERE` clause with no parameters.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`LoamError`] if the **Collection** is unregistered or SQL execution fails.
-        pub fn query<D: $crate::document::Document>(
-            &self,
-            where_clause: Option<&str>,
-        ) -> Result<Vec<$crate::document::Doc<D>>, $crate::error::LoamError> {
-            self.query_with_params(where_clause, [])
-        }
-
-        /// Queries live **Document**s matching an optional parameterized SQL `WHERE` clause.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`LoamError`] if the **Collection** is unregistered or SQL execution fails.
-        pub fn query_with_params<D: $crate::document::Document, P: rusqlite::Params>(
-            &self,
-            where_clause: Option<&str>,
-            params: P,
-        ) -> Result<Vec<$crate::document::Doc<D>>, $crate::error::LoamError> {
-            self.read_ctx().query_where(where_clause, params)
-        }
-    };
+pub(crate) fn validate_typed_id<D: Document>(id: &Id<D>) -> Result<(), LoamError> {
+    if id.collection() != D::collection_name() {
+        return Err(LoamError::InvalidSchema(format!(
+            "typed Id collection '{}' does not match Document Collection '{}'",
+            id.collection(),
+            D::collection_name()
+        )));
+    }
+    Ok(())
 }
-pub(crate) use impl_doc_read_methods;
+
+fn raw_fields_from_row(
+    schema: &CollectionSchema,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Fields> {
+    let mut fields = BTreeMap::new();
+    for (idx, field_def) in schema.fields.iter().enumerate() {
+        let col_idx = idx + 1;
+        let val_ref = row.get_ref(col_idx)?;
+        let sql_type = val_ref.data_type();
+        let val = value_ref_to_value(val_ref, field_def.field_type).map_err(|msg| {
+            rusqlite::Error::FromSqlConversionFailure(
+                col_idx,
+                sql_type,
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+            )
+        })?;
+        fields.insert(field_def.name.clone(), val);
+    }
+    Ok(Fields::from(fields))
+}
 
 fn select_fields_csv(schema: &CollectionSchema) -> String {
     let mut cols = Vec::with_capacity(1 + schema.fields.len());

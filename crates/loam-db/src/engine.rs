@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use loam_core::codec::{decode_parents, encode_parents};
-use loam_core::{Cid, Clock, DocKey, DocOp, EventBlock, Hlc, LwwStamp, NodeId, SystemClock};
+use loam_core::{Cid, Clock, DocOp, EventBlock, Hlc, Id, LwwStamp, NodeId, SystemClock};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::doc_state::DocState;
-use crate::document::{DocReadCtx, Document, impl_doc_read_methods};
+use crate::document::Document;
 use crate::error::LoamError;
 use crate::hooks::{HookState, install_hooks};
+use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed};
 use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::tx::LoamTx;
@@ -54,7 +55,7 @@ impl LoamConfig {
 /// # Examples
 ///
 /// ```
-/// use loam_core::{FieldType, NodeId};
+/// use loam_core::{FieldType, Fields, Id, NodeId};
 /// use loam_db::{CollectionSchema, FieldDef, LoamDb};
 ///
 /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
@@ -62,11 +63,8 @@ impl LoamConfig {
 ///     &CollectionSchema::new("notes").field(FieldDef::new("body", FieldType::Text, false)),
 /// )
 /// .unwrap();
-/// db.transaction(|tx| {
-///     tx.execute("INSERT INTO notes (_id, body) VALUES ('n1', 'hello')", [])?;
-///     Ok(())
-/// })
-/// .unwrap();
+/// let id = db.create_raw("notes", &Fields::new().set("body", "hello")).unwrap();
+/// assert!(db.get(&id).unwrap().is_some());
 /// ```
 pub struct LoamDb {
     conn: Connection,
@@ -197,13 +195,6 @@ impl LoamDb {
         })
     }
 
-    fn read_ctx(&self) -> DocReadCtx<'_> {
-        DocReadCtx {
-            conn: &self.conn,
-            schemas: &self.schemas,
-        }
-    }
-
     /// Registers a `#[collection(...)]` **Document** type and creates its **Present Table**, secondary
     /// indexes, and `<collection>_meta` view.
     ///
@@ -254,75 +245,23 @@ impl LoamDb {
         Ok(())
     }
 
-    /// Inserts `doc` in a single-operation transaction with an auto-generated RFC 9562 UUIDv7 `_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if the **Collection** is unregistered or SQLite execution fails.
-    pub fn insert<D: Document>(
-        &mut self,
-        doc: &D,
-    ) -> Result<(String, Option<EventBlock>), LoamError> {
-        self.transaction(|tx| tx.insert(doc))
-    }
+    impl_inherent_read!();
+    impl_inherent_write!();
 
-    /// Inserts `doc` with an explicit non-empty `id` in a single-operation transaction, failing if
-    /// `id` already exists.
+    /// Executes an atomic, panic-safe local read-write transaction over **Collection**s,
+    /// returning the closure's value directly.
     ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if `id` is empty, the **Collection** is unregistered, `id` already
-    /// exists, or SQLite execution fails.
-    pub fn insert_with_id<D: Document>(
-        &mut self,
-        id: &str,
-        doc: &D,
-    ) -> Result<Option<EventBlock>, LoamError> {
-        let (_, block) = self.transaction(|tx| tx.insert_with_id(id, doc))?;
-        Ok(block)
-    }
-
-    /// Upserts `doc` at `id` in a single-operation transaction, recording only fields whose values
-    /// actually changed via SQLite's C preupdate hook.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if `id` is empty, the **Collection** is unregistered, or SQLite
-    /// execution fails.
-    pub fn put<D: Document>(&mut self, id: &str, doc: &D) -> Result<Option<EventBlock>, LoamError> {
-        let (_, block) = self.transaction(|tx| tx.put(id, doc))?;
-        Ok(block)
-    }
-
-    /// Deletes a **Document** by `id` in a single-operation transaction.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if the **Collection** is unregistered or SQLite execution fails.
-    pub fn delete<D: Document>(
-        &mut self,
-        id: &str,
-    ) -> Result<(usize, Option<EventBlock>), LoamError> {
-        self.transaction(|tx| tx.delete::<D>(id))
-    }
-
-    impl_doc_read_methods!();
-
-    /// Executes an atomic, panic-safe local read-write transaction over **Collection**s.
-    ///
-    /// All **Document** and field mutations executed via typed methods, dynamic document helpers,
-    /// or raw SQL are intercepted via SQLite's C `sqlite3_preupdate_hook`, coalesced into a single
-    /// immutable [`EventBlock`] anchored to the **Materialized Frontier**, and committed in one
-    /// SQLite WAL frame.
-    ///
-    /// Returns `Ok((result, None))` if the transaction made zero net changes.
+    /// All **Document** and field mutations executed via key-addressed methods or raw SQL are
+    /// intercepted via SQLite's C `sqlite3_preupdate_hook`, coalesced into a single immutable
+    /// [`EventBlock`] anchored to the **Materialized Frontier** (elided on no-op or local-only
+    /// transactions), and committed in one SQLite WAL frame.
     ///
     /// # Errors
     ///
     /// Rolls back all SQLite and buffered hook state on error and returns [`LoamError`].
-    pub fn transaction<F, R>(&mut self, f: F) -> Result<(R, Option<EventBlock>), LoamError>
+    pub fn tx<F, R>(&mut self, f: F) -> Result<R, LoamError>
     where
-        F: FnOnce(&LoamTx<'_>) -> Result<R, LoamError>,
+        F: FnOnce(&mut LoamTx<'_>) -> Result<R, LoamError>,
     {
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
         {
@@ -339,13 +278,13 @@ impl LoamDb {
                 conn: &self.conn,
                 hook_state: &self.hook_state,
             };
-            let tx_handle = LoamTx::new(
+            let mut tx_handle = LoamTx::new(
                 tx_guard.conn,
                 &self.schemas,
                 &*self.config.clock,
                 &self.hook_state,
             );
-            let user_res = f(&tx_handle);
+            let user_res = f(&mut tx_handle);
             tx_guard.disarm_capture();
             match user_res {
                 Ok(val) => {
@@ -376,17 +315,17 @@ impl LoamDb {
 
         if mutations.is_empty() {
             self.conn.execute_batch("COMMIT;")?;
-            return Ok((out, None));
+            return Ok(out);
         }
 
         match self.seal_local_mutations(mutations) {
-            Ok((block, next_frontier)) => {
+            Ok(next_frontier) => {
                 if let Err(e) = self.conn.execute_batch("COMMIT;") {
                     let _ = self.conn.execute_batch("ROLLBACK;");
                     return Err(LoamError::Sqlite(e));
                 }
                 self.frontier = next_frontier;
-                Ok((out, Some(block)))
+                Ok(out)
             }
             Err(err) => {
                 let _ = self.conn.execute_batch("ROLLBACK;");
@@ -397,25 +336,24 @@ impl LoamDb {
 
     fn seal_local_mutations(
         &mut self,
-        mutations: BTreeMap<DocKey, DocOp>,
-    ) -> Result<(EventBlock, BTreeSet<Cid>), LoamError> {
+        mutations: BTreeMap<Id, DocOp>,
+    ) -> Result<BTreeSet<Cid>, LoamError> {
         let hlc = self.hlc.tick(self.config.clock.now_ms())?;
         let parents: Vec<Cid> = self.frontier.iter().copied().collect();
         let block = EventBlock::new(parents, mutations, hlc, self.config.node_id)?;
         let stamp = LwwStamp::new(block.hlc_ts, block.node_id);
 
         for (key, op) in &block.mutations {
-            let schema = self.schemas.get(&key.collection).ok_or_else(|| {
-                LoamError::UnknownSchemaItem(format!(
-                    "unregistered Collection '{}'",
-                    key.collection
-                ))
+            let collection = key.collection();
+            let doc_id = key.as_str();
+            let schema = self.schemas.get(collection).ok_or_else(|| {
+                LoamError::UnknownSchemaItem(format!("unregistered Collection '{collection}'"))
             })?;
             let existing_blob: Option<Vec<u8>> = self
                 .conn
                 .query_row(
                     "SELECT state_blob FROM _loam_doc_state WHERE collection = ?1 AND doc_id = ?2",
-                    params![key.collection, key.id],
+                    params![collection, doc_id],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -444,8 +382,8 @@ impl LoamDb {
                     is_stable = excluded.is_stable,
                     state_blob = excluded.state_blob",
                 params![
-                    key.collection,
-                    key.id,
+                    collection,
+                    doc_id,
                     i64::from(summary.is_live),
                     summary.updated_hlc.to_bytes().as_slice(),
                     summary.updated_by.0.as_slice(),
@@ -474,7 +412,7 @@ impl LoamDb {
         next_frontier.insert(block.cid);
         save_frontier(&self.conn, &next_frontier)?;
 
-        Ok((block, next_frontier))
+        Ok(next_frontier)
     }
 
     /// Returns the sorted CIDs currently forming the replica's **Materialized Frontier**.
@@ -557,6 +495,25 @@ impl LoamDb {
         Ok(LoamReader::new(reader, schemas))
     }
 }
+
+impl sealed::ReaderSealed for LoamDb {
+    fn read_parts(&self) -> (&Connection, &HashMap<String, CollectionSchema>) {
+        (&self.conn, &self.schemas)
+    }
+}
+
+impl Reader for LoamDb {}
+
+impl sealed::WriterSealed for LoamDb {
+    fn with_write_tx<F, R>(&mut self, f: F) -> Result<R, LoamError>
+    where
+        F: FnOnce(&mut LoamTx<'_>) -> Result<R, LoamError>,
+    {
+        self.tx(f)
+    }
+}
+
+impl Writer for LoamDb {}
 
 struct TxAbortGuard<'a> {
     conn: &'a Connection,

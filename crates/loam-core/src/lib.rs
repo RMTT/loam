@@ -11,4 +11,4 @@ pub mod model;
 
 pub use clock::{Clock, Hlc, LwwStamp, ManualClock, NodeId, SystemClock};
 pub use error::CoreError;
-pub use model::{Cid, DocKey, DocOp, EventBlock, FieldType, Value};
+pub use model::{Cid, DocOp, EventBlock, FieldType, Fields, Id, Value};

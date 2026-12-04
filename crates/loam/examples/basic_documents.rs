@@ -1,4 +1,4 @@
-use loam::{LoamDb, LoamError, NodeId, collection, params};
+use loam::{Fields, Id, LoamDb, LoamError, NodeId, collection, params};
 
 #[collection("projects")]
 #[derive(Debug, Clone, PartialEq)]
@@ -12,7 +12,7 @@ struct Project {
 #[collection("tasks", index("idx_tasks_project_done", "project_id", "done"))]
 #[derive(Debug, Clone, PartialEq)]
 struct Task {
-    project_id: String,
+    project_id: Id<Project>,
     title: String,
     votes: i64,
     done: bool,
@@ -35,19 +35,18 @@ fn main() -> Result<(), LoamError> {
     db.register::<Task>()?;
     db.register::<UiDraft>()?;
 
-    // Replicated Collection (`replicated = true` default): generates UUIDv7 `_id` + EventBlock.
+    // Replicated Collection (`replicated = true` default): returns typed Id<Project>.
     let project = Project {
         code: "LOAM".to_string(),
-        name: "Pipelined Merkle-CRDV Engine".to_string(),
+        name: "Pipelined Merkle-CRDT Engine".to_string(),
         budget: Some(125_000.0),
     };
-    let (project_id, insert_block) = db.insert(&project)?;
-    println!("Inserted Project Document _id={project_id}");
-    println!("Tx 1 EventBlock CID={}", insert_block.unwrap().cid);
+    let project_id = db.create(&project)?;
+    println!("Created Project Document _id={project_id}");
 
     // Atomic transaction mixing replicated Tasks AND local-only UiDraft ->
-    // EventBlock records ONLY replicated Task mutations!
-    let (task_id, batch_block) = db.transaction(|tx| {
+    // returns Id<Task> directly while EventBlock records ONLY replicated Task mutations!
+    let task_id = db.tx(|tx| {
         let t1 = Task {
             project_id: project_id.clone(),
             title: "Model Collections of CRDT Documents".to_string(),
@@ -55,46 +54,54 @@ fn main() -> Result<(), LoamError> {
             done: false,
             attachment: b"spec-v1".to_vec(),
         };
-        let t1_id = tx.insert(&t1)?;
+        let t1_id = tx.create(&t1)?;
 
         let draft = UiDraft {
             draft_note: "Local scratchpad note (not replicated)".to_string(),
         };
-        tx.insert_with_id(&t1_id, &draft)?;
+        tx.put(&UiDraft::id(t1_id.as_str()), &draft)?;
 
         Ok(t1_id)
     })?;
-    let batch_block = batch_block.unwrap();
+    let batch_block = db.export_blocks()?.pop().expect("replicated task created");
     println!(
         "Tx 2 EventBlock CID={} (replicated_mutations={} — local UiDraft excluded)",
         batch_block.cid,
         batch_block.mutations.len(),
     );
 
-    // Mutate fields on a fetched Doc<Task> and call `put`:
+    // Atomic read-modify-write via `update`:
     // C preupdate_hook diffs old vs. new and records ONLY `done` & `votes`.
-    let mut task = db.get::<Task>(&task_id)?.expect("task exists");
-    task.votes += 3;
-    task.done = true;
-    let patch_block = db.put(&task.id, &task.data)?.expect("fields changed");
+    let updated_task = db
+        .update(&task_id, |task| {
+            task.votes += 3;
+            task.done = true;
+        })?
+        .expect("task exists");
     println!(
-        "Tx 3 surgical field diff={:?}",
-        patch_block.mutations.values().collect::<Vec<_>>(),
+        "Updated task votes={} done={}",
+        updated_task.votes, updated_task.done
     );
 
-    // Purely local-only edit (`replicated = false`) commits to SQLite with None EventBlock.
-    let mut draft = db.get::<UiDraft>(&task_id)?.expect("draft exists");
-    draft.draft_note = "Updated local note".to_string();
-    assert!(db.put(&draft.id, &draft.data)?.is_none());
+    // Read-free field-level patch with fluent Fields builder:
+    db.patch(&task_id, Fields::new().set("votes", 12))?;
 
-    // Concurrent WAL LoamReader: SQL JOIN across replicated `tasks` and local `ui_drafts`!
+    // Purely local-only edit (`replicated = false`) commits to SQLite with no new EventBlock.
+    let blocks_before_local = db.export_blocks()?.len();
+    db.update(&UiDraft::id(task_id.as_str()), |draft| {
+        draft.draft_note = "Updated local note".to_string();
+    })?;
+    assert_eq!(db.export_blocks()?.len(), blocks_before_local);
+
+    // Concurrent WAL LoamReader: direct typed get AND cross-collection SQL JOIN!
     let reader = db.open_reader()?;
+    assert_eq!(reader.get(&task_id)?.map(|d| d.data.votes), Some(12));
     let joined: String = reader.query_row(
         "SELECT t.title || ' [' || d.draft_note || ']'
          FROM tasks t
          JOIN ui_drafts d ON d._id = t._id
          WHERE t.project_id = ?1",
-        params![&project_id],
+        params![project_id.as_str()],
         |row| row.get(0),
     )?;
     println!("WAL Reader cross-collection JOIN: {joined}");

@@ -1,7 +1,12 @@
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::clock::{Hlc, NodeId};
@@ -127,27 +132,325 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
-/// Key-value address `(collection, id)` identifying a single **Document**.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct DocKey {
-    /// Target **Collection** name.
-    pub collection: String,
-    /// Target **Document** identifier.
-    pub id: String,
+impl From<bool> for Value {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
 }
 
-impl DocKey {
-    /// Constructs a new [`DocKey`].
-    #[must_use]
-    pub fn new(collection: impl Into<String>, id: impl Into<String>) -> Self {
-        Self {
-            collection: collection.into(),
-            id: id.into(),
+impl From<i64> for Value {
+    fn from(v: i64) -> Self {
+        Self::Integer(v)
+    }
+}
+
+impl From<i32> for Value {
+    fn from(v: i32) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
+
+impl From<f64> for Value {
+    fn from(v: f64) -> Self {
+        Self::Real(v)
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Self {
+        Self::Text(v)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(v: &str) -> Self {
+        Self::Text(v.to_owned())
+    }
+}
+
+impl From<Vec<u8>> for Value {
+    fn from(v: Vec<u8>) -> Self {
+        Self::Bytes(v)
+    }
+}
+
+impl From<&[u8]> for Value {
+    fn from(v: &[u8]) -> Self {
+        Self::Bytes(v.to_vec())
+    }
+}
+
+impl<T> From<Id<T>> for Value {
+    fn from(v: Id<T>) -> Self {
+        Self::Text(v.id)
+    }
+}
+
+impl<T> From<&Id<T>> for Value {
+    fn from(v: &Id<T>) -> Self {
+        Self::Text(v.id.clone())
+    }
+}
+
+impl<T: Into<Self>> From<Option<T>> for Value {
+    fn from(v: Option<T>) -> Self {
+        match v {
+            Some(inner) => inner.into(),
+            None => Self::Null,
         }
     }
 }
 
-/// Coalesced mutation applied to one [`DocKey`] within an [`EventBlock`].
+/// Fluent canonical field map used for read-free patches and dynamic **Document** payloads.
+///
+/// Dereferences to [`BTreeMap<String, Value>`] while providing ergonomic [`Self::set`] (builder)
+/// and [`Self::insert_value`] (in-place) helpers backed by `Into<Value>`.
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::{Fields, Value};
+///
+/// let fields = Fields::new().set("votes", 12).set("done", true);
+/// assert_eq!(fields.get("votes"), Some(&Value::Integer(12)));
+/// assert_eq!(fields.get("done"), Some(&Value::Bool(true)));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fields(BTreeMap<String, Value>);
+
+impl Fields {
+    /// Creates an empty [`Fields`] map.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    /// Inserts `(key, value)` and returns `self` for fluent chaining.
+    #[must_use]
+    pub fn set(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.0.insert(key.into(), value.into());
+        self
+    }
+
+    /// Inserts `(key, value)` in place and returns `&mut self`.
+    pub fn insert_value(&mut self, key: impl Into<String>, value: impl Into<Value>) -> &mut Self {
+        self.0.insert(key.into(), value.into());
+        self
+    }
+
+    /// Borrows the underlying canonical `BTreeMap<String, Value>`.
+    #[must_use]
+    pub const fn as_map(&self) -> &BTreeMap<String, Value> {
+        &self.0
+    }
+
+    /// Unwraps the underlying `BTreeMap<String, Value>`.
+    #[must_use]
+    pub fn into_map(self) -> BTreeMap<String, Value> {
+        self.0
+    }
+}
+
+impl Deref for Fields {
+    type Target = BTreeMap<String, Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Fields {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<BTreeMap<String, Value>> for Fields {
+    fn from(map: BTreeMap<String, Value>) -> Self {
+        Self(map)
+    }
+}
+
+impl From<Fields> for BTreeMap<String, Value> {
+    fn from(fields: Fields) -> Self {
+        fields.0
+    }
+}
+
+impl<K: Into<String>, V: Into<Value>> FromIterator<(K, V)> for Fields {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        Self(
+            iter.into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        )
+    }
+}
+
+/// Universal **Document** address `(collection, id)` parameterized by document type `T`.
+///
+/// Typed addresses (`Id<Task>`) carry compile-time **Collection** type safety with zero-allocation
+/// `Cow::Borrowed` collection names, while untyped addresses (`Id` = `Id<Fields>`) address dynamic
+/// **Document**s and serve as the canonical key inside [`EventBlock::mutations`].
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::Id;
+///
+/// let key = Id::raw("users", "u1");
+/// assert_eq!(key.collection(), "users");
+/// assert_eq!(key.as_str(), "u1");
+/// ```
+pub struct Id<T = Fields> {
+    collection: Cow<'static, str>,
+    id: String,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl Id<Fields> {
+    /// Constructs an untyped dynamic [`Id`] addressing `(collection, id)`.
+    ///
+    /// Static `&'static str` collection names avoid heap allocation via [`Cow::Borrowed`].
+    #[must_use]
+    pub fn raw(collection: impl Into<Cow<'static, str>>, id: impl Into<String>) -> Self {
+        Self {
+            collection: collection.into(),
+            id: id.into(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Id<T> {
+    /// Internal constructor used by `loam_db::Document::id` to build typed addresses.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_parts(collection: impl Into<Cow<'static, str>>, id: impl Into<String>) -> Self {
+        Self {
+            collection: collection.into(),
+            id: id.into(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the target **Collection** name.
+    #[must_use]
+    pub fn collection(&self) -> &str {
+        self.collection.as_ref()
+    }
+
+    /// Returns the raw **Document** `_id` string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.id
+    }
+
+    /// Clones this address as an untyped [`Id`] (`Id<Fields>`).
+    #[must_use]
+    pub fn untyped(&self) -> Id {
+        Id {
+            collection: self.collection.clone(),
+            id: self.id.clone(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Converts this address into an untyped [`Id`] (`Id<Fields>`) without copying.
+    #[must_use]
+    pub fn into_untyped(self) -> Id {
+        Id {
+            collection: self.collection,
+            id: self.id,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Clone for Id<T> {
+    fn clone(&self) -> Self {
+        Self {
+            collection: self.collection.clone(),
+            id: self.id.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> PartialEq for Id<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.collection.as_ref() == other.collection.as_ref() && self.id == other.id
+    }
+}
+
+impl<T> Eq for Id<T> {}
+
+impl<T> PartialOrd for Id<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for Id<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.collection.as_ref(), self.id.as_str())
+            .cmp(&(other.collection.as_ref(), other.id.as_str()))
+    }
+}
+
+impl<T> Hash for Id<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.collection.as_ref().hash(state);
+        self.id.hash(state);
+    }
+}
+
+impl<T> fmt::Debug for Id<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Id({}:{})", self.collection, self.id)
+    }
+}
+
+impl<T> fmt::Display for Id<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.id)
+    }
+}
+
+impl<T> AsRef<str> for Id<T> {
+    fn as_ref(&self) -> &str {
+        &self.id
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct IdWire<'a> {
+    collection: Cow<'a, str>,
+    id: Cow<'a, str>,
+}
+
+impl<T> Serialize for Id<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = IdWire {
+            collection: Cow::Borrowed(self.collection.as_ref()),
+            id: Cow::Borrowed(&self.id),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de, T> Deserialize<'de> for Id<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = IdWire::deserialize(deserializer)?;
+        Ok(Self {
+            collection: Cow::Owned(wire.collection.into_owned()),
+            id: wire.id.into_owned(),
+            _marker: PhantomData,
+        })
+    }
+}
+
+/// Coalesced mutation applied to one [`Id`] within an [`EventBlock`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocOp {
     /// Upsert of one or more field values on the target **Document**.
@@ -166,11 +469,11 @@ pub enum DocOp {
 ///
 /// ```
 /// use std::collections::BTreeMap;
-/// use loam_core::{DocKey, DocOp, EventBlock, Hlc, NodeId, Value};
+/// use loam_core::{DocOp, EventBlock, Hlc, Id, NodeId, Value};
 ///
 /// let mut mutations = BTreeMap::new();
 /// mutations.insert(
-///     DocKey::new("users", "u1"),
+///     Id::raw("users", "u1"),
 ///     DocOp::Upsert(BTreeMap::from([("name".to_string(), Value::Text("Alice".to_string()))])),
 /// );
 /// let hlc = Hlc::new(1_700_000_000_000, 0);
@@ -184,7 +487,7 @@ pub struct EventBlock {
     /// Sorted, deduplicated **Materialized Frontier** CIDs observed at creation time.
     pub parents: Vec<Cid>,
     /// Canonical map of **Document** and field mutations produced by the transaction.
-    pub mutations: BTreeMap<DocKey, DocOp>,
+    pub mutations: BTreeMap<Id, DocOp>,
     /// Hybrid Logical Clock timestamp.
     pub hlc_ts: Hlc,
     /// Originating replica identifier.
@@ -199,7 +502,7 @@ impl EventBlock {
     /// Returns [`CoreError::InvalidEncoding`] if the block payload exceeds binary length limits.
     pub fn new(
         mut parents: Vec<Cid>,
-        mutations: BTreeMap<DocKey, DocOp>,
+        mutations: BTreeMap<Id, DocOp>,
         hlc_ts: Hlc,
         node_id: NodeId,
     ) -> Result<Self, CoreError> {

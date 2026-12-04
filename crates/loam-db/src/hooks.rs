@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use loam_core::{CoreError, DocKey, DocOp, FieldType, Value};
+use loam_core::{CoreError, DocOp, FieldType, Id, Value};
 use rusqlite::Connection;
 use rusqlite::hooks::PreUpdateCase;
 use rusqlite::types::ValueRef;
@@ -34,7 +34,7 @@ enum StepOp {
 pub(crate) struct HookState {
     pub(crate) capture_enabled: bool,
     pub(crate) schemas: Arc<HashMap<String, CollectionSchema>>,
-    docs: BTreeMap<DocKey, TrackedDoc>,
+    docs: BTreeMap<Id, TrackedDoc>,
     stmt_ops: Vec<(String, StepOp)>,
     stmt_error: Option<LoamError>,
     hook_error: Option<LoamError>,
@@ -78,18 +78,18 @@ impl HookState {
         self.stmt_error = None;
     }
 
-    pub(crate) fn snapshot_docs(&self) -> BTreeMap<DocKey, TrackedDoc> {
+    pub(crate) fn snapshot_docs(&self) -> BTreeMap<Id, TrackedDoc> {
         self.docs.clone()
     }
 
-    pub(crate) fn restore_docs(&mut self, snapshot: BTreeMap<DocKey, TrackedDoc>) {
+    pub(crate) fn restore_docs(&mut self, snapshot: BTreeMap<Id, TrackedDoc>) {
         self.docs = snapshot;
         self.stmt_ops.clear();
         self.stmt_error = None;
     }
 
     fn record_insert(&mut self, collection: &str, doc: ExtractedDoc, from_id_rename: bool) {
-        let key = DocKey::new(collection, doc.id);
+        let key = Id::raw(collection.to_owned(), doc.id);
         match self.docs.get_mut(&key) {
             None => {
                 self.docs.insert(
@@ -111,7 +111,7 @@ impl HookState {
     }
 
     fn record_delete(&mut self, collection: &str, doc: ExtractedDoc) {
-        let key = DocKey::new(collection, doc.id);
+        let key = Id::raw(collection.to_owned(), doc.id);
         match self.docs.get_mut(&key) {
             None => {
                 self.docs.insert(
@@ -140,7 +140,7 @@ impl HookState {
             self.record_insert(collection, new_doc, true);
             return;
         }
-        let key = DocKey::new(collection, new_doc.id);
+        let key = Id::raw(collection.to_owned(), new_doc.id);
         match self.docs.get_mut(&key) {
             None => {
                 self.docs.insert(
@@ -159,7 +159,7 @@ impl HookState {
     }
 
     /// Drains buffered C-hook changes into canonical coalesced [`DocOp`]s.
-    pub(crate) fn take_coalesced(&mut self) -> Result<BTreeMap<DocKey, DocOp>, LoamError> {
+    pub(crate) fn take_coalesced(&mut self) -> Result<BTreeMap<Id, DocOp>, LoamError> {
         if let Some(err) = self.hook_error.take() {
             self.reset_tx();
             return Err(err);
@@ -300,7 +300,7 @@ fn value_ref_to_id(v: ValueRef<'_>) -> Result<String, LoamError> {
     }
 }
 
-fn value_ref_to_value(v: ValueRef<'_>, expected: FieldType) -> Result<Value, String> {
+pub(crate) fn value_ref_to_value(v: ValueRef<'_>, expected: FieldType) -> Result<Value, String> {
     match (v, expected) {
         (ValueRef::Null, _) => Ok(Value::Null),
         (ValueRef::Integer(n), FieldType::Bool) => Ok(Value::Bool(n != 0)),

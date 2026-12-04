@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::CoreError;
-use crate::model::{Cid, DocKey, DocOp, Value};
+use crate::model::{Cid, DocOp, Id, Value};
 
 /// Appends a big-endian `u32` to `buf`.
 pub fn put_u32(buf: &mut Vec<u8>, v: u32) {
@@ -250,12 +250,12 @@ pub fn decode_parents(bytes: &[u8]) -> Result<Vec<Cid>, CoreError> {
 /// # Errors
 ///
 /// Returns [`CoreError::InvalidEncoding`] if any collection count or payload exceeds `u32::MAX`.
-pub fn encode_mutations(mutations: &BTreeMap<DocKey, DocOp>) -> Result<Vec<u8>, CoreError> {
+pub fn encode_mutations(mutations: &BTreeMap<Id, DocOp>) -> Result<Vec<u8>, CoreError> {
     let mut buf = Vec::new();
     put_len(&mut buf, mutations.len())?;
     for (key, op) in mutations {
-        put_str(&mut buf, &key.collection)?;
-        put_str(&mut buf, &key.id)?;
+        put_str(&mut buf, key.collection())?;
+        put_str(&mut buf, key.as_str())?;
         match op {
             DocOp::DeleteDoc => buf.push(0),
             DocOp::Upsert(fields) => {
@@ -276,7 +276,7 @@ pub fn encode_mutations(mutations: &BTreeMap<DocKey, DocOp>) -> Result<Vec<u8>, 
 /// # Errors
 ///
 /// Returns [`CoreError::InvalidEncoding`] if malformed or containing trailing bytes.
-pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<DocKey, DocOp>, CoreError> {
+pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> {
     let mut reader = BinaryReader::new(bytes);
     let count = reader.read_u32()? as usize;
     let mut map = BTreeMap::new();
@@ -301,7 +301,7 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<DocKey, DocOp>, CoreErr
                 )));
             }
         };
-        map.insert(DocKey { collection, id }, op);
+        map.insert(Id::raw(collection, id), op);
     }
     if !reader.is_empty() {
         return Err(CoreError::InvalidEncoding(

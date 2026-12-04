@@ -1,12 +1,13 @@
 //! Local-first Pipelined Merkle-CRDT **Document** database with SQL **Present Table** support.
 //!
 //! Declare replicated or local-only **Collection**s with [`#[collection]`](loam_macros::collection)
-//! and interact with **Document**s through [`LoamDb`], [`LoamTx`], [`LoamReader`], and [`Doc`].
+//! and operate on **Document**s directly via typed [`Id<T>`] or dynamic [`Id`] addresses across
+//! [`LoamDb`], [`LoamTx`], and [`LoamReader`].
 //!
 //! # Examples
 //!
 //! ```
-//! use loam::{collection, Doc, LoamDb, NodeId};
+//! use loam::{Doc, Fields, LoamDb, NodeId, collection};
 //!
 //! #[collection("todos")]
 //! #[derive(Debug, Clone, PartialEq)]
@@ -29,24 +30,26 @@
 //!     title: "Model CRDT Documents".to_string(),
 //!     done: false,
 //! };
-//! let (id, todo_block) = db.insert(&item).unwrap();
-//! assert!(todo_block.is_some());
-//! assert_eq!(db.get::<Todo>(&id).unwrap(), Some(Doc::new(&id, item)));
+//! let id = db.create(&item).unwrap();
+//! assert_eq!(db.get(&id).unwrap(), Some(Doc::new(id.clone(), item)));
+//!
+//! db.patch(&id, Fields::new().set("done", true)).unwrap();
+//! assert!(db.get(&id).unwrap().unwrap().done);
 //!
 //! let pref = UiPref {
 //!     theme: "dark".to_string(),
 //! };
-//! let pref_block = db.insert_with_id("appearance", &pref).unwrap();
-//! assert!(pref_block.is_none(), "local-only collection emits no EventBlock");
+//! db.put(&UiPref::id("appearance"), &pref).unwrap();
+//! assert_eq!(db.export_blocks().unwrap().len(), 2, "local-only collection emits no EventBlock");
 //! ```
 
 pub use loam_core::{
-    Cid, Clock, CoreError, DocKey, DocOp, EventBlock, FieldType, Hlc, LwwStamp, ManualClock,
+    Cid, Clock, CoreError, DocOp, EventBlock, FieldType, Fields, Hlc, Id, LwwStamp, ManualClock,
     NodeId, SystemClock, Value,
 };
 pub use loam_db::{
-    CollectionSchema, DOC_ID_COLUMN, Doc, DocMetaSummary, Document, FieldDef, IndexDef, LoamConfig,
-    LoamDb, LoamError, LoamReader, LoamTx, generate_uuid_v7,
+    CollectionSchema, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget, Document, FieldDef, IndexDef,
+    LoamConfig, LoamDb, LoamError, LoamReader, LoamTx, Reader, Writer, generate_uuid_v7,
 };
 pub use loam_macros::collection;
 pub use rusqlite::{self, params};

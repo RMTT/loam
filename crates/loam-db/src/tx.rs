@@ -1,24 +1,23 @@
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use loam_core::{Clock, DocKey, Value};
+use loam_core::{Clock, Id, Value};
 use rusqlite::types::{ToSqlOutput, ValueRef};
-use rusqlite::{Connection, Params, params};
+use rusqlite::{Connection, OptionalExtension, Params, params};
 
-use crate::document::{DocReadCtx, Document, generate_uuid_v7, impl_doc_read_methods};
+use crate::document::generate_uuid_v7;
 use crate::error::LoamError;
 use crate::hooks::{HookState, TrackedDoc};
+use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed};
 use crate::schema::{CollectionSchema, DOC_ID_COLUMN};
 
-/// Handle passed to [`crate::LoamDb::transaction`] closures supporting typed [`Document`]
-/// operations, nested savepoints, dynamic KV-CRDT document helpers, and raw SQL statements.
+/// Handle passed to [`crate::LoamDb::tx`] closures supporting key-addressed **Document** reads and
+/// writes, nested savepoints, and raw SQL statements.
 ///
 /// # Examples
 ///
 /// ```
-/// use std::collections::BTreeMap;
-/// use loam_core::{FieldType, NodeId, Value};
+/// use loam_core::{FieldType, Fields, Id, NodeId};
 /// use loam_db::{CollectionSchema, FieldDef, LoamDb};
 ///
 /// let mut db = LoamDb::open_in_memory(NodeId([2u8; 32])).unwrap();
@@ -26,8 +25,8 @@ use crate::schema::{CollectionSchema, DOC_ID_COLUMN};
 ///     &CollectionSchema::new("items").field(FieldDef::new("qty", FieldType::Integer, false)),
 /// )
 /// .unwrap();
-/// db.transaction(|tx| {
-///     tx.put_doc("items", "i1", &BTreeMap::from([("qty".to_string(), Value::Integer(5))]))?;
+/// db.tx(|tx| {
+///     tx.put(&Id::raw("items", "i1"), &Fields::new().set("qty", 5))?;
 ///     Ok(())
 /// })
 /// .unwrap();
@@ -37,7 +36,7 @@ pub struct LoamTx<'a> {
     schemas: &'a HashMap<String, CollectionSchema>,
     clock: &'a dyn Clock,
     hook_state: &'a Arc<Mutex<HookState>>,
-    savepoint_depth: Cell<usize>,
+    savepoint_depth: usize,
 }
 
 impl<'a> LoamTx<'a> {
@@ -52,14 +51,7 @@ impl<'a> LoamTx<'a> {
             schemas,
             clock,
             hook_state,
-            savepoint_depth: Cell::new(0),
-        }
-    }
-
-    fn read_ctx(&self) -> DocReadCtx<'_> {
-        DocReadCtx {
-            conn: self.conn,
-            schemas: self.schemas,
+            savepoint_depth: 0,
         }
     }
 
@@ -98,11 +90,11 @@ impl<'a> LoamTx<'a> {
     /// # Errors
     ///
     /// Returns [`LoamError`] if savepoint creation/release fails or `f` returns an error.
-    pub fn savepoint<F, R>(&self, f: F) -> Result<R, LoamError>
+    pub fn savepoint<F, R>(&mut self, f: F) -> Result<R, LoamError>
     where
-        F: FnOnce(&LoamTx<'_>) -> Result<R, LoamError>,
+        F: FnOnce(&mut LoamTx<'_>) -> Result<R, LoamError>,
     {
-        let depth = self.savepoint_depth.get() + 1;
+        let depth = self.savepoint_depth + 1;
         let sp_name = format!("_loam_sp_{depth}");
         let snapshot = {
             let guard = self
@@ -113,25 +105,22 @@ impl<'a> LoamTx<'a> {
         };
         self.conn
             .execute_batch(&format!("SAVEPOINT \"{sp_name}\";"))?;
-        self.savepoint_depth.set(depth);
 
         let sp_guard = SavepointGuard {
             conn: self.conn,
             hook_state: self.hook_state,
             sp_name: &sp_name,
             snapshot: Some(snapshot),
-            depth_cell: &self.savepoint_depth,
-            prev_depth: depth - 1,
         };
 
-        let nested = LoamTx {
+        let mut nested = LoamTx {
             conn: self.conn,
             schemas: self.schemas,
             clock: self.clock,
             hook_state: self.hook_state,
-            savepoint_depth: Cell::new(depth),
+            savepoint_depth: depth,
         };
-        match f(&nested) {
+        match f(&mut nested) {
             Ok(val) => {
                 sp_guard.release()?;
                 Ok(val)
@@ -143,91 +132,36 @@ impl<'a> LoamTx<'a> {
         }
     }
 
-    /// Inserts `doc` into its **Collection** with an auto-generated RFC 9562 UUIDv7 `_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if the **Collection** is unregistered or SQLite execution fails.
-    pub fn insert<D: Document>(&self, doc: &D) -> Result<String, LoamError> {
-        let target_id = generate_uuid_v7(self.clock.now_ms());
-        let fields = doc.to_fields();
-        self.insert_doc(D::collection_name(), &target_id, &fields)?;
-        Ok(target_id)
-    }
-
-    /// Inserts `doc` into its **Collection** with an explicit non-empty `id`, failing on
-    /// duplicate IDs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if `id` is empty, the **Collection** is unregistered, `id` already
-    /// exists, or SQLite execution fails.
-    pub fn insert_with_id<D: Document>(&self, id: &str, doc: &D) -> Result<(), LoamError> {
-        if id.is_empty() {
-            return Err(LoamError::InvalidSchema(format!(
-                "insert_with_id on '{}' requires a non-empty id; use insert to generate a UUIDv7",
-                D::collection_name()
-            )));
-        }
-        let fields = doc.to_fields();
-        self.insert_doc(D::collection_name(), id, &fields)
-    }
-
-    /// Upserts `doc` at `id` in its **Collection** (capturing only modified fields via C hooks).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if `id` is empty, the **Collection** is unregistered, or SQLite
-    /// execution fails.
-    pub fn put<D: Document>(&self, id: &str, doc: &D) -> Result<(), LoamError> {
-        if id.is_empty() {
-            return Err(LoamError::InvalidSchema(format!(
-                "put on '{}' requires a non-empty id; use insert to generate a UUIDv7",
-                D::collection_name()
-            )));
-        }
-        let fields = doc.to_fields();
-        self.put_doc(D::collection_name(), id, &fields)
-    }
-
-    /// Deletes a **Document** by `id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if the **Collection** is unregistered or SQLite fails.
-    pub fn delete<D: Document>(&self, id: &str) -> Result<usize, LoamError> {
-        self.delete_doc(D::collection_name(), id)
-    }
-
-    impl_doc_read_methods!();
+    impl_inherent_read!();
+    impl_inherent_write!();
 
     /// Executes an arbitrary parameterized SQL statement inside the active transaction.
     ///
     /// Raw transaction-control SQL (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`)
-    /// is rejected so C-hook capture stays consistent with SQLite; use [`crate::LoamDb::transaction`]
-    /// and [`Self::savepoint`] instead.
+    /// is rejected so C-hook capture stays consistent with SQLite; use [`crate::LoamDb::tx`] and
+    /// [`Self::savepoint`] instead.
     ///
     /// # Errors
     ///
     /// Returns [`LoamError::Aborted`] on raw transaction-control SQL or [`LoamError::Sqlite`] if
     /// SQLite execution fails.
-    pub fn execute(&self, sql: &str, params: impl Params) -> Result<usize, LoamError> {
+    pub fn execute(&mut self, sql: &str, params: impl Params) -> Result<usize, LoamError> {
         if is_transaction_control_sql(sql) {
             return Err(LoamError::Aborted(
-                "raw transaction/savepoint SQL is forbidden inside LoamTx::execute; use LoamDb::transaction or LoamTx::savepoint"
+                "raw transaction/savepoint SQL is forbidden inside LoamTx::execute; use LoamDb::tx or LoamTx::savepoint"
                     .to_string(),
             ));
         }
         self.run_statement(|conn| conn.execute(sql, params))
     }
 
-    fn insert_doc(
-        &self,
+    pub(crate) fn create_doc(
+        &mut self,
         collection: &str,
-        doc_id: &str,
         fields: &BTreeMap<String, Value>,
-    ) -> Result<(), LoamError> {
-        let prepared = self.prepare_doc_bindings(collection, doc_id, fields)?;
+    ) -> Result<String, LoamError> {
+        let target_id = generate_uuid_v7(self.clock.now_ms());
+        let prepared = self.prepare_doc_bindings(collection, &target_id, fields)?;
         let sql = format!(
             "INSERT INTO \"{}\" ({}) VALUES ({})",
             prepared.schema.name,
@@ -237,20 +171,20 @@ impl<'a> LoamTx<'a> {
         self.run_statement(|conn| {
             conn.execute(&sql, rusqlite::params_from_iter(prepared.param_refs))
         })?;
-        Ok(())
+        Ok(target_id)
     }
 
-    /// Dynamically upserts all fields of `(collection, doc_id)` via the C preupdate hook pipeline.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if `collection` or any field is unknown or SQLite rejects `NOT NULL`.
-    pub fn put_doc(
-        &self,
+    pub(crate) fn put_doc(
+        &mut self,
         collection: &str,
         doc_id: &str,
         fields: &BTreeMap<String, Value>,
     ) -> Result<(), LoamError> {
+        if doc_id.is_empty() {
+            return Err(LoamError::InvalidSchema(format!(
+                "put on '{collection}' requires a non-empty id; use create to generate a UUIDv7"
+            )));
+        }
         let prepared = self.prepare_doc_bindings(collection, doc_id, fields)?;
         let updates: Vec<String> = prepared
             .schema
@@ -311,23 +245,24 @@ impl<'a> LoamTx<'a> {
         })
     }
 
-    /// Partially updates specific fields of an existing **Document** `(collection, doc_id)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if `collection` or any field is unknown or SQLite execution fails.
-    pub fn patch_doc(
-        &self,
+    pub(crate) fn patch_doc(
+        &mut self,
         collection: &str,
         doc_id: &str,
         fields: &BTreeMap<String, Value>,
-    ) -> Result<usize, LoamError> {
-        if fields.is_empty() {
-            return Ok(0);
-        }
+    ) -> Result<bool, LoamError> {
         let schema = self.schemas.get(collection).ok_or_else(|| {
             LoamError::UnknownSchemaItem(format!("unknown Collection '{collection}'"))
         })?;
+        if fields.is_empty() {
+            let exists_sql =
+                format!("SELECT 1 FROM \"{collection}\" WHERE \"{DOC_ID_COLUMN}\" = ?1 LIMIT 1");
+            let exists: Option<i64> = self
+                .conn
+                .query_row(&exists_sql, params![doc_id], |r| r.get(0))
+                .optional()?;
+            return Ok(exists.is_some());
+        }
         let mut assignments = Vec::with_capacity(fields.len());
         let mut param_refs: Vec<ToSqlOutput<'_>> = Vec::with_capacity(1 + fields.len());
         param_refs.push(ToSqlOutput::Borrowed(ValueRef::Text(doc_id.as_bytes())));
@@ -344,43 +279,55 @@ impl<'a> LoamTx<'a> {
             "UPDATE \"{collection}\" SET {} WHERE \"{DOC_ID_COLUMN}\" = ?1",
             assignments.join(", "),
         );
-        self.run_statement(|conn| conn.execute(&sql, rusqlite::params_from_iter(param_refs)))
+        let updated =
+            self.run_statement(|conn| conn.execute(&sql, rusqlite::params_from_iter(param_refs)))?;
+        Ok(updated > 0)
     }
 
-    /// Dynamically deletes `doc_id` from `collection`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if `collection` is unknown or SQLite execution fails.
-    pub fn delete_doc(&self, collection: &str, doc_id: &str) -> Result<usize, LoamError> {
+    pub(crate) fn delete_doc(&mut self, collection: &str, doc_id: &str) -> Result<bool, LoamError> {
         if !self.schemas.contains_key(collection) {
             return Err(LoamError::UnknownSchemaItem(format!(
                 "unknown Collection '{collection}'"
             )));
         }
         let sql = format!("DELETE FROM \"{collection}\" WHERE \"{DOC_ID_COLUMN}\" = ?1");
-        self.run_statement(|conn| conn.execute(&sql, params![doc_id]))
+        let deleted = self.run_statement(|conn| conn.execute(&sql, params![doc_id]))?;
+        Ok(deleted > 0)
     }
 }
+
+impl sealed::ReaderSealed for LoamTx<'_> {
+    fn read_parts(&self) -> (&Connection, &HashMap<String, CollectionSchema>) {
+        (self.conn, self.schemas)
+    }
+}
+
+impl Reader for LoamTx<'_> {}
+
+impl sealed::WriterSealed for LoamTx<'_> {
+    fn with_write_tx<F, R>(&mut self, f: F) -> Result<R, LoamError>
+    where
+        F: FnOnce(&mut LoamTx<'_>) -> Result<R, LoamError>,
+    {
+        f(self)
+    }
+}
+
+impl Writer for LoamTx<'_> {}
 
 struct SavepointGuard<'a> {
     conn: &'a Connection,
     hook_state: &'a Arc<Mutex<HookState>>,
     sp_name: &'a str,
-    snapshot: Option<BTreeMap<DocKey, TrackedDoc>>,
-    depth_cell: &'a Cell<usize>,
-    prev_depth: usize,
+    snapshot: Option<BTreeMap<Id, TrackedDoc>>,
 }
 
 impl SavepointGuard<'_> {
     fn release(mut self) -> Result<(), LoamError> {
         let conn = self.conn;
         let sp_name = self.sp_name;
-        let depth_cell = self.depth_cell;
-        let prev_depth = self.prev_depth;
         self.snapshot = None;
         std::mem::forget(self);
-        depth_cell.set(prev_depth);
         conn.execute_batch(&format!("RELEASE SAVEPOINT \"{sp_name}\";"))?;
         Ok(())
     }
@@ -388,7 +335,6 @@ impl SavepointGuard<'_> {
 
 impl Drop for SavepointGuard<'_> {
     fn drop(&mut self) {
-        self.depth_cell.set(self.prev_depth);
         if let Some(snapshot) = self.snapshot.take()
             && let Ok(mut guard) = self.hook_state.lock()
         {

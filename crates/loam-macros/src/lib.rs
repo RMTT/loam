@@ -307,6 +307,14 @@ fn impl_document(
     }
 
     Ok(quote! {
+        impl #impl_generics #struct_name #ty_generics #where_clause {
+            /// Constructs a typed `Id<Self>` addressing `id` in this **Collection**.
+            #[must_use]
+            pub fn id(id: impl ::std::convert::Into<::std::string::String>) -> #rt::Id<Self> {
+                <#struct_name #ty_generics as #rt::Document>::id(id)
+            }
+        }
+
         impl #impl_generics #rt::Document for #struct_name #ty_generics #where_clause {
             fn collection_name() -> &'static str {
                 #collection_name
@@ -339,13 +347,27 @@ fn impl_document(
 }
 
 #[derive(Clone, Copy)]
-enum ScalarKind {
+enum ScalarKind<'a> {
     String,
     I64,
     I32,
     Bool,
     F64,
     Bytes,
+    TypedId(&'a Type),
+}
+
+fn single_type_arg(args: &PathArguments) -> Option<&Type> {
+    let PathArguments::AngleBracketed(bracketed) = args else {
+        return None;
+    };
+    if bracketed.args.len() != 1 {
+        return None;
+    }
+    match bracketed.args.first()? {
+        GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    }
 }
 
 fn unwrap_option_type(ty: &Type) -> Option<&Type> {
@@ -356,19 +378,10 @@ fn unwrap_option_type(ty: &Type) -> Option<&Type> {
     if last.ident != "Option" {
         return None;
     }
-    let PathArguments::AngleBracketed(args) = &last.arguments else {
-        return None;
-    };
-    if args.args.len() != 1 {
-        return None;
-    }
-    match args.args.first()? {
-        GenericArgument::Type(inner) => Some(inner),
-        _ => None,
-    }
+    single_type_arg(&last.arguments)
 }
 
-fn parse_scalar_kind(ty: &Type) -> Option<ScalarKind> {
+fn parse_scalar_kind(ty: &Type) -> Option<ScalarKind<'_>> {
     let Type::Path(tp) = ty else {
         return None;
     };
@@ -379,14 +392,9 @@ fn parse_scalar_kind(ty: &Type) -> Option<ScalarKind> {
         "i32" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::I32),
         "bool" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::Bool),
         "f64" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::F64),
+        "Id" => single_type_arg(&last.arguments).map(ScalarKind::TypedId),
         "Vec" => {
-            let PathArguments::AngleBracketed(args) = &last.arguments else {
-                return None;
-            };
-            if args.args.len() != 1 {
-                return None;
-            }
-            if let GenericArgument::Type(Type::Path(inner_tp)) = args.args.first()?
+            if let Some(Type::Path(inner_tp)) = single_type_arg(&last.arguments)
                 && inner_tp
                     .path
                     .segments
@@ -419,12 +427,12 @@ fn classify_field_type(
     let Some(kind) = parse_scalar_kind(inner_ty) else {
         return Err(syn::Error::new_spanned(
             ty,
-            "unsupported field type in #[collection] (supported: String, i64, i32, bool, f64, Vec<u8>, Option<T>)",
+            "unsupported field type in #[collection] (supported: String, i64, i32, bool, f64, Vec<u8>, Id<T>, Option<T>)",
         ));
     };
 
-    let field_ty = match kind {
-        ScalarKind::String => quote!(#rt::FieldType::Text),
+    let field_ty = match &kind {
+        ScalarKind::String | ScalarKind::TypedId(_) => quote!(#rt::FieldType::Text),
         ScalarKind::I64 | ScalarKind::I32 => quote!(#rt::FieldType::Integer),
         ScalarKind::Bool => quote!(#rt::FieldType::Bool),
         ScalarKind::F64 => quote!(#rt::FieldType::Real),
@@ -432,13 +440,14 @@ fn classify_field_type(
     };
 
     let val_ident = Ident::new("__loam_val", Span::call_site());
-    let wrap_val = match kind {
+    let wrap_val = match &kind {
         ScalarKind::String => quote!(#rt::Value::Text(#val_ident.clone())),
         ScalarKind::I64 => quote!(#rt::Value::Integer(*#val_ident)),
         ScalarKind::I32 => quote!(#rt::Value::Integer(::std::convert::From::from(*#val_ident))),
         ScalarKind::Bool => quote!(#rt::Value::Bool(*#val_ident)),
         ScalarKind::F64 => quote!(#rt::Value::Real(*#val_ident)),
         ScalarKind::Bytes => quote!(#rt::Value::Bytes(#val_ident.clone())),
+        ScalarKind::TypedId(_) => quote!(#rt::Value::Text(#val_ident.as_str().to_owned())),
     };
 
     let to_val = if is_option {
@@ -455,10 +464,16 @@ fn classify_field_type(
         }}
     };
 
-    let from_row = match (kind, is_option) {
+    let from_row = match (&kind, is_option) {
         (ScalarKind::Bool, false) => quote!(row.get::<_, i64>(#col_idx)? != 0),
         (ScalarKind::Bool, true) => {
             quote!(row.get::<_, ::std::option::Option<i64>>(#col_idx)?.map(|v| v != 0))
+        }
+        (ScalarKind::TypedId(target_ty), false) => {
+            quote!(<#target_ty as #rt::Document>::id(row.get::<_, ::std::string::String>(#col_idx)?))
+        }
+        (ScalarKind::TypedId(target_ty), true) => {
+            quote!(row.get::<_, ::std::option::Option<::std::string::String>>(#col_idx)?.map(<#target_ty as #rt::Document>::id))
         }
         _ => quote!(row.get(#col_idx)?),
     };
