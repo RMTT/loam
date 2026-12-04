@@ -195,46 +195,94 @@ impl LoamDb {
         })
     }
 
-    /// Registers a `#[collection(...)]` **Document** type and creates its **Present Table**, secondary
-    /// indexes, and `<collection>_meta` view.
+    /// Registers a `#[collection(...)]` **Document** type and creates (or safely upgrades) its
+    /// **Present Table**, secondary indexes, and `<collection>_meta` view.
+    ///
+    /// Safe additive changes—adding new nullable fields or new non-unique secondary indexes—are
+    /// applied automatically via `ALTER TABLE ADD COLUMN` / `CREATE INDEX`.
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError::InvalidSchema`] if the schema violates **Present Table** rules.
+    /// Returns [`LoamError::InvalidSchema`] if the schema violates **Present Table** rules or
+    /// attempts a breaking change against an existing registration, or [`LoamError::Sqlite`] if
+    /// DDL execution or catalog persistence fails.
     pub fn register<D: Document>(&mut self) -> Result<(), LoamError> {
         self.register_collection(&D::schema())
     }
 
-    /// Declaratively registers a **Collection**'s pure-domain **Present Table**, indexes, and
-    /// `<collection>_meta` view.
+    /// Declaratively registers (or safely upgrades) a **Collection**'s pure-domain **Present
+    /// Table**, indexes, and `<collection>_meta` view.
+    ///
+    /// Safe additive changes—adding new nullable fields or new non-unique secondary indexes—are
+    /// applied atomically inside a SQLite transaction.
     ///
     /// # Errors
     ///
     /// Returns [`LoamError::InvalidSchema`] if the schema defines secondary `UNIQUE` or
-    /// `FOREIGN KEY` constraints or conflicts with an already-registered schema.
+    /// `FOREIGN KEY` constraints or attempts a breaking change against an already-registered
+    /// schema, or [`LoamError::Sqlite`] if DDL execution or catalog persistence fails.
     pub fn register_collection(&mut self, schema: &CollectionSchema) -> Result<(), LoamError> {
         schema.validate()?;
-        if let Some(existing) = self.schemas.get(&schema.name) {
-            if existing != schema {
+        let (target_schema, ddl_statements) = if let Some(existing) = self.schemas.get(&schema.name)
+        {
+            let Some(upgrade) = existing.plan_additive_upgrade(schema)? else {
+                return Ok(());
+            };
+            (upgrade.merged, upgrade.ddl)
+        } else {
+            if let Some(conflict) = self
+                .schemas
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&schema.name))
+            {
                 return Err(LoamError::InvalidSchema(format!(
-                    "Collection '{}' already registered with a different schema",
+                    "Collection '{}' collides case-insensitively with already-registered Collection '{conflict}'",
                     schema.name
                 )));
             }
-            return Ok(());
+            (schema.clone(), schema.ddl_statements())
+        };
+
+        // SQLite index names are database-wide and ASCII case-insensitive; prevent silent
+        // cross-collection collisions before running DDL.
+        for idx in &target_schema.indexes {
+            for (other_col, other_schema) in self.schemas.iter() {
+                if other_col == &target_schema.name {
+                    continue;
+                }
+                if let Some(conflict) = other_schema
+                    .indexes
+                    .iter()
+                    .find(|i| i.name.eq_ignore_ascii_case(&idx.name))
+                {
+                    return Err(LoamError::InvalidSchema(format!(
+                        "index '{}' on Collection '{}' collides with index '{}' on Collection '{other_col}'",
+                        idx.name, target_schema.name, conflict.name
+                    )));
+                }
+            }
         }
 
-        for ddl in schema.ddl_statements() {
-            self.conn.execute_batch(&ddl)?;
+        let schema_blob = target_schema.to_bytes()?;
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let apply_res = (|| -> Result<(), LoamError> {
+            for ddl in &ddl_statements {
+                self.conn.execute_batch(ddl)?;
+            }
+            self.conn.execute(
+                "INSERT OR REPLACE INTO _loam_collections (collection, schema_blob) VALUES (?1, ?2)",
+                params![target_schema.name, schema_blob],
+            )?;
+            self.conn.execute_batch("COMMIT;")?;
+            Ok(())
+        })();
+        if let Err(err) = apply_res {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+            return Err(err);
         }
-        let schema_blob = schema.to_bytes()?;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO _loam_collections (collection, schema_blob) VALUES (?1, ?2)",
-            params![schema.name, schema_blob],
-        )?;
 
         let mut next_schemas = (*self.schemas).clone();
-        next_schemas.insert(schema.name.clone(), schema.clone());
+        next_schemas.insert(target_schema.name.clone(), target_schema);
         let shared = Arc::new(next_schemas);
         self.schemas = Arc::clone(&shared);
         let mut guard = self

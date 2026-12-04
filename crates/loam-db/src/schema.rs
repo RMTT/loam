@@ -79,6 +79,21 @@ impl IndexDef {
         self.is_unique = true;
         self
     }
+
+    /// Formats the SQLite `CREATE INDEX` DDL statement for this index on `collection_name`.
+    pub(crate) fn create_ddl(&self, collection_name: &str, if_not_exists: bool) -> String {
+        let cols = self
+            .fields
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let guard = if if_not_exists { "IF NOT EXISTS " } else { "" };
+        format!(
+            "CREATE INDEX {guard}\"{}\" ON \"{}\" ({});",
+            self.name, collection_name, cols
+        )
+    }
 }
 
 /// Reserved SQLite `TEXT PRIMARY KEY` column name managed by Loam at column index `0` of every
@@ -167,15 +182,15 @@ impl CollectionSchema {
         let mut seen = std::collections::HashSet::new();
         for field in &self.fields {
             validate_ident(&field.name, "field")?;
-            if field.name == DOC_ID_COLUMN {
+            if field.name.eq_ignore_ascii_case(DOC_ID_COLUMN) {
                 return Err(LoamError::InvalidSchema(format!(
-                    "field name '{DOC_ID_COLUMN}' in Collection '{}' is reserved for Loam's primary key column",
-                    self.name
+                    "field name '{}' in Collection '{}' conflicts with reserved primary key column '{DOC_ID_COLUMN}'",
+                    field.name, self.name
                 )));
             }
-            if !seen.insert(field.name.as_str()) {
+            if !seen.insert(field.name.to_ascii_lowercase()) {
                 return Err(LoamError::InvalidSchema(format!(
-                    "duplicate field '{}' in Collection '{}'",
+                    "duplicate field '{}' in Collection '{}' (SQLite column names are case-insensitive)",
                     field.name, self.name
                 )));
             }
@@ -193,8 +208,15 @@ impl CollectionSchema {
             }
         }
 
+        let mut seen_indexes = std::collections::HashSet::new();
         for idx in &self.indexes {
             validate_ident(&idx.name, "index")?;
+            if !seen_indexes.insert(idx.name.to_ascii_lowercase()) {
+                return Err(LoamError::InvalidSchema(format!(
+                    "duplicate index '{}' in Collection '{}' (SQLite index names are case-insensitive)",
+                    idx.name, self.name
+                )));
+            }
             if idx.is_unique {
                 return Err(LoamError::InvalidSchema(format!(
                     "UNIQUE index '{}' is forbidden on Present Tables",
@@ -242,16 +264,7 @@ impl CollectionSchema {
         )];
 
         for idx in &self.indexes {
-            let cols = idx
-                .fields
-                .iter()
-                .map(|c| format!("\"{c}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            stmts.push(format!(
-                "CREATE INDEX IF NOT EXISTS \"{}\" ON \"{}\" ({});",
-                idx.name, self.name, cols
-            ));
+            stmts.push(idx.create_ddl(&self.name, true));
         }
 
         if self.replicated {
@@ -266,6 +279,163 @@ impl CollectionSchema {
         }
 
         stmts
+    }
+
+    /// Validates an additive schema evolution from `self` (currently registered) to `incoming`
+    /// and returns the merged physical-order schema plus incremental DDL statements, or `None` if
+    /// no DDL changes are required.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::InvalidSchema`] on any breaking change (removed/renamed field, type or
+    /// nullability change, non-nullable field addition, `replicated` flip, or omitted/redefined
+    /// secondary index).
+    pub(crate) fn plan_additive_upgrade(
+        &self,
+        incoming: &Self,
+    ) -> Result<Option<AdditiveUpgrade>, LoamError> {
+        incoming.validate()?;
+        if self.name != incoming.name {
+            return Err(LoamError::InvalidSchema(format!(
+                "cannot upgrade Collection '{}' with schema for '{}'",
+                self.name, incoming.name
+            )));
+        }
+        if self.replicated != incoming.replicated {
+            return Err(LoamError::InvalidSchema(format!(
+                "breaking schema change on Collection '{}': cannot change `replicated` from {} to {}",
+                self.name, self.replicated, incoming.replicated
+            )));
+        }
+
+        for existing_field in &self.fields {
+            let Some(next_field) = incoming.find_field(&existing_field.name) else {
+                return Err(LoamError::InvalidSchema(format!(
+                    "breaking schema change on Collection '{}': existing field '{}' was removed or renamed",
+                    self.name, existing_field.name
+                )));
+            };
+            if next_field.field_type != existing_field.field_type {
+                return Err(LoamError::InvalidSchema(format!(
+                    "breaking schema change on Collection '{}': field '{}' type changed from {:?} to {:?}",
+                    self.name,
+                    existing_field.name,
+                    existing_field.field_type,
+                    next_field.field_type
+                )));
+            }
+            if next_field.nullable != existing_field.nullable {
+                return Err(LoamError::InvalidSchema(format!(
+                    "breaking schema change on Collection '{}': field '{}' nullability changed from {} to {}",
+                    self.name, existing_field.name, existing_field.nullable, next_field.nullable
+                )));
+            }
+        }
+
+        let mut merged_fields = self.fields.clone();
+        let mut ddl = Vec::new();
+        for next_field in &incoming.fields {
+            if self.find_field(&next_field.name).is_none() {
+                if let Some(conflict) = self
+                    .fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(&next_field.name))
+                {
+                    return Err(LoamError::InvalidSchema(format!(
+                        "breaking schema change on Collection '{}': new field '{}' collides case-insensitively with existing field '{}'",
+                        self.name, next_field.name, conflict.name
+                    )));
+                }
+                if !next_field.nullable {
+                    return Err(LoamError::InvalidSchema(format!(
+                        "breaking schema change on Collection '{}': newly added field '{}' must be nullable",
+                        self.name, next_field.name
+                    )));
+                }
+                ddl.push(format!(
+                    "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {};",
+                    self.name,
+                    next_field.name,
+                    next_field.field_type.sql_type_name()
+                ));
+                merged_fields.push(next_field.clone());
+            }
+        }
+
+        for existing_idx in &self.indexes {
+            let Some(next_idx) = incoming
+                .indexes
+                .iter()
+                .find(|i| i.name == existing_idx.name)
+            else {
+                return Err(LoamError::InvalidSchema(format!(
+                    "breaking schema change on Collection '{}': existing index '{}' was removed",
+                    self.name, existing_idx.name
+                )));
+            };
+            if next_idx.fields != existing_idx.fields {
+                return Err(LoamError::InvalidSchema(format!(
+                    "breaking schema change on Collection '{}': index '{}' fields changed from {:?} to {:?}",
+                    self.name, existing_idx.name, existing_idx.fields, next_idx.fields
+                )));
+            }
+        }
+
+        let mut merged_indexes = self.indexes.clone();
+        for next_idx in &incoming.indexes {
+            if !self.indexes.iter().any(|i| i.name == next_idx.name) {
+                if let Some(conflict) = self
+                    .indexes
+                    .iter()
+                    .find(|i| i.name.eq_ignore_ascii_case(&next_idx.name))
+                {
+                    return Err(LoamError::InvalidSchema(format!(
+                        "breaking schema change on Collection '{}': new index '{}' collides case-insensitively with existing index '{}'",
+                        self.name, next_idx.name, conflict.name
+                    )));
+                }
+                ddl.push(next_idx.create_ddl(&self.name, false));
+                merged_indexes.push(next_idx.clone());
+            }
+        }
+
+        if ddl.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(AdditiveUpgrade {
+            merged: Self {
+                name: self.name.clone(),
+                fields: merged_fields,
+                indexes: merged_indexes,
+                replicated: self.replicated,
+            },
+            ddl,
+        }))
+    }
+
+    /// Verifies that every field requested by `projection` exists on `self` with a matching type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::UnknownSchemaItem`] if a field is unregistered or
+    /// [`LoamError::InvalidSchema`] if a field type mismatches.
+    pub(crate) fn validate_projection(&self, projection: &Self) -> Result<(), LoamError> {
+        for field in &projection.fields {
+            let Some(reg_field) = self.find_field(&field.name) else {
+                return Err(LoamError::UnknownSchemaItem(format!(
+                    "field '{}.{}' is not registered on Present Table '{}'; call register::<T>() first",
+                    projection.name, field.name, self.name
+                )));
+            };
+            if reg_field.field_type != field.field_type {
+                return Err(LoamError::InvalidSchema(format!(
+                    "field '{}.{}' type {:?} does not match registered type {:?}",
+                    projection.name, field.name, field.field_type, reg_field.field_type
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Serializes this [`CollectionSchema`] into deterministic bytes for `_loam_collections`.
@@ -358,6 +528,14 @@ impl CollectionSchema {
             replicated,
         })
     }
+}
+
+/// Planned safe additive upgrade for an already-registered **Collection**.
+pub(crate) struct AdditiveUpgrade {
+    /// Merged schema preserving existing SQLite physical column order followed by appended fields.
+    pub(crate) merged: CollectionSchema,
+    /// Incremental `ALTER TABLE ... ADD COLUMN` and `CREATE INDEX` DDL statements.
+    pub(crate) ddl: Vec<String>,
 }
 
 /// Returns `true` if `table_name` belongs to Loam's reserved internal tables.

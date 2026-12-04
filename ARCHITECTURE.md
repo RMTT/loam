@@ -156,7 +156,7 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 
 | Primitive | Hook Capture | Tables / Views Touched |
 | :--- | :--- | :--- |
-| `register::<T>()` / `register_collection()` | Off | Creates `<col>`, indexes, `<col>_meta`; upserts `_loam_collections` |
+| `register::<T>()` / `register_collection()` | Off | Creates `<col>`, indexes, `<col>_meta` (or applies additive `ALTER TABLE ADD COLUMN` / `CREATE INDEX`); upserts `_loam_collections` |
 | `create` / `create_raw` / `put` / `update` / `patch` / `delete` (replicated) | On (`preupdate_hook`) | `<col>`, `_loam_doc_state`, `_loam_history_log`, `_loam_meta` (atomic single tx) |
 | Same writes on `replicated = false` | Ignored | `<col>` only (no `EventBlock` emitted) |
 | `db.tx(...)` / `tx.savepoint(...)` | On / Snapshotted | Returns `R` directly; rolls back SQLite + `HookState.docs` on `Err`/panic |

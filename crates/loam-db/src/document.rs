@@ -151,9 +151,16 @@ impl DocReadCtx<'_> {
         })
     }
 
+    fn resolve_typed_projection<D: Document>(&self) -> Result<CollectionSchema, LoamError> {
+        let registered = self.require_collection_by_name(D::collection_name())?;
+        let projection = D::schema();
+        registered.validate_projection(&projection)?;
+        Ok(projection)
+    }
+
     fn get_by_id<T, F>(
         &self,
-        collection: &str,
+        projection: &CollectionSchema,
         id: &str,
         make_id: impl Fn(String) -> Id<T>,
         decode: F,
@@ -161,11 +168,10 @@ impl DocReadCtx<'_> {
     where
         F: Fn(&CollectionSchema, &rusqlite::Row<'_>) -> rusqlite::Result<T>,
     {
-        let schema = self.require_collection_by_name(collection)?;
-        let cols = select_fields_csv(schema);
+        let cols = select_fields_csv(projection);
         let sql = format!(
             "SELECT {cols} FROM \"{col_table}\" WHERE \"{id_col}\" = ?1",
-            col_table = schema.name,
+            col_table = projection.name,
             id_col = DOC_ID_COLUMN,
         );
         Ok(self
@@ -174,7 +180,7 @@ impl DocReadCtx<'_> {
                 let raw_id: String = row.get(0usize)?;
                 Ok(Doc {
                     id: make_id(raw_id),
-                    data: decode(schema, row)?,
+                    data: decode(projection, row)?,
                 })
             })
             .optional()?)
@@ -182,15 +188,17 @@ impl DocReadCtx<'_> {
 
     pub(crate) fn get_typed<D: Document>(&self, id: &Id<D>) -> Result<Option<Doc<D>>, LoamError> {
         validate_typed_id::<D>(id)?;
-        self.get_by_id(D::collection_name(), id.as_str(), D::id, |_, row| {
+        let projection = self.resolve_typed_projection::<D>()?;
+        self.get_by_id(&projection, id.as_str(), D::id, |_, row| {
             D::from_sql_row(row)
         })
     }
 
     pub(crate) fn get_raw(&self, id: &Id) -> Result<Option<Doc>, LoamError> {
         let collection = id.collection();
+        let registered = self.require_collection_by_name(collection)?;
         self.get_by_id(
-            collection,
+            registered,
             id.as_str(),
             |raw_id| Id::raw(collection.to_owned(), raw_id),
             raw_fields_from_row,
@@ -232,11 +240,11 @@ impl DocReadCtx<'_> {
         where_clause: Option<&str>,
         params: P,
     ) -> Result<Vec<Doc<D>>, LoamError> {
-        let schema = self.require_collection_by_name(D::collection_name())?;
-        let cols = select_fields_csv(schema);
+        let projection = self.resolve_typed_projection::<D>()?;
+        let cols = select_fields_csv(&projection);
         let sql = match where_clause {
-            Some(w) => format!("SELECT {cols} FROM \"{}\" WHERE {w}", schema.name),
-            None => format!("SELECT {cols} FROM \"{}\"", schema.name),
+            Some(w) => format!("SELECT {cols} FROM \"{}\" WHERE {w}", projection.name),
+            None => format!("SELECT {cols} FROM \"{}\"", projection.name),
         };
         let mut stmt = self.conn.prepare(&sql)?;
         let mapped = stmt.query_map(params, |row| {
