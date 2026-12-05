@@ -13,7 +13,7 @@ For domain terminology, see [`GLOSSARY.md`](GLOSSARY.md). For design rationale, 
 | `loam` | Public façade re-exporting core types, DB runtime, `#[collection]`, and `rusqlite` | `crates/loam/src/lib.rs` |
 | `loam-macros` | `#[collection(...)]` proc-macro generating `Document` impls and enforcing ADR 0002 rules at compile time | `crates/loam-macros/src/lib.rs` |
 | `loam-core` | Pure CRDT & causal primitives (zero SQLite dependency): 32-byte `NodeId`, 10-byte big-endian `Hlc`, `LwwStamp`, `Cid`, `Id<T = Fields>`, `Fields`, `DocOp`, `EventBlock`, base-16 `Mst` & packed binary `MstNode` codec, deterministic binary codecs | `clock.rs`, `model.rs`, `mst.rs`, `codec.rs`, `error.rs` |
-| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, normal-table MST persistence & startup self-healing, per-Document LWW `DocState`, key-addressed ops + optional `Reader`/`Writer` traits, fluent `Query` builder & Loam-owned SQL escape hatch (`sql_query` / `sql_query_one` / `sql_exec`), `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `query.rs`, `engine.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `mst_store.rs`, `doc_state.rs`, `document.rs`, `schema.rs` |
+| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, normal-table MST persistence & startup self-healing, per-Document LWW `DocState`, key-addressed ops + optional `Reader`/`Writer` traits, fluent `Query` builder & Loam-owned SQL escape hatch (`sql_query` / `sql_query_one` / `sql_exec`), `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `query.rs`, `sql.rs`, `engine.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `mst_store.rs`, `doc_state.rs`, `document.rs`, `schema.rs` |
 
 ---
 

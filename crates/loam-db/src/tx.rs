@@ -293,12 +293,12 @@ impl<'a> LoamTx<'a> {
 }
 
 impl sealed::ReaderSealed for LoamTx<'_> {
-    fn read_parts(&self) -> (&Connection, &HashMap<String, CollectionSchema>) {
-        (self.conn, self.schemas)
-    }
-
-    fn query_only_depth(&self) -> Option<&Cell<usize>> {
-        Some(self.query_only_depth)
+    fn read_ctx(&self) -> sealed::DocReadCtx<'_> {
+        sealed::DocReadCtx {
+            conn: self.conn,
+            schemas: self.schemas,
+            query_only_depth: Some(self.query_only_depth),
+        }
     }
 }
 

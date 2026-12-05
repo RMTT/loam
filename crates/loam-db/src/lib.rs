@@ -15,7 +15,7 @@ pub(crate) mod hooks;
 pub(crate) mod mst_store;
 /// Key-addressed [`Reader`] / [`Writer`] capability traits and [`DocTarget`] dispatch.
 pub mod ops;
-/// Fluent [`Query`] builder and read-only SQL helpers.
+/// Fluent [`Query`] builder and [`QueryParams`] parameter bindings.
 pub mod query;
 /// Concurrent read-only WAL [`LoamReader`] connection.
 pub mod reader;

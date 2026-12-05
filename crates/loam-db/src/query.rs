@@ -1,16 +1,15 @@
-use std::cell::Cell;
-use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use loam_core::Fields;
 use rusqlite::types::{ToSqlOutput, Value as SqlValue, ValueRef};
-use rusqlite::{Connection, Statement, ToSql};
+use rusqlite::{Statement, ToSql};
 
 use crate::document::{Doc, Document, select_fields_csv};
 use crate::error::LoamError;
 use crate::ops::DocTarget;
+use crate::ops::sealed::DocReadCtx;
 use crate::schema::CollectionSchema;
-use crate::sql::{prepare_readonly_stmt, skip_sql_literal_or_comment, with_query_only_guard};
+use crate::sql::skip_sql_literal_or_comment;
 
 pub(crate) mod sealed {
     use super::LoamError;
@@ -206,9 +205,7 @@ impl_tuple_query_params!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7,
 /// assert_eq!(db.query_raw("items").count().unwrap(), 2);
 /// ```
 pub struct Query<'a, T = Fields> {
-    conn: &'a Connection,
-    schemas: &'a HashMap<String, CollectionSchema>,
-    query_only_depth: Option<&'a Cell<usize>>,
+    ctx: DocReadCtx<'a>,
     collection: &'a str,
     filters: Vec<String>,
     params: ParsedParams,
@@ -220,37 +217,21 @@ pub struct Query<'a, T = Fields> {
 }
 
 impl<'a, D: Document> Query<'a, D> {
-    pub(crate) fn new_typed(
-        conn: &'a Connection,
-        schemas: &'a HashMap<String, CollectionSchema>,
-        query_only_depth: Option<&'a Cell<usize>>,
-    ) -> Self {
-        Self::new_inner(conn, schemas, query_only_depth, D::collection_name())
+    pub(crate) fn new_typed(ctx: DocReadCtx<'a>) -> Self {
+        Self::new_inner(ctx, D::collection_name())
     }
 }
 
 impl<'a> Query<'a, Fields> {
-    pub(crate) fn new_raw(
-        conn: &'a Connection,
-        schemas: &'a HashMap<String, CollectionSchema>,
-        query_only_depth: Option<&'a Cell<usize>>,
-        collection: &'a str,
-    ) -> Self {
-        Self::new_inner(conn, schemas, query_only_depth, collection)
+    pub(crate) fn new_raw(ctx: DocReadCtx<'a>, collection: &'a str) -> Self {
+        Self::new_inner(ctx, collection)
     }
 }
 
 impl<'a, T> Query<'a, T> {
-    fn new_inner(
-        conn: &'a Connection,
-        schemas: &'a HashMap<String, CollectionSchema>,
-        query_only_depth: Option<&'a Cell<usize>>,
-        collection: &'a str,
-    ) -> Self {
+    fn new_inner(ctx: DocReadCtx<'a>, collection: &'a str) -> Self {
         Self {
-            conn,
-            schemas,
-            query_only_depth,
+            ctx,
             collection,
             filters: Vec::new(),
             params: ParsedParams::Empty,
@@ -397,16 +378,25 @@ impl<'a, T> Query<'a, T> {
             }
         }
     }
-
-    fn run_readonly<F, R>(&self, f: F) -> Result<R, LoamError>
-    where
-        F: FnOnce(&Connection) -> Result<R, LoamError>,
-    {
-        with_query_only_guard(self.conn, self.query_only_depth, f)
-    }
 }
 
 impl<T: DocTarget> Query<'_, T> {
+    fn run_query<B, H, R>(mut self, build_sql: B, handle_rows: H) -> Result<R, LoamError>
+    where
+        B: FnOnce(&Self, &CollectionSchema) -> String,
+        H: FnOnce(&CollectionSchema, &mut rusqlite::Rows<'_>) -> Result<R, LoamError>,
+    {
+        if let Some(err) = self.deferred_err.take() {
+            return Err(err);
+        }
+        let projection = T::resolve_query_projection(self.ctx.schemas, self.collection)?;
+        let sql = build_sql(&self, &projection);
+        self.ctx.run_readonly_stmt(&sql, |stmt| {
+            let mut rows = query_with_parsed_params(stmt, &self.params)?;
+            handle_rows(&projection, &mut rows)
+        })
+    }
+
     /// Executes the query and returns all matching live **Document**s.
     ///
     /// # Errors
@@ -439,66 +429,62 @@ impl<T: DocTarget> Query<'_, T> {
     /// # Errors
     ///
     /// Returns [`LoamError::UnknownSchemaItem`] if the **Collection** is unregistered,
-    /// [`LoamError::InvalidQuery`] if builder arguments were invalid, or [`LoamError::Sqlite`] on
-    /// SQL execution failure.
-    pub fn count(mut self) -> Result<usize, LoamError> {
-        if let Some(err) = self.deferred_err.take() {
-            return Err(err);
-        }
-        let projection = T::resolve_query_projection(self.schemas, self.collection)?;
-        let mut sql = format!("SELECT COUNT(*) FROM \"{}\"", projection.name);
-        self.append_where_clause(&mut sql);
-
-        let count_i64: i64 = self.run_readonly(|conn| {
-            let mut stmt = prepare_readonly_stmt(conn, &sql)?;
-            let mut rows = query_with_parsed_params(&mut stmt, &self.params)?;
-            let Some(row) = rows.next()? else {
-                return Err(LoamError::Internal(
-                    "COUNT(*) query returned zero rows".to_string(),
-                ));
-            };
-            Ok(row.get(0)?)
-        })?;
+    /// [`LoamError::InvalidQuery`] if builder arguments were invalid, [`LoamError::ReadOnly`] if
+    /// generated SQL violates read-only checks, or [`LoamError::Sqlite`] on SQL execution failure.
+    pub fn count(self) -> Result<usize, LoamError> {
+        let count_i64: i64 = self.run_query(
+            |q, projection| {
+                let mut sql = format!("SELECT COUNT(*) FROM \"{}\"", projection.name);
+                q.append_where_clause(&mut sql);
+                sql
+            },
+            |_, rows| {
+                let Some(row) = rows.next()? else {
+                    return Err(LoamError::Internal(
+                        "COUNT(*) query returned zero rows".to_string(),
+                    ));
+                };
+                Ok(row.get(0)?)
+            },
+        )?;
 
         usize::try_from(count_i64)
             .map_err(|_| LoamError::Internal(format!("negative COUNT(*) value {count_i64}")))
     }
 
-    fn execute_select(mut self, effective_limit: Option<usize>) -> Result<Vec<Doc<T>>, LoamError> {
-        if let Some(err) = self.deferred_err.take() {
-            return Err(err);
-        }
-        let projection = T::resolve_query_projection(self.schemas, self.collection)?;
-        let cols = select_fields_csv(&projection);
-        let mut sql = format!("SELECT {cols} FROM \"{}\"", projection.name);
-        self.append_where_clause(&mut sql);
-        if !self.order_by.is_empty() {
-            sql.push_str(" ORDER BY ");
-            sql.push_str(&self.order_by.join(", "));
-            sql.push('\n');
-        }
-        match (effective_limit, self.offset) {
-            (Some(limit), Some(offset)) => {
-                sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
-            }
-            (Some(limit), None) => {
-                sql.push_str(&format!(" LIMIT {limit}"));
-            }
-            (None, Some(offset)) => {
-                sql.push_str(&format!(" LIMIT -1 OFFSET {offset}"));
-            }
-            (None, None) => {}
-        }
-
-        self.run_readonly(|conn| {
-            let mut stmt = prepare_readonly_stmt(conn, &sql)?;
-            let mut rows = query_with_parsed_params(&mut stmt, &self.params)?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(T::decode_query_row(&projection, row)?);
-            }
-            Ok(out)
-        })
+    fn execute_select(self, effective_limit: Option<usize>) -> Result<Vec<Doc<T>>, LoamError> {
+        self.run_query(
+            |q, projection| {
+                let cols = select_fields_csv(projection);
+                let mut sql = format!("SELECT {cols} FROM \"{}\"", projection.name);
+                q.append_where_clause(&mut sql);
+                if !q.order_by.is_empty() {
+                    sql.push_str(" ORDER BY ");
+                    sql.push_str(&q.order_by.join("\n, "));
+                    sql.push('\n');
+                }
+                match (effective_limit, q.offset) {
+                    (Some(limit), Some(offset)) => {
+                        sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+                    }
+                    (Some(limit), None) => {
+                        sql.push_str(&format!(" LIMIT {limit}"));
+                    }
+                    (None, Some(offset)) => {
+                        sql.push_str(&format!(" LIMIT -1 OFFSET {offset}"));
+                    }
+                    (None, None) => {}
+                }
+                sql
+            },
+            |projection, rows| {
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push(T::decode_query_row(projection, row)?);
+                }
+                Ok(out)
+            },
+        )
     }
 }
 

@@ -2,10 +2,10 @@ use loam_core::{Fields, Id};
 use rusqlite::Params;
 
 use crate::doc_state::DocMetaSummary;
-use crate::document::{Doc, DocReadCtx, Document};
+use crate::document::{Doc, Document};
 use crate::error::LoamError;
 use crate::query::Query;
-use crate::sql::{prepare_readonly_stmt, validate_exec_sql, with_query_only_guard};
+use crate::sql::validate_exec_sql;
 
 pub(crate) mod sealed {
     use std::cell::Cell;
@@ -15,16 +15,24 @@ pub(crate) mod sealed {
     use rusqlite::Connection;
 
     use crate::document::{
-        Doc, DocReadCtx, Document, raw_fields_from_row, require_collection_from_map,
+        Doc, Document, raw_fields_from_row, require_collection_from_map,
         resolve_typed_projection_from_map, validate_typed_id,
     };
     use crate::error::LoamError;
     use crate::schema::CollectionSchema;
     use crate::tx::LoamTx;
 
+    /// Borrowed `(conn, schemas, query_only_depth)` read context shared across [`crate::LoamDb`],
+    /// [`crate::LoamTx`], and [`crate::LoamReader`].
+    #[derive(Clone, Copy)]
+    pub struct DocReadCtx<'a> {
+        pub(crate) conn: &'a Connection,
+        pub(crate) schemas: &'a HashMap<String, CollectionSchema>,
+        pub(crate) query_only_depth: Option<&'a Cell<usize>>,
+    }
+
     pub trait ReaderSealed {
-        fn read_parts(&self) -> (&Connection, &HashMap<String, CollectionSchema>);
-        fn query_only_depth(&self) -> Option<&Cell<usize>>;
+        fn read_ctx(&self) -> DocReadCtx<'_>;
     }
 
     pub trait WriterSealed: ReaderSealed {
@@ -38,11 +46,7 @@ pub(crate) mod sealed {
         /// normalized values (e.g. removed nullable keys -> `Value::Null`) are reflected.
         const RE_READ_AFTER_PUT: bool = false;
 
-        fn read_doc(
-            conn: &Connection,
-            schemas: &HashMap<String, CollectionSchema>,
-            id: &Id<Self>,
-        ) -> Result<Option<Doc<Self>>, LoamError>;
+        fn read_doc(ctx: &DocReadCtx<'_>, id: &Id<Self>) -> Result<Option<Doc<Self>>, LoamError>;
         fn put_doc(tx: &mut LoamTx<'_>, id: &Id<Self>, val: &Self) -> Result<(), LoamError>;
         fn resolve_query_projection(
             schemas: &HashMap<String, CollectionSchema>,
@@ -55,12 +59,8 @@ pub(crate) mod sealed {
     }
 
     impl<D: Document> DocTargetSealed for D {
-        fn read_doc(
-            conn: &Connection,
-            schemas: &HashMap<String, CollectionSchema>,
-            id: &Id<Self>,
-        ) -> Result<Option<Doc<Self>>, LoamError> {
-            DocReadCtx { conn, schemas }.get_typed(id)
+        fn read_doc(ctx: &DocReadCtx<'_>, id: &Id<Self>) -> Result<Option<Doc<Self>>, LoamError> {
+            ctx.get_typed(id)
         }
 
         fn put_doc(tx: &mut LoamTx<'_>, id: &Id<Self>, val: &Self) -> Result<(), LoamError> {
@@ -88,12 +88,8 @@ pub(crate) mod sealed {
     impl DocTargetSealed for Fields {
         const RE_READ_AFTER_PUT: bool = true;
 
-        fn read_doc(
-            conn: &Connection,
-            schemas: &HashMap<String, CollectionSchema>,
-            id: &Id<Self>,
-        ) -> Result<Option<Doc<Self>>, LoamError> {
-            DocReadCtx { conn, schemas }.get_raw(id)
+        fn read_doc(ctx: &DocReadCtx<'_>, id: &Id<Self>) -> Result<Option<Doc<Self>>, LoamError> {
+            ctx.get_raw(id)
         }
 
         fn put_doc(tx: &mut LoamTx<'_>, id: &Id<Self>, val: &Self) -> Result<(), LoamError> {
@@ -126,11 +122,6 @@ pub trait DocTarget: sealed::DocTargetSealed {}
 
 impl<D: Document> DocTarget for D {}
 impl DocTarget for Fields {}
-
-fn read_ctx<R: Reader + ?Sized>(store: &R) -> DocReadCtx<'_> {
-    let (conn, schemas) = store.read_parts();
-    DocReadCtx { conn, schemas }
-}
 
 /// Optional read capability trait implemented by [`crate::LoamDb`], [`crate::LoamTx`], and
 /// [`crate::LoamReader`].
@@ -181,8 +172,8 @@ pub trait Reader: sealed::ReaderSealed {
     /// Returns [`LoamError`] if the **Collection** is unregistered, `id` targets a mismatched
     /// **Collection**, or row decoding fails.
     fn get<T: DocTarget>(&self, id: &Id<T>) -> Result<Option<Doc<T>>, LoamError> {
-        let (conn, schemas) = self.read_parts();
-        T::read_doc(conn, schemas, id)
+        let ctx = self.read_ctx();
+        T::read_doc(&ctx, id)
     }
 
     /// Returns CRDT summary metadata (`updated_hlc`, `updated_by`, `is_stable`) for `id`, or
@@ -192,28 +183,28 @@ pub trait Reader: sealed::ReaderSealed {
     ///
     /// Returns [`LoamError`] if the **Collection** is unregistered or metadata decoding fails.
     fn meta<T>(&self, id: &Id<T>) -> Result<Option<DocMetaSummary>, LoamError> {
-        read_ctx(self).get_meta_by_name(id.collection(), id.as_str())
+        self.read_ctx()
+            .get_meta_by_name(id.collection(), id.as_str())
     }
 
     /// Starts a fluent [`Query`] builder over live typed **Document**s in `D`'s **Collection**.
     #[must_use]
     fn query<D: Document>(&self) -> Query<'_, D> {
-        let (conn, schemas) = self.read_parts();
-        Query::new_typed(conn, schemas, self.query_only_depth())
+        Query::new_typed(self.read_ctx())
     }
 
     /// Starts a fluent [`Query`] builder over live dynamic **Document**s in `collection`.
     #[must_use]
     fn query_raw<'a>(&'a self, collection: &'a str) -> Query<'a, Fields> {
-        let (conn, schemas) = self.read_parts();
-        Query::new_raw(conn, schemas, self.query_only_depth(), collection)
+        Query::new_raw(self.read_ctx(), collection)
     }
 
     /// Executes a read-only parameterized SQL query and maps each returned row with `f`.
     ///
     /// Supports cross-**Collection** `JOIN`s, aggregations, and `<collection>_meta` views while
-    /// enforcing read-only semantics (`PRAGMA query_only = ON` on [`crate::LoamDb`] /
-    /// [`crate::LoamReader`] and rejecting mutating, DDL, or transaction-control SQL).
+    /// enforcing read-only semantics (`PRAGMA query_only = ON` across [`crate::LoamDb`],
+    /// [`crate::LoamTx`], and [`crate::LoamReader`], and rejecting mutating, DDL, or
+    /// transaction-control SQL).
     ///
     /// # Errors
     ///
@@ -225,9 +216,7 @@ pub trait Reader: sealed::ReaderSealed {
         P: Params,
         F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     {
-        let (conn, _) = self.read_parts();
-        with_query_only_guard(conn, self.query_only_depth(), |c| {
-            let mut stmt = prepare_readonly_stmt(c, sql)?;
+        self.read_ctx().run_readonly_stmt(sql, |stmt| {
             let mut rows = stmt.query(params)?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
@@ -241,8 +230,9 @@ pub trait Reader: sealed::ReaderSealed {
     /// zero rows match).
     ///
     /// Supports cross-**Collection** `JOIN`s, aggregations, and `<collection>_meta` views while
-    /// enforcing read-only semantics (`PRAGMA query_only = ON` on [`crate::LoamDb`] /
-    /// [`crate::LoamReader`] and rejecting mutating, DDL, or transaction-control SQL).
+    /// enforcing read-only semantics (`PRAGMA query_only = ON` across [`crate::LoamDb`],
+    /// [`crate::LoamTx`], and [`crate::LoamReader`], and rejecting mutating, DDL, or
+    /// transaction-control SQL).
     ///
     /// # Errors
     ///
@@ -254,9 +244,7 @@ pub trait Reader: sealed::ReaderSealed {
         P: Params,
         F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     {
-        let (conn, _) = self.read_parts();
-        with_query_only_guard(conn, self.query_only_depth(), |c| {
-            let mut stmt = prepare_readonly_stmt(c, sql)?;
+        self.read_ctx().run_readonly_stmt(sql, |stmt| {
             let mut rows = stmt.query(params)?;
             match rows.next()? {
                 Some(row) => Ok(Some(f(row)?)),

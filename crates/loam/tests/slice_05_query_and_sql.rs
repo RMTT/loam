@@ -794,6 +794,26 @@ fn review_regressions_trailing_line_comments_leading_semicolons_and_returning_in
     assert_eq!(limited_with_comment.len(), 1);
     assert_eq!(limited_with_comment[0].id, t1_id);
 
+    // Chained .order_by() calls with a trailing `--` comment must still honor the second clause!
+    let t3_id = db
+        .create(&Task {
+            project_id: proj_id.clone(),
+            title: "Alpha-tie".to_string(),
+            votes: 20,
+            done: false,
+            tag: None,
+        })
+        .unwrap();
+    let chained_order = db
+        .query::<Task>()
+        .order_by("votes DESC -- primary sort")
+        .order_by("title ASC")
+        .fetch()
+        .unwrap();
+    let chained_ids: Vec<&Id<Task>> = chained_order.iter().map(|d| &d.id).collect();
+    assert_eq!(chained_ids, vec![&t3_id, &t2_id, &t1_id]);
+    assert!(db.delete(&t3_id).unwrap());
+
     // 2. Leading `;` must be rejected with InvalidQuery (never silently no-op).
     assert!(matches!(
         db.sql_query("; SELECT 1", [], |r| r.get::<_, i64>(0)),

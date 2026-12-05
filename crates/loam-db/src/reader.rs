@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use loam_core::{MstKey, MstRangeEntry};
@@ -85,12 +84,12 @@ impl LoamReader {
 }
 
 impl sealed::ReaderSealed for LoamReader {
-    fn read_parts(&self) -> (&Connection, &HashMap<String, CollectionSchema>) {
-        (&self.conn, &self.schemas)
-    }
-
-    fn query_only_depth(&self) -> Option<&Cell<usize>> {
-        None
+    fn read_ctx(&self) -> sealed::DocReadCtx<'_> {
+        sealed::DocReadCtx {
+            conn: &self.conn,
+            schemas: &self.schemas,
+            query_only_depth: None,
+        }
     }
 }
 

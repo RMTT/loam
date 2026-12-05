@@ -32,7 +32,8 @@ pub enum LoamError {
     #[error("read-only query violation: {0}")]
     ReadOnly(String),
 
-    /// Query builder configuration was invalid (e.g. empty filter/order clause or mixed parameters).
+    /// Query builder configuration or SQL shape was invalid (e.g. empty filter/order clause,
+    /// mixed parameters, multi-statement or leading-semicolon SQL, or result-returning `sql_exec`).
     #[error("invalid query: {0}")]
     InvalidQuery(String),
 

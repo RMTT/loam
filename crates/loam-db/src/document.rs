@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 
 use loam_core::{Fields, Hlc, Id, NodeId, Value};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use uuid::{NoContext, Timestamp, Uuid};
 
 use crate::doc_state::DocMetaSummary;
 use crate::error::LoamError;
 use crate::hooks::value_ref_to_value;
+use crate::ops::sealed::DocReadCtx;
 use crate::schema::{CollectionSchema, DOC_ID_COLUMN};
+use crate::sql::{prepare_readonly_stmt, with_query_only_guard};
 
 /// Generates a canonical 36-character lowercase RFC 9562 UUIDv7 string from `timestamp_ms`.
 ///
@@ -137,14 +139,16 @@ pub trait Document: Sized {
     fn from_sql_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self>;
 }
 
-/// Borrowed `(conn, schemas)` context shared across [`crate::LoamDb`], [`crate::LoamTx`], and
-/// [`crate::LoamReader`] for typed and dynamic **Document** reads.
-pub(crate) struct DocReadCtx<'a> {
-    pub(crate) conn: &'a Connection,
-    pub(crate) schemas: &'a HashMap<String, CollectionSchema>,
-}
-
 impl DocReadCtx<'_> {
+    pub(crate) fn run_readonly_stmt<F, R>(&self, sql: &str, f: F) -> Result<R, LoamError>
+    where
+        F: FnOnce(&mut rusqlite::Statement<'_>) -> Result<R, LoamError>,
+    {
+        with_query_only_guard(self.conn, self.query_only_depth, |conn| {
+            let mut stmt = prepare_readonly_stmt(conn, sql)?;
+            f(&mut stmt)
+        })
+    }
     fn require_collection_by_name(&self, name: &str) -> Result<&CollectionSchema, LoamError> {
         require_collection_from_map(self.schemas, name)
     }

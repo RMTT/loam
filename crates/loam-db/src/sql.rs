@@ -59,7 +59,7 @@ impl Drop for QueryOnlyGuard<'_> {
 }
 
 /// Validates SQL before passing it to `sql_exec`, rejecting transaction-control and
-/// multi-statement strings (including leading-semicolon strings like `"; UPDATE ..."`).
+/// multi-statement / leading-semicolon strings (e.g. `"; UPDATE ..."`).
 pub(crate) fn validate_exec_sql(sql: &str) -> Result<(), LoamError> {
     if is_transaction_control_sql(sql) {
         return Err(LoamError::Aborted(
@@ -67,7 +67,7 @@ pub(crate) fn validate_exec_sql(sql: &str) -> Result<(), LoamError> {
                 .to_string(),
         ));
     }
-    if has_multiple_statements(sql) {
+    if has_extra_or_leading_semicolon(sql) {
         return Err(LoamError::InvalidQuery(
             "multiple SQL statements or leading semicolons are not allowed in sql_exec".to_string(),
         ));
@@ -86,7 +86,7 @@ pub(crate) fn prepare_readonly_stmt<'c>(
             "transaction-control SQL is forbidden in read-only queries".to_string(),
         ));
     }
-    if has_multiple_statements(sql) {
+    if has_extra_or_leading_semicolon(sql) {
         return Err(LoamError::InvalidQuery(
             "multiple SQL statements or leading semicolons are not allowed in a single query call"
                 .to_string(),
@@ -161,7 +161,7 @@ pub(crate) fn skip_sql_literal_or_comment(bytes: &[u8], i: usize) -> Option<usiz
 /// both multi-statement strings like `"SELECT 1; DELETE ..."` and leading-semicolon strings like
 /// `"; SELECT 1"`), while allowing a single trailing `;` and ignoring semicolons inside literals,
 /// quoted identifiers, and comments.
-pub(crate) fn has_multiple_statements(sql: &str) -> bool {
+pub(crate) fn has_extra_or_leading_semicolon(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -194,24 +194,25 @@ pub(crate) fn has_multiple_statements(sql: &str) -> bool {
 }
 
 fn leading_sql_keyword(sql: &str) -> String {
-    let mut rest = sql;
-    loop {
-        rest = rest.trim_start();
-        if let Some(after_semi) = rest.strip_prefix(';') {
-            rest = after_semi;
-        } else if let Some(after_line) = rest.strip_prefix("--") {
-            rest = after_line
-                .find('\n')
-                .map_or("", |idx| &after_line[idx + 1..]);
-        } else if let Some(after_block) = rest.strip_prefix("/*") {
-            rest = after_block
-                .find("*/")
-                .map_or("", |idx| &after_block[idx + 2..]);
-        } else {
-            break;
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | b';' => {
+                i += 1;
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
+            }
+            _ => break,
         }
     }
-    rest.chars()
+    sql[i..]
+        .chars()
         .take_while(char::is_ascii_alphabetic)
         .map(|c| c.to_ascii_uppercase())
         .collect()
