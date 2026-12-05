@@ -79,12 +79,8 @@ fn local_writes_update_mst_tables_atomically_and_rollbacks_leave_state_unchanged
     assert_ne!(hash_after_two, EMPTY_ROOT_HASH);
 
     let node_sizes: Vec<usize> = db
-        .with_read_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT length(data) FROM _mst_nodes")?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, i64>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows.into_iter().map(|n| n as usize).collect())
+        .sql_query("SELECT length(data) FROM _mst_nodes", [], |r| {
+            Ok(r.get::<_, i64>(0)? as usize)
         })
         .expect("read _mst_nodes");
     assert!(!node_sizes.is_empty());
@@ -163,7 +159,7 @@ fn replicas_with_same_event_blocks_in_different_orders_have_identical_sync_root_
     // Replica A stores blocks in forward order and rebuilds MST.
     db_a.tx(|tx| {
         for b in &blocks {
-            tx.execute(
+            tx.sql_exec(
                 "INSERT INTO _loam_history_log
                  (cid, parents_blob, ops_blob, hlc_ts, node_id, is_stable, is_materialized)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
@@ -186,7 +182,7 @@ fn replicas_with_same_event_blocks_in_different_orders_have_identical_sync_root_
     permuted.rotate_left(13);
     db_b.tx(|tx| {
         for b in &permuted {
-            tx.execute(
+            tx.sql_exec(
                 "INSERT INTO _loam_history_log
                  (cid, parents_blob, ops_blob, hlc_ts, node_id, is_stable, is_materialized)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
@@ -302,8 +298,8 @@ fn rebuild_mst_reconstructs_canonical_tree_in_linear_order() {
 
     // Wipe _mst_nodes and corrupt _mst_meta out-of-band.
     db.tx(|tx| {
-        tx.execute("DELETE FROM _mst_nodes", [])?;
-        tx.execute(
+        tx.sql_exec("DELETE FROM _mst_nodes", [])?;
+        tx.sql_exec(
             "UPDATE _mst_meta SET root_id = 0, root_hash = ?1, entry_count = 0, max_hlc = NULL WHERE id = 1",
             rusqlite::params![[0xAAu8; 32].as_slice()],
         )?;
@@ -320,7 +316,7 @@ fn rebuild_mst_reconstructs_canonical_tree_in_linear_order() {
 
     // Clearing _loam_history_log and rebuilding restores EMPTY_ROOT_HASH and zero _mst_nodes rows.
     db.tx(|tx| {
-        tx.execute("DELETE FROM _loam_history_log", [])?;
+        tx.sql_exec("DELETE FROM _loam_history_log", [])?;
         Ok(())
     })
     .expect("clear history");
@@ -328,10 +324,9 @@ fn rebuild_mst_reconstructs_canonical_tree_in_linear_order() {
     assert_eq!(db.sync_root_hash().expect("empty hash"), EMPTY_ROOT_HASH);
     assert!(db.mst_range(None, None).expect("empty range").is_empty());
     let node_rows: i64 = db
-        .with_read_conn(|conn| {
-            Ok(conn.query_row("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))?)
-        })
-        .expect("count _mst_nodes");
+        .sql_query_one("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))
+        .expect("count _mst_nodes")
+        .expect("count row");
     assert_eq!(node_rows, 0);
 }
 
@@ -364,14 +359,13 @@ fn startup_self_healing_detects_meta_node_and_external_sqlite_drift_on_open() {
         let mut db = LoamDb::open(&path, NodeId([4u8; 32])).expect("reopen 1");
         assert_eq!(db.sync_root_hash().expect("healed 1"), canonical_hash);
         let (meta_count, meta_max_hlc): (i64, Option<Vec<u8>>) = db
-            .with_read_conn(|conn| {
-                Ok(conn.query_row(
-                    "SELECT entry_count, max_hlc FROM _mst_meta WHERE id = 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
-            })
-            .expect("meta 1");
+            .sql_query_one(
+                "SELECT entry_count, max_hlc FROM _mst_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("meta 1")
+            .expect("meta row");
         assert_eq!(meta_count, 32);
         assert!(meta_max_hlc.is_some());
         assert_eq!(db.mst_range(None, None).expect("range 1").len(), 32);
@@ -399,14 +393,11 @@ fn startup_self_healing_detects_meta_node_and_external_sqlite_drift_on_open() {
         let mut db = LoamDb::open(&path, NodeId([4u8; 32])).expect("reopen 3");
         assert_eq!(db.sync_root_hash().expect("healed 3"), canonical_hash);
         assert_eq!(db.mst_range(None, None).expect("range 3").len(), 32);
-        db.with_read_conn(|conn| {
-            Ok(
-                conn.query_row("SELECT next_node_id FROM _mst_meta WHERE id = 1", [], |r| {
-                    r.get::<_, i64>(0)
-                })?,
-            )
+        db.sql_query_one("SELECT next_node_id FROM _mst_meta WHERE id = 1", [], |r| {
+            r.get::<_, i64>(0)
         })
         .expect("next_node_id")
+        .expect("meta row")
     };
 
     // Case 4: Clean reopen of a healthy DB preserves _mst_meta without unnecessary rebuild.
@@ -414,14 +405,11 @@ fn startup_self_healing_detects_meta_node_and_external_sqlite_drift_on_open() {
         let db = LoamDb::open(&path, NodeId([4u8; 32])).expect("clean reopen");
         assert_eq!(db.sync_root_hash().expect("clean hash"), canonical_hash);
         let next_id_after: i64 = db
-            .with_read_conn(|conn| {
-                Ok(
-                    conn.query_row("SELECT next_node_id FROM _mst_meta WHERE id = 1", [], |r| {
-                        r.get(0)
-                    })?,
-                )
+            .sql_query_one("SELECT next_node_id FROM _mst_meta WHERE id = 1", [], |r| {
+                r.get(0)
             })
-            .expect("next_node_id after");
+            .expect("next_node_id after")
+            .expect("meta row");
         assert_eq!(next_id_after, next_id_before_clean_reopen);
 
         // Case 5: Plain external SQLite connection (no custom virtual table module needed!)
@@ -486,20 +474,20 @@ fn startup_self_healing_detects_meta_node_and_external_sqlite_drift_on_open() {
             healed_6.sync_root_hash().expect("healed 6"),
             expected_after_oob
         );
-        let (max_id, next_id): (i64, i64) = healed_6
-            .with_read_conn(|conn| {
-                let max_id: i64 = conn.query_row(
-                    "SELECT COALESCE(MAX(node_id), 0) FROM _mst_nodes",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let next_id: i64 =
-                    conn.query_row("SELECT next_node_id FROM _mst_meta WHERE id = 1", [], |r| {
-                        r.get(0)
-                    })?;
-                Ok((max_id, next_id))
+        let max_id: i64 = healed_6
+            .sql_query_one(
+                "SELECT COALESCE(MAX(node_id), 0) FROM _mst_nodes",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check max_id")
+            .expect("max_id row");
+        let next_id: i64 = healed_6
+            .sql_query_one("SELECT next_node_id FROM _mst_meta WHERE id = 1", [], |r| {
+                r.get(0)
             })
-            .expect("check ids");
+            .expect("check next_id")
+            .expect("next_id row");
         assert!(next_id > max_id);
     }
 

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 
 use loam_core::{Fields, Hlc, Id, NodeId, Value};
-use rusqlite::{Connection, OptionalExtension, Params, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use uuid::{NoContext, Timestamp, Uuid};
 
 use crate::doc_state::DocMetaSummary;
@@ -146,16 +146,11 @@ pub(crate) struct DocReadCtx<'a> {
 
 impl DocReadCtx<'_> {
     fn require_collection_by_name(&self, name: &str) -> Result<&CollectionSchema, LoamError> {
-        self.schemas.get(name).ok_or_else(|| {
-            LoamError::UnknownSchemaItem(format!("unregistered Document Collection '{name}'"))
-        })
+        require_collection_from_map(self.schemas, name)
     }
 
     fn resolve_typed_projection<D: Document>(&self) -> Result<CollectionSchema, LoamError> {
-        let registered = self.require_collection_by_name(D::collection_name())?;
-        let projection = D::schema();
-        registered.validate_projection(&projection)?;
-        Ok(projection)
+        resolve_typed_projection_from_map::<D>(self.schemas)
     }
 
     fn get_by_id<T, F>(
@@ -234,32 +229,24 @@ impl DocReadCtx<'_> {
             is_stable: is_stable != 0,
         }))
     }
+}
 
-    pub(crate) fn query_where<D: Document, P: Params>(
-        &self,
-        where_clause: Option<&str>,
-        params: P,
-    ) -> Result<Vec<Doc<D>>, LoamError> {
-        let projection = self.resolve_typed_projection::<D>()?;
-        let cols = select_fields_csv(&projection);
-        let sql = match where_clause {
-            Some(w) => format!("SELECT {cols} FROM \"{}\" WHERE {w}", projection.name),
-            None => format!("SELECT {cols} FROM \"{}\"", projection.name),
-        };
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mapped = stmt.query_map(params, |row| {
-            let raw_id: String = row.get(0usize)?;
-            Ok(Doc {
-                id: D::id(raw_id),
-                data: D::from_sql_row(row)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for item in mapped {
-            out.push(item?);
-        }
-        Ok(out)
-    }
+pub(crate) fn require_collection_from_map<'a>(
+    schemas: &'a HashMap<String, CollectionSchema>,
+    name: &str,
+) -> Result<&'a CollectionSchema, LoamError> {
+    schemas.get(name).ok_or_else(|| {
+        LoamError::UnknownSchemaItem(format!("unregistered Document Collection '{name}'"))
+    })
+}
+
+pub(crate) fn resolve_typed_projection_from_map<D: Document>(
+    schemas: &HashMap<String, CollectionSchema>,
+) -> Result<CollectionSchema, LoamError> {
+    let registered = require_collection_from_map(schemas, D::collection_name())?;
+    let projection = D::schema();
+    registered.validate_projection(&projection)?;
+    Ok(projection)
 }
 
 pub(crate) fn validate_typed_id<D: Document>(id: &Id<D>) -> Result<(), LoamError> {
@@ -273,7 +260,7 @@ pub(crate) fn validate_typed_id<D: Document>(id: &Id<D>) -> Result<(), LoamError
     Ok(())
 }
 
-fn raw_fields_from_row(
+pub(crate) fn raw_fields_from_row(
     schema: &CollectionSchema,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<Fields> {
@@ -294,7 +281,7 @@ fn raw_fields_from_row(
     Ok(Fields::from(fields))
 }
 
-fn select_fields_csv(schema: &CollectionSchema) -> String {
+pub(crate) fn select_fields_csv(schema: &CollectionSchema) -> String {
     let mut cols = Vec::with_capacity(1 + schema.fields.len());
     cols.push(format!("\"{DOC_ID_COLUMN}\""));
     for field in &schema.fields {

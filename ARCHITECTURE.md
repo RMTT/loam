@@ -13,7 +13,7 @@ For domain terminology, see [`GLOSSARY.md`](GLOSSARY.md). For design rationale, 
 | `loam` | Public façade re-exporting core types, DB runtime, `#[collection]`, and `rusqlite` | `crates/loam/src/lib.rs` |
 | `loam-macros` | `#[collection(...)]` proc-macro generating `Document` impls and enforcing ADR 0002 rules at compile time | `crates/loam-macros/src/lib.rs` |
 | `loam-core` | Pure CRDT & causal primitives (zero SQLite dependency): 32-byte `NodeId`, 10-byte big-endian `Hlc`, `LwwStamp`, `Cid`, `Id<T = Fields>`, `Fields`, `DocOp`, `EventBlock`, base-16 `Mst` & packed binary `MstNode` codec, deterministic binary codecs | `clock.rs`, `model.rs`, `mst.rs`, `codec.rs`, `error.rs` |
-| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, normal-table MST persistence & startup self-healing, per-Document LWW `DocState`, key-addressed ops + optional `Reader`/`Writer` traits, `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `engine.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `mst_store.rs`, `doc_state.rs`, `document.rs`, `schema.rs` |
+| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, normal-table MST persistence & startup self-healing, per-Document LWW `DocState`, key-addressed ops + optional `Reader`/`Writer` traits, fluent `Query` builder & Loam-owned SQL escape hatch (`sql_query` / `sql_query_one` / `sql_exec`), `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `query.rs`, `engine.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `mst_store.rs`, `doc_state.rs`, `document.rs`, `schema.rs` |
 
 ---
 
@@ -23,8 +23,8 @@ For domain terminology, see [`GLOSSARY.md`](GLOSSARY.md). For design rationale, 
 flowchart TD
     subgraph App["1. Loam Operation Primitives"]
         REG["db.register::&lt;T&gt;() / register_collection()"]
-        WRITE["create / create_raw / put / update / patch / delete\nor db.tx(|tx| ...) -&gt; R"]
-        READ["get(&amp;id) / query / query_with_params"]
+        WRITE["create / create_raw / put / update / patch / delete / sql_exec\nor db.tx(|tx| ...) -&gt; R"]
+        READ["get(&amp;id) / query / query_raw / sql_query / sql_query_one"]
         META["meta(&amp;id) / SQL &lt;col&gt;_meta"]
         EXP["db.export_blocks()"]
     end
@@ -37,7 +37,7 @@ flowchart TD
 
     subgraph TxPath["3. Write Transaction (BEGIN IMMEDIATE; capture_enabled = true)"]
         TX_OPEN["LoamDb::tx()\nreset_tx() + TxAbortGuard"]
-        TX_OPS["LoamTx key-addressed ops\ncreate / create_raw / put / update / patch / delete / execute"]
+        TX_OPS["LoamTx key-addressed ops\ncreate / create_raw / put / update / patch / delete / sql_exec"]
         SP["tx.savepoint(|sp| ...)\nSAVEPOINT + snapshot HookState.docs"]
         RUN["LoamTx::run_statement()\n1. begin_stmt()\n2. conn.execute()\n3. Ok -&gt; commit_stmt() | Err -&gt; discard_stmt()"]
 
@@ -137,7 +137,7 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
    - Changing `_id` via SQL `UPDATE` decomposes into `DeleteDoc(old_id)` + `Upsert(new_id)`.
 4. **Three-layer rollback protection**:
    - **Statement failure**: `run_statement` discards `stmt_ops`.
-   - **Nested `LoamTx::savepoint`**: `SavepointGuard` runs `SAVEPOINT` and snapshots `HookState.docs`, restoring both SQLite and `docs` on `Err` or panic (raw `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE` SQL in `LoamTx::execute` is rejected).
+   - **Nested `LoamTx::savepoint`**: `SavepointGuard` runs `SAVEPOINT` and snapshots `HookState.docs`, restoring both SQLite and `docs` on `Err` or panic (raw `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/`SAVEPOINT`/`RELEASE` SQL in `sql_exec` is rejected).
    - **Outer transaction error or panic**: `TxAbortGuard::drop` and `rollback_hook` disarm capture, clear `HookState`, and run `ROLLBACK;`.
 5. **Sealing (`seal_local_mutations`)**:
    - After the user closure returns `Ok`, `disarm_capture()` turns `capture_enabled = false` and `keep_open()` keeps the SQLite transaction open.
@@ -163,14 +163,15 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 | Primitive | Hook Capture | Tables / Views Touched |
 | :--- | :--- | :--- |
 | `register::<T>()` / `register_collection()` | Off | Creates `<col>`, indexes, `<col>_meta` (or applies additive `ALTER TABLE ADD COLUMN` / `CREATE INDEX`); upserts `_loam_collections` |
-| `create` / `create_raw` / `put` / `update` / `patch` / `delete` (replicated) | On (`preupdate_hook`) | `<col>`, `_loam_doc_state`, `_loam_history_log`, `_mst_nodes`, `_mst_meta`, `_loam_meta` (atomic single tx) |
+| `create` / `create_raw` / `put` / `update` / `patch` / `delete` / `sql_exec` (replicated) | On (`preupdate_hook`) | `<col>`, `_loam_doc_state`, `_loam_history_log`, `_mst_nodes`, `_mst_meta`, `_loam_meta` (atomic single tx) |
 | Same writes on `replicated = false` | Ignored | `<col>` only (no `EventBlock` emitted) |
 | `db.tx(...)` / `tx.savepoint(...)` | On / Snapshotted | Returns `R` directly; rolls back SQLite + `HookState.docs` on `Err`/panic (reloads `Mst` if seal fails) |
-| `get(&id)` / `query` / `query_with_params` | Read-only | Reads `<col>` → returns `Doc<T>` (or `Doc` = `Doc<Fields>`) |
+| `get(&id)` / `query::<T>()` / `query_raw(name)` | Read-only (`query_only = ON`) | Reads `<col>` → returns `Doc<T>` / `Vec<Doc<T>>` / `usize` (or dynamic `Doc` = `Doc<Fields>`) |
+| `sql_query` / `sql_query_one` | Read-only (`query_only = ON`) | Cross-collection `JOIN`s, aggregations, and `<col>_meta` views on `LoamDb`, `LoamTx`, and `LoamReader` |
 | `meta(&id)` | Read-only | Reads `_loam_doc_state` → returns `DocMetaSummary` |
 | `sync_root_hash` / `mst_range` / `rebuild_mst` | Read-only / Rebuild | Reads `_mst_meta` & `_mst_nodes` (on `LoamDb` and `LoamReader`) or rebuilds in $O(n)$ from `_loam_history_log` |
 | `export_blocks` | Read-only | Reads `_loam_history_log` ordered by `(hlc_ts, cid)` |
-| `with_read_conn` / `open_reader` (`LoamReader`) | Read-only (`query_only = ON`) | Concurrent WAL snapshot reads, `mst_range` / `sync_root_hash`, & cross-collection SQL `JOIN`s |
+| `open_reader` (`LoamReader`) | Read-only (`query_only = ON`) | Concurrent WAL snapshot reads (`get`, `meta`, `query`, `query_raw`, `sql_query`, `sql_query_one`, `mst_range`, `sync_root_hash`) without exposing `rusqlite::Connection` |
 
 ---
 

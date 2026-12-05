@@ -1,5 +1,5 @@
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::ops::Deref;
 
 use loam_core::{MstKey, MstRangeEntry};
 use rusqlite::Connection;
@@ -10,8 +10,20 @@ use crate::ops::{Reader, impl_inherent_read, sealed};
 use crate::schema::CollectionSchema;
 
 /// Concurrent read-only SQLite WAL connection supporting typed and dynamic **Document** reads
-/// (`get`, `meta`, `query`, `query_with_params` + [`Reader`]) and raw read-only SQL
-/// (`Deref<Target = Connection>` with `PRAGMA query_only = ON`).
+/// (`get`, `meta`, `query`, `query_raw`, `sql_query`, `sql_query_one` + [`Reader`]) with
+/// `PRAGMA query_only = ON`.
+///
+/// [`LoamReader`] intentionally does not expose the underlying [`rusqlite::Connection`]:
+///
+/// ```compile_fail
+/// use loam_core::NodeId;
+/// use loam_db::LoamDb;
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// let db = LoamDb::open(dir.path().join("ro.sqlite"), NodeId([1u8; 32])).unwrap();
+/// let reader = db.open_reader().unwrap();
+/// let _conn: &rusqlite::Connection = &*reader;
+/// ```
 pub struct LoamReader {
     conn: Connection,
     schemas: HashMap<String, CollectionSchema>,
@@ -76,14 +88,10 @@ impl sealed::ReaderSealed for LoamReader {
     fn read_parts(&self) -> (&Connection, &HashMap<String, CollectionSchema>) {
         (&self.conn, &self.schemas)
     }
+
+    fn query_only_depth(&self) -> Option<&Cell<usize>> {
+        None
+    }
 }
 
 impl Reader for LoamReader {}
-
-impl Deref for LoamReader {
-    type Target = Connection;
-
-    fn deref(&self) -> &Self::Target {
-        &self.conn
-    }
-}

@@ -53,7 +53,7 @@ fn pure_domain_present_tables_and_constraint_validation() {
 
     // Insert via raw SQL: SELECT * exposes `_id` followed by pure Document fields.
     db.tx(|tx| {
-        tx.execute(
+        tx.sql_exec(
             "INSERT INTO users (_id, name, email, bio) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params!["u1", "Alice", "alice@example.com", Option::<String>::None],
         )?;
@@ -62,23 +62,23 @@ fn pure_domain_present_tables_and_constraint_validation() {
     .unwrap();
 
     let col_names: Vec<String> = db
-        .with_read_conn(|conn| {
-            let stmt = conn.prepare("SELECT * FROM users")?;
-            Ok(stmt.column_names().into_iter().map(str::to_owned).collect())
-        })
+        .sql_query(
+            "SELECT name FROM pragma_table_info('users') ORDER BY cid ASC",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(col_names, vec!["_id", "name", "email", "bio"]);
 
     // Companion users_meta view exposes updated_hlc, updated_by, and is_stable=0.
     let (meta_hlc, meta_by, meta_stable): (Vec<u8>, Vec<u8>, i64) = db
-        .with_read_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT updated_hlc, updated_by, is_stable FROM users_meta WHERE _id = 'u1'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?)
-        })
-        .unwrap();
+        .sql_query_one(
+            "SELECT updated_hlc, updated_by, is_stable FROM users_meta WHERE _id = 'u1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+        .expect("users_meta row exists");
     assert_eq!(
         Hlc::from_slice(&meta_hlc).unwrap().physical_ms(),
         1_700_000_000_000
@@ -100,7 +100,7 @@ fn multi_collection_c_hook_capture_and_materialized_frontier_chaining() {
     // Tx 1 mixes raw SQL and dynamic Id/Fields across two Collections -> 1 EventBlock.
     let t1 = Id::raw("tasks", "t1");
     db.tx(|tx| {
-        tx.execute(
+        tx.sql_exec(
             "INSERT INTO users (_id, name, email, bio) VALUES ('u1', 'Alice', 'a@x.com', 'rust')",
             [],
         )?;
@@ -150,7 +150,7 @@ fn intra_tx_coalescing_id_rename_noop_and_rollback_safety() {
     db.register_collection(&users_collection()).unwrap();
 
     db.tx(|tx| {
-        tx.execute(
+        tx.sql_exec(
             "INSERT INTO users (_id, name, email, bio) VALUES ('u1', 'Init', 'i@x.com', NULL)",
             [],
         )?;
@@ -161,10 +161,10 @@ fn intra_tx_coalescing_id_rename_noop_and_rollback_safety() {
 
     // Coalescing: multiple updates to u1 + transient insert-then-delete of u_temp in one tx.
     db.tx(|tx| {
-        tx.execute("UPDATE users SET name = 'Step1' WHERE _id = 'u1'", [])?;
-        tx.execute("UPDATE users SET bio = 'builder' WHERE _id = 'u1'", [])?;
-        tx.execute("UPDATE users SET name = 'Final' WHERE _id = 'u1'", [])?;
-        tx.execute(
+        tx.sql_exec("UPDATE users SET name = 'Step1' WHERE _id = 'u1'", [])?;
+        tx.sql_exec("UPDATE users SET bio = 'builder' WHERE _id = 'u1'", [])?;
+        tx.sql_exec("UPDATE users SET name = 'Final' WHERE _id = 'u1'", [])?;
+        tx.sql_exec(
             "INSERT INTO users (_id, name, email, bio) VALUES ('u_temp', 'Tmp', 't@x.com', NULL)",
             [],
         )?;
@@ -187,7 +187,7 @@ fn intra_tx_coalescing_id_rename_noop_and_rollback_safety() {
 
     // No-op transaction emits no new EventBlock.
     db.tx(|tx| {
-        tx.execute("UPDATE users SET name = 'Final' WHERE _id = 'u1'", [])?;
+        tx.sql_exec("UPDATE users SET name = 'Final' WHERE _id = 'u1'", [])?;
         Ok(())
     })
     .unwrap();
@@ -196,7 +196,7 @@ fn intra_tx_coalescing_id_rename_noop_and_rollback_safety() {
 
     // Document ID rename via UPDATE decomposes into DeleteDoc(u1) + Upsert(u2).
     db.tx(|tx| {
-        tx.execute("UPDATE users SET _id = 'u2' WHERE _id = 'u1'", [])?;
+        tx.sql_exec("UPDATE users SET _id = 'u2' WHERE _id = 'u1'", [])?;
         Ok(())
     })
     .unwrap();
@@ -214,7 +214,7 @@ fn intra_tx_coalescing_id_rename_noop_and_rollback_safety() {
 
     // Failed / rolled-back transaction discards buffered C-hook state completely.
     let res: Result<(), LoamError> = db.tx(|tx| {
-        tx.execute("UPDATE users SET name = 'Ghosted' WHERE _id = 'u2'", [])?;
+        tx.sql_exec("UPDATE users SET name = 'Ghosted' WHERE _id = 'u2'", [])?;
         Err(LoamError::Aborted("simulated failure".to_string()))
     });
     assert!(res.is_err());
@@ -225,10 +225,9 @@ fn intra_tx_coalescing_id_rename_noop_and_rollback_safety() {
         vec![init_cid, coalesced.cid, id_rename.cid]
     );
     let current_name: String = db
-        .with_read_conn(|conn| {
-            Ok(conn.query_row("SELECT name FROM users WHERE _id = 'u2'", [], |r| r.get(0))?)
-        })
-        .unwrap();
+        .sql_query_one("SELECT name FROM users WHERE _id = 'u2'", [], |r| r.get(0))
+        .unwrap()
+        .expect("u2 exists");
     assert_eq!(current_name, "Final");
 }
 
@@ -243,11 +242,11 @@ fn file_backed_persistence_and_concurrent_readonly_wal_readers() {
         db.register_collection(&tasks_collection()).unwrap();
 
         db.tx(|tx| {
-            tx.execute(
+            tx.sql_exec(
                 "INSERT INTO users (_id, name, email, bio) VALUES ('u1', 'Bob', 'b@x.com', NULL)",
                 [],
             )?;
-            tx.execute(
+            tx.sql_exec(
                 "INSERT INTO tasks (_id, user_id, title, done) VALUES ('t1', 'u1', 'Test WAL', 1)",
                 [],
             )?;
@@ -257,16 +256,20 @@ fn file_backed_persistence_and_concurrent_readonly_wal_readers() {
 
         let reader = db.open_reader().unwrap();
         let joined: String = reader
-            .query_row(
+            .sql_query_one(
                 "SELECT u.name || ':' || t.title FROM users u JOIN tasks t ON t.user_id = u._id",
                 [],
                 |r| r.get(0),
             )
-            .unwrap();
+            .unwrap()
+            .expect("joined row exists");
         assert_eq!(joined, "Bob:Test WAL");
 
-        // Reader connection enforces query_only = ON.
-        assert!(reader.execute("DELETE FROM users", []).is_err());
+        // Reader enforces read-only semantics on sql_query.
+        assert!(matches!(
+            reader.sql_query("DELETE FROM users", [], |r| r.get::<_, i64>(0)),
+            Err(LoamError::ReadOnly(_))
+        ));
 
         db.export_blocks().unwrap()[0].cid
     };
@@ -288,11 +291,11 @@ fn caught_statement_error_savepoint_rollback_and_schema_trailing_bytes() {
     assert!(CollectionSchema::from_bytes(&corrupted).is_err());
 
     db.tx(|tx| {
-        tx.execute(
+        tx.sql_exec(
             "INSERT INTO users (_id, name, email, bio) VALUES ('u1', 'Alice', 'a@x.com', NULL)",
             [],
         )?;
-        tx.execute(
+        tx.sql_exec(
             "INSERT INTO users (_id, name, email, bio) VALUES ('u2', 'Bob', 'b@x.com', NULL)",
             [],
         )?;
@@ -303,20 +306,20 @@ fn caught_statement_error_savepoint_rollback_and_schema_trailing_bytes() {
     db.tx(|tx| {
         // Raw transaction/savepoint SQL is rejected cleanly.
         assert!(matches!(
-            tx.execute("SAVEPOINT raw_sp", []),
+            tx.sql_exec("SAVEPOINT raw_sp", []),
             Err(LoamError::Aborted(_))
         ));
         assert!(matches!(
-            tx.execute("/* comment */ ROLLBACK", []),
+            tx.sql_exec("/* comment */ ROLLBACK", []),
             Err(LoamError::Aborted(_))
         ));
 
         // Valid outer update that should survive.
-        tx.execute("UPDATE users SET name = 'Alice-OK' WHERE _id = 'u1'", [])?;
+        tx.sql_exec("UPDATE users SET name = 'Alice-OK' WHERE _id = 'u1'", [])?;
 
         // Multi-row INSERT inserts 'u_phantom' (firing preupdate_hook) then fails PK on 'u1'.
         // Caller catches the error; 'u_phantom' must NOT leak into the EventBlock!
-        let stmt_err = tx.execute(
+        let stmt_err = tx.sql_exec(
             "INSERT INTO users (_id, name, email, bio) VALUES \
              ('u_phantom', 'Ghost', 'g@x.com', NULL), \
              ('u1', 'Dup', 'dup@x.com', NULL)",
@@ -326,11 +329,11 @@ fn caught_statement_error_savepoint_rollback_and_schema_trailing_bytes() {
 
         // Rolled-back savepoint must discard both SQLite changes and hook diffs.
         let sp_err: Result<(), LoamError> = tx.savepoint(|sp| {
-            sp.execute(
+            sp.sql_exec(
                 "INSERT INTO users (_id, name, email, bio) VALUES ('u_sp', 'SP', 'sp@x.com', NULL)",
                 [],
             )?;
-            sp.execute("UPDATE users SET name = 'Bob-SP' WHERE _id = 'u2'", [])?;
+            sp.sql_exec("UPDATE users SET name = 'Bob-SP' WHERE _id = 'u2'", [])?;
             Err(LoamError::Aborted("abort savepoint".to_string()))
         });
         assert!(sp_err.is_err());
@@ -355,10 +358,8 @@ fn caught_statement_error_savepoint_rollback_and_schema_trailing_bytes() {
     assert!(!block.mutations.contains_key(&Id::raw("users", "u2")));
 
     let names: Vec<(String, String)> = db
-        .with_read_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT _id, name FROM users ORDER BY _id ASC")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(LoamError::from)
+        .sql_query("SELECT _id, name FROM users ORDER BY _id ASC", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
         })
         .unwrap();
     assert_eq!(

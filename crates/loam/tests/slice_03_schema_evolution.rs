@@ -48,16 +48,13 @@ struct LocalCacheV2 {
 }
 
 fn table_indexes(db: &LoamDb, table: &str) -> Vec<String> {
-    db.with_read_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT name FROM sqlite_master
-             WHERE type = 'index' AND tbl_name = ?1 AND name NOT LIKE 'sqlite_%'
-             ORDER BY name ASC",
-        )?;
-        let rows = stmt.query_map([table], |r| r.get::<_, String>(0))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(loam::LoamError::from)
-    })
+    db.sql_query(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'index' AND tbl_name = ?1 AND name NOT LIKE 'sqlite_%'
+         ORDER BY name ASC",
+        [table],
+        |r| r.get(0),
+    )
     .unwrap()
 }
 
@@ -151,7 +148,11 @@ fn additive_nullable_fields_mid_struct_order_and_secondary_indexes() {
     );
 
     // Querying all V3 docs works with the struct's column order.
-    let all_v3 = db.query::<NoteV3>(Some("score > 5.0")).unwrap();
+    let all_v3 = db
+        .query::<NoteV3>()
+        .filter("score > 5.0", [])
+        .fetch()
+        .unwrap();
     assert_eq!(all_v3.len(), 1);
     assert_eq!(all_v3[0].title, "First");
     assert_eq!(all_v3[0].score, Some(9.5));
@@ -317,10 +318,11 @@ fn breaking_schema_changes_are_rejected_atomically_without_partial_ddl() {
 
     // Verify zero partial DDL leaked onto the Present Table, indexes, or `_loam_collections`.
     let cols: Vec<String> = db
-        .with_read_conn(|conn| {
-            let stmt = conn.prepare("SELECT * FROM items")?;
-            Ok(stmt.column_names().into_iter().map(str::to_owned).collect())
-        })
+        .sql_query(
+            "SELECT name FROM pragma_table_info('items') ORDER BY cid ASC",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(cols, vec!["_id", "name", "note"]);
     assert_eq!(
@@ -328,16 +330,15 @@ fn breaking_schema_changes_are_rejected_atomically_without_partial_ddl() {
         vec!["idx_items_name".to_string()]
     );
 
-    let stored_schema: CollectionSchema = db
-        .with_read_conn(|conn| {
-            let blob: Vec<u8> = conn.query_row(
-                "SELECT schema_blob FROM _loam_collections WHERE collection = 'items'",
-                [],
-                |r| r.get(0),
-            )?;
-            CollectionSchema::from_bytes(&blob)
-        })
-        .unwrap();
+    let stored_blob: Vec<u8> = db
+        .sql_query_one(
+            "SELECT schema_blob FROM _loam_collections WHERE collection = 'items'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+        .expect("items schema stored");
+    let stored_schema = CollectionSchema::from_bytes(&stored_blob).unwrap();
     assert_eq!(stored_schema, v1);
 
     // Existing row and metadata remain completely unaffected.
@@ -370,7 +371,7 @@ fn breaking_schema_changes_are_rejected_atomically_without_partial_ddl() {
 
     // Mid-transaction DDL failure rolls back earlier ALTER TABLE ADD COLUMN cleanly.
     db.tx(|tx| {
-        tx.execute(
+        tx.sql_exec(
             "CREATE INDEX idx_external_collision ON other_items(label)",
             [],
         )?;
@@ -386,10 +387,11 @@ fn breaking_schema_changes_are_rejected_atomically_without_partial_ddl() {
         Err(LoamError::Sqlite(_))
     ));
     let cols_after_rollback: Vec<String> = db
-        .with_read_conn(|conn| {
-            let stmt = conn.prepare("SELECT * FROM items")?;
-            Ok(stmt.column_names().into_iter().map(str::to_owned).collect())
-        })
+        .sql_query(
+            "SELECT name FROM pragma_table_info('items') ORDER BY cid ASC",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(cols_after_rollback, vec!["_id", "name", "note"]);
 }
@@ -499,7 +501,11 @@ fn file_backed_reopen_wal_reader_and_local_collection_after_additive_evolution()
         assert_eq!(old_doc.score, Some(4.0));
         assert_eq!(old_doc.tag.as_deref(), Some("migrated"));
 
-        let high = reader.query::<NoteV3>(Some("score >= 10.0")).unwrap();
+        let high = reader
+            .query::<NoteV3>()
+            .filter("score >= 10.0", [])
+            .fetch()
+            .unwrap();
         assert_eq!(high.len(), 1);
         assert_eq!(high[0].id, created);
 
@@ -517,7 +523,11 @@ fn file_backed_reopen_wal_reader_and_local_collection_after_additive_evolution()
     let mut reopened = LoamDb::open(&db_path, NodeId([9u8; 32])).unwrap();
     let reader = reopened.open_reader().unwrap();
 
-    let all_notes = reader.query::<NoteV3>(Some("tag IS NOT NULL")).unwrap();
+    let all_notes = reader
+        .query::<NoteV3>()
+        .filter("tag IS NOT NULL", [])
+        .fetch()
+        .unwrap();
     assert_eq!(all_notes.len(), 2);
 
     let raw_new = reader

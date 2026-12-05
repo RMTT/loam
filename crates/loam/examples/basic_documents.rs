@@ -96,14 +96,16 @@ fn main() -> Result<(), LoamError> {
     // Concurrent WAL LoamReader: direct typed get AND cross-collection SQL JOIN!
     let reader = db.open_reader()?;
     assert_eq!(reader.get(&task_id)?.map(|d| d.data.votes), Some(12));
-    let joined: String = reader.query_row(
-        "SELECT t.title || ' [' || d.draft_note || ']'
-         FROM tasks t
-         JOIN ui_drafts d ON d._id = t._id
-         WHERE t.project_id = ?1",
-        params![project_id.as_str()],
-        |row| row.get(0),
-    )?;
+    let joined: String = reader
+        .sql_query_one(
+            "SELECT t.title || ' [' || d.draft_note || ']'
+             FROM tasks t
+             JOIN ui_drafts d ON d._id = t._id
+             WHERE t.project_id = ?1",
+            params![project_id.as_str()],
+            |row| row.get(0),
+        )?
+        .expect("joined row exists");
     println!("WAL Reader cross-collection JOIN: {joined}");
 
     Ok(())

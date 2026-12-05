@@ -41,12 +41,13 @@ fn document_main_entry_crud_uuidv7_and_c_hook_field_diffing() {
     db.register::<Project>().unwrap();
     db.register::<Task>().unwrap();
 
-    // Loam-managed `_id` at column 0 followed by declared domain fields on SELECT *.
+    // Loam-managed `_id` at column 0 followed by declared domain fields on the Present Table.
     let proj_cols: Vec<String> = db
-        .with_read_conn(|conn| {
-            let stmt = conn.prepare("SELECT * FROM projects")?;
-            Ok(stmt.column_names().into_iter().map(str::to_owned).collect())
-        })
+        .sql_query(
+            "SELECT name FROM pragma_table_info('projects') ORDER BY cid ASC",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(proj_cols, vec!["_id", "code", "name", "budget"]);
 
@@ -119,10 +120,12 @@ fn document_main_entry_crud_uuidv7_and_c_hook_field_diffing() {
 
     // Typed queries and CRDT metadata lookup.
     let high_vote_tasks = db
-        .query_with_params::<Task, _>(
-            Some("project_id = ?1 AND votes >= ?2"),
+        .query::<Task>()
+        .filter(
+            "project_id = ?1 AND votes >= ?2",
             params![proj_id.as_str(), 50i64],
         )
+        .fetch()
         .unwrap();
     assert_eq!(high_vote_tasks, vec![fetched]);
 
@@ -140,7 +143,7 @@ fn document_main_entry_crud_uuidv7_and_c_hook_field_diffing() {
         Some(&DocOp::DeleteDoc)
     );
     assert!(db.get(&t2_id).unwrap().is_none());
-    assert_eq!(db.query::<Task>(None).unwrap().len(), 1);
+    assert_eq!(db.query::<Task>().fetch().unwrap().len(), 1);
 }
 
 #[test]
@@ -166,11 +169,15 @@ fn delete_reinsert_noop_panic_safe_read_guard_and_sorted_parents_validation() {
     .unwrap();
     assert_eq!(db.export_blocks().unwrap().len(), 1);
 
-    // Panic inside with_read_conn restores query_only = false so subsequent writes succeed.
+    // Panic inside sql_query restores query_only = false so subsequent writes succeed.
     let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = db.with_read_conn(|_conn| -> Result<(), loam::LoamError> {
-            panic!("simulated reader panic");
-        });
+        let _ = db.sql_query(
+            "SELECT _id FROM projects",
+            [],
+            |_row| -> loam::rusqlite::Result<()> {
+                panic!("simulated reader panic");
+            },
+        );
     }));
     assert!(panic_res.is_err());
 
@@ -216,7 +223,7 @@ fn empty_id_rejection_tx_panic_safety_strict_types_and_typed_wal_reader() {
 
     // STRICT Present Table rejects wrong storage class (TEXT in REAL column) during raw SQL write.
     let bad_type = db.tx(|tx| {
-        tx.execute(
+        tx.sql_exec(
             "INSERT INTO projects (_id, code, name, budget) VALUES ('p_bad', 'C', 'N', 'nan_str')",
             [],
         )?;
@@ -252,7 +259,7 @@ fn empty_id_rejection_tx_panic_safety_strict_types_and_typed_wal_reader() {
         reader.get(&proj_dup).unwrap(),
         Some(Doc::new(proj_dup.clone(), p1))
     );
-    assert_eq!(reader.query::<Project>(None).unwrap().len(), 1);
+    assert_eq!(reader.query::<Project>().fetch().unwrap().len(), 1);
     assert!(reader.meta(&proj_dup).unwrap().is_some());
 }
 
@@ -309,14 +316,15 @@ fn non_replicated_local_collection_skips_event_blocks_and_joins_with_replicated(
     // Cross-collection SQL JOIN between replicated `tasks` and local-only `ui_drafts` works!
     let reader = db.open_reader().unwrap();
     let joined: String = reader
-        .query_row(
+        .sql_query_one(
             "SELECT t.title || ' / ' || d.draft_title
              FROM tasks t
              JOIN ui_drafts d ON d._id = t._id",
             [],
             |r| r.get(0),
         )
-        .unwrap();
+        .unwrap()
+        .expect("joined row exists");
     assert_eq!(joined, "Published Title / Edited Locally");
 
     // Rolled-back mixed transaction rolls back BOTH replicated and local collections.

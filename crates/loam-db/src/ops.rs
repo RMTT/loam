@@ -4,20 +4,27 @@ use rusqlite::Params;
 use crate::doc_state::DocMetaSummary;
 use crate::document::{Doc, DocReadCtx, Document};
 use crate::error::LoamError;
+use crate::query::Query;
+use crate::sql::{prepare_readonly_stmt, validate_exec_sql, with_query_only_guard};
 
 pub(crate) mod sealed {
+    use std::cell::Cell;
     use std::collections::HashMap;
 
     use loam_core::{Fields, Id};
     use rusqlite::Connection;
 
-    use crate::document::{Doc, DocReadCtx, Document, validate_typed_id};
+    use crate::document::{
+        Doc, DocReadCtx, Document, raw_fields_from_row, require_collection_from_map,
+        resolve_typed_projection_from_map, validate_typed_id,
+    };
     use crate::error::LoamError;
     use crate::schema::CollectionSchema;
     use crate::tx::LoamTx;
 
     pub trait ReaderSealed {
         fn read_parts(&self) -> (&Connection, &HashMap<String, CollectionSchema>);
+        fn query_only_depth(&self) -> Option<&Cell<usize>>;
     }
 
     pub trait WriterSealed: ReaderSealed {
@@ -37,6 +44,14 @@ pub(crate) mod sealed {
             id: &Id<Self>,
         ) -> Result<Option<Doc<Self>>, LoamError>;
         fn put_doc(tx: &mut LoamTx<'_>, id: &Id<Self>, val: &Self) -> Result<(), LoamError>;
+        fn resolve_query_projection(
+            schemas: &HashMap<String, CollectionSchema>,
+            collection: &str,
+        ) -> Result<CollectionSchema, LoamError>;
+        fn decode_query_row(
+            projection: &CollectionSchema,
+            row: &rusqlite::Row<'_>,
+        ) -> rusqlite::Result<Doc<Self>>;
     }
 
     impl<D: Document> DocTargetSealed for D {
@@ -53,6 +68,21 @@ pub(crate) mod sealed {
             let fields = val.to_fields();
             tx.put_doc(D::collection_name(), id.as_str(), &fields)
         }
+
+        fn resolve_query_projection(
+            schemas: &HashMap<String, CollectionSchema>,
+            _collection: &str,
+        ) -> Result<CollectionSchema, LoamError> {
+            resolve_typed_projection_from_map::<D>(schemas)
+        }
+
+        fn decode_query_row(
+            _projection: &CollectionSchema,
+            row: &rusqlite::Row<'_>,
+        ) -> rusqlite::Result<Doc<Self>> {
+            let raw_id: String = row.get(0usize)?;
+            Ok(Doc::new(D::id(raw_id), D::from_sql_row(row)?))
+        }
     }
 
     impl DocTargetSealed for Fields {
@@ -68,6 +98,24 @@ pub(crate) mod sealed {
 
         fn put_doc(tx: &mut LoamTx<'_>, id: &Id<Self>, val: &Self) -> Result<(), LoamError> {
             tx.put_doc(id.collection(), id.as_str(), val.as_map())
+        }
+
+        fn resolve_query_projection(
+            schemas: &HashMap<String, CollectionSchema>,
+            collection: &str,
+        ) -> Result<CollectionSchema, LoamError> {
+            Ok(require_collection_from_map(schemas, collection)?.clone())
+        }
+
+        fn decode_query_row(
+            projection: &CollectionSchema,
+            row: &rusqlite::Row<'_>,
+        ) -> rusqlite::Result<Doc<Self>> {
+            let raw_id: String = row.get(0usize)?;
+            Ok(Doc::new(
+                Id::raw(projection.name.clone(), raw_id),
+                raw_fields_from_row(projection, row)?,
+            ))
         }
     }
 }
@@ -87,9 +135,9 @@ fn read_ctx<R: Reader + ?Sized>(store: &R) -> DocReadCtx<'_> {
 /// Optional read capability trait implemented by [`crate::LoamDb`], [`crate::LoamTx`], and
 /// [`crate::LoamReader`].
 ///
-/// Everyday callers can invoke `get`, `meta`, `query`, and `query_with_params` directly as
-/// inherent methods without importing this trait; import [`Reader`] when writing generic
-/// `&impl Reader` helper functions.
+/// Everyday callers can invoke `get`, `meta`, `query`, `query_raw`, `sql_query`, and
+/// `sql_query_one` directly as inherent methods without importing this trait; import [`Reader`]
+/// when writing generic `&impl Reader` helper functions.
 ///
 /// Read-only handles (such as [`crate::LoamReader`]) cannot invoke [`Writer`] mutations at compile
 /// time:
@@ -147,34 +195,82 @@ pub trait Reader: sealed::ReaderSealed {
         read_ctx(self).get_meta_by_name(id.collection(), id.as_str())
     }
 
-    /// Queries live typed **Document**s matching an optional SQL `WHERE` clause with no parameters.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if the **Collection** is unregistered or SQL execution fails.
-    fn query<D: Document>(&self, where_clause: Option<&str>) -> Result<Vec<Doc<D>>, LoamError> {
-        self.query_with_params(where_clause, [])
+    /// Starts a fluent [`Query`] builder over live typed **Document**s in `D`'s **Collection**.
+    #[must_use]
+    fn query<D: Document>(&self) -> Query<'_, D> {
+        let (conn, schemas) = self.read_parts();
+        Query::new_typed(conn, schemas, self.query_only_depth())
     }
 
-    /// Queries live typed **Document**s matching an optional parameterized SQL `WHERE` clause.
+    /// Starts a fluent [`Query`] builder over live dynamic **Document**s in `collection`.
+    #[must_use]
+    fn query_raw<'a>(&'a self, collection: &'a str) -> Query<'a, Fields> {
+        let (conn, schemas) = self.read_parts();
+        Query::new_raw(conn, schemas, self.query_only_depth(), collection)
+    }
+
+    /// Executes a read-only parameterized SQL query and maps each returned row with `f`.
+    ///
+    /// Supports cross-**Collection** `JOIN`s, aggregations, and `<collection>_meta` views while
+    /// enforcing read-only semantics (`PRAGMA query_only = ON` on [`crate::LoamDb`] /
+    /// [`crate::LoamReader`] and rejecting mutating, DDL, or transaction-control SQL).
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if the **Collection** is unregistered or SQL execution fails.
-    fn query_with_params<D: Document, P: Params>(
-        &self,
-        where_clause: Option<&str>,
-        params: P,
-    ) -> Result<Vec<Doc<D>>, LoamError> {
-        read_ctx(self).query_where(where_clause, params)
+    /// Returns [`LoamError::ReadOnly`] if `sql` is mutating or transaction-control SQL,
+    /// [`LoamError::InvalidQuery`] on multi-statement or leading-semicolon SQL, or
+    /// [`LoamError::Sqlite`] if preparation, execution, or row decoding fails.
+    fn sql_query<T, P, F>(&self, sql: &str, params: P, mut f: F) -> Result<Vec<T>, LoamError>
+    where
+        P: Params,
+        F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    {
+        let (conn, _) = self.read_parts();
+        with_query_only_guard(conn, self.query_only_depth(), |c| {
+            let mut stmt = prepare_readonly_stmt(c, sql)?;
+            let mut rows = stmt.query(params)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(f(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Executes a read-only parameterized SQL query returning at most one mapped row (`None` if
+    /// zero rows match).
+    ///
+    /// Supports cross-**Collection** `JOIN`s, aggregations, and `<collection>_meta` views while
+    /// enforcing read-only semantics (`PRAGMA query_only = ON` on [`crate::LoamDb`] /
+    /// [`crate::LoamReader`] and rejecting mutating, DDL, or transaction-control SQL).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::ReadOnly`] if `sql` is mutating or transaction-control SQL,
+    /// [`LoamError::InvalidQuery`] on multi-statement or leading-semicolon SQL, or
+    /// [`LoamError::Sqlite`] if preparation, execution, or row decoding fails.
+    fn sql_query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<Option<T>, LoamError>
+    where
+        P: Params,
+        F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    {
+        let (conn, _) = self.read_parts();
+        with_query_only_guard(conn, self.query_only_depth(), |c| {
+            let mut stmt = prepare_readonly_stmt(c, sql)?;
+            let mut rows = stmt.query(params)?;
+            match rows.next()? {
+                Some(row) => Ok(Some(f(row)?)),
+                None => Ok(None),
+            }
+        })
     }
 }
 
 /// Optional read-write capability trait implemented by [`crate::LoamDb`] and [`crate::LoamTx`].
 ///
-/// Everyday callers can invoke `create`, `create_raw`, `put`, `update`, `patch`, and `delete`
-/// directly as inherent methods without importing this trait; import [`Writer`] when writing
-/// generic `&mut impl Writer` helper functions.
+/// Everyday callers can invoke `create`, `create_raw`, `put`, `update`, `patch`, `delete`, and
+/// `sql_exec` directly as inherent methods without importing this trait; import [`Writer`] when
+/// writing generic `&mut impl Writer` helper functions.
 ///
 /// # Examples
 ///
@@ -276,6 +372,24 @@ pub trait Writer: Reader + sealed::WriterSealed {
     fn delete<T>(&mut self, id: &Id<T>) -> Result<bool, LoamError> {
         self.with_write_tx(|tx| tx.delete_doc(id.collection(), id.as_str()))
     }
+
+    /// Executes a parameterized SQL statement for bulk mutations captured uniformly via SQLite's
+    /// C `sqlite3_preupdate_hook`, returning the number of affected rows.
+    ///
+    /// Raw transaction-control statements (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`,
+    /// `RELEASE`), multi-statement / leading-semicolon strings, and result-returning statements
+    /// (e.g. `SELECT` or `RETURNING`) are rejected so C-hook capture stays consistent with
+    /// SQLite; use [`crate::LoamDb::tx`] and [`crate::LoamTx::savepoint`] for transactions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::Aborted`] on raw transaction-control SQL, [`LoamError::InvalidQuery`]
+    /// on multi-statement, leading-semicolon, or result-returning SQL, or [`LoamError::Sqlite`]
+    /// if SQLite execution fails.
+    fn sql_exec<P: Params>(&mut self, sql: &str, params: P) -> Result<usize, LoamError> {
+        validate_exec_sql(sql)?;
+        self.with_write_tx(|tx| tx.exec_sql(sql, params))
+    }
 }
 
 macro_rules! impl_inherent_read {
@@ -308,30 +422,68 @@ macro_rules! impl_inherent_read {
             <Self as $crate::ops::Reader>::meta(self, id)
         }
 
-        /// Queries live typed **Document**s matching an optional SQL `WHERE` clause with no
-        /// parameters.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`crate::LoamError`] if the **Collection** is unregistered or SQL execution fails.
-        pub fn query<D: $crate::document::Document>(
-            &self,
-            where_clause: Option<&str>,
-        ) -> Result<Vec<$crate::document::Doc<D>>, $crate::error::LoamError> {
-            <Self as $crate::ops::Reader>::query(self, where_clause)
+        /// Starts a fluent [`crate::Query`] builder over live typed **Document**s in `D`'s
+        /// **Collection**.
+        #[must_use]
+        pub fn query<D: $crate::document::Document>(&self) -> $crate::query::Query<'_, D> {
+            <Self as $crate::ops::Reader>::query(self)
         }
 
-        /// Queries live typed **Document**s matching an optional parameterized SQL `WHERE` clause.
+        /// Starts a fluent [`crate::Query`] builder over live dynamic **Document**s in
+        /// `collection`.
+        #[must_use]
+        pub fn query_raw<'q>(
+            &'q self,
+            collection: &'q str,
+        ) -> $crate::query::Query<'q, loam_core::Fields> {
+            <Self as $crate::ops::Reader>::query_raw(self, collection)
+        }
+
+        /// Executes a read-only parameterized SQL query and maps each returned row with `f`.
+        ///
+        /// Supports cross-**Collection** `JOIN`s, aggregations, and `<collection>_meta` views
+        /// while enforcing read-only semantics.
         ///
         /// # Errors
         ///
-        /// Returns [`crate::LoamError`] if the **Collection** is unregistered or SQL execution fails.
-        pub fn query_with_params<D: $crate::document::Document, P: rusqlite::Params>(
+        /// Returns [`crate::LoamError::ReadOnly`] if `sql` is mutating or transaction-control SQL,
+        /// [`crate::LoamError::InvalidQuery`] on multi-statement or leading-semicolon SQL, or
+        /// [`crate::LoamError::Sqlite`] if preparation, execution, or row decoding fails.
+        pub fn sql_query<T, P, F>(
             &self,
-            where_clause: Option<&str>,
+            sql: &str,
             params: P,
-        ) -> Result<Vec<$crate::document::Doc<D>>, $crate::error::LoamError> {
-            <Self as $crate::ops::Reader>::query_with_params(self, where_clause, params)
+            f: F,
+        ) -> Result<Vec<T>, $crate::error::LoamError>
+        where
+            P: rusqlite::Params,
+            F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        {
+            <Self as $crate::ops::Reader>::sql_query(self, sql, params, f)
+        }
+
+        /// Executes a read-only parameterized SQL query returning at most one mapped row (`None`
+        /// if zero rows match).
+        ///
+        /// Supports cross-**Collection** `JOIN`s, aggregations, and `<collection>_meta` views
+        /// while enforcing read-only semantics.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`crate::LoamError::ReadOnly`] if `sql` is mutating or transaction-control SQL,
+        /// [`crate::LoamError::InvalidQuery`] on multi-statement or leading-semicolon SQL, or
+        /// [`crate::LoamError::Sqlite`] if preparation, execution, or row decoding fails.
+        pub fn sql_query_one<T, P, F>(
+            &self,
+            sql: &str,
+            params: P,
+            f: F,
+        ) -> Result<Option<T>, $crate::error::LoamError>
+        where
+            P: rusqlite::Params,
+            F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        {
+            <Self as $crate::ops::Reader>::sql_query_one(self, sql, params, f)
         }
     };
 }
@@ -428,6 +580,27 @@ macro_rules! impl_inherent_write {
             id: &loam_core::Id<T>,
         ) -> Result<bool, $crate::error::LoamError> {
             <Self as $crate::ops::Writer>::delete(self, id)
+        }
+
+        /// Executes a parameterized SQL statement for bulk mutations captured uniformly via
+        /// SQLite's C `sqlite3_preupdate_hook`, returning the number of affected rows.
+        ///
+        /// Raw transaction-control statements (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`,
+        /// `RELEASE`), multi-statement / leading-semicolon strings, and result-returning
+        /// statements (e.g. `SELECT` or `RETURNING`) are rejected; use [`crate::LoamDb::tx`] and
+        /// [`crate::LoamTx::savepoint`] for transactions.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`crate::LoamError::Aborted`] on raw transaction-control SQL,
+        /// [`crate::LoamError::InvalidQuery`] on multi-statement, leading-semicolon, or
+        /// result-returning SQL, or [`crate::LoamError::Sqlite`] if SQLite execution fails.
+        pub fn sql_exec<P: rusqlite::Params>(
+            &mut self,
+            sql: &str,
+            params: P,
+        ) -> Result<usize, $crate::error::LoamError> {
+            <Self as $crate::ops::Writer>::sql_exec(self, sql, params)
         }
     };
 }

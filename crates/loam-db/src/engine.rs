@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -83,6 +84,7 @@ pub struct LoamDb {
     frontier: BTreeSet<Cid>,
     mst: Mst,
     mst_needs_reload: bool,
+    query_only_depth: Cell<usize>,
 }
 
 impl LoamDb {
@@ -206,6 +208,7 @@ impl LoamDb {
             frontier,
             mst,
             mst_needs_reload: false,
+            query_only_depth: Cell::new(0),
         })
     }
 
@@ -345,6 +348,7 @@ impl LoamDb {
                 &self.schemas,
                 &*self.config.clock,
                 &self.hook_state,
+                &self.query_only_depth,
             );
             let user_res = f(&mut tx_handle);
             tx_guard.disarm_capture();
@@ -628,22 +632,6 @@ impl LoamDb {
         Ok(blocks)
     }
 
-    /// Borrows the primary SQLite connection under a panic-safe `PRAGMA query_only = ON` guard.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if `f` or PRAGMA toggling fails.
-    pub fn with_read_conn<F, R>(&self, f: F) -> Result<R, LoamError>
-    where
-        F: FnOnce(&Connection) -> Result<R, LoamError>,
-    {
-        self.conn.pragma_update(None, "query_only", true)?;
-        let guard = QueryOnlyGuard { conn: &self.conn };
-        let res = f(guard.conn);
-        guard.finish()?;
-        res
-    }
-
     /// Opens an independent read-only SQLite WAL [`LoamReader`] (`PRAGMA query_only = ON`).
     ///
     /// # Errors
@@ -669,6 +657,10 @@ impl LoamDb {
 impl sealed::ReaderSealed for LoamDb {
     fn read_parts(&self) -> (&Connection, &HashMap<String, CollectionSchema>) {
         (&self.conn, &self.schemas)
+    }
+
+    fn query_only_depth(&self) -> Option<&Cell<usize>> {
+        Some(&self.query_only_depth)
     }
 }
 
@@ -709,25 +701,6 @@ impl Drop for TxAbortGuard<'_> {
             guard.reset_tx();
         }
         let _ = self.conn.execute_batch("ROLLBACK;");
-    }
-}
-
-struct QueryOnlyGuard<'a> {
-    conn: &'a Connection,
-}
-
-impl QueryOnlyGuard<'_> {
-    fn finish(self) -> Result<(), LoamError> {
-        let conn = self.conn;
-        std::mem::forget(self);
-        conn.pragma_update(None, "query_only", false)?;
-        Ok(())
-    }
-}
-
-impl Drop for QueryOnlyGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.conn.pragma_update(None, "query_only", false);
     }
 }
 

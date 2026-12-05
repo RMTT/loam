@@ -49,7 +49,8 @@ pub use loam_core::{
 };
 pub use loam_db::{
     CollectionSchema, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget, Document, FieldDef, IndexDef,
-    LoamConfig, LoamDb, LoamError, LoamReader, LoamTx, Reader, Writer, generate_uuid_v7,
+    LoamConfig, LoamDb, LoamError, LoamReader, LoamTx, Query, QueryParams, Reader, Writer,
+    generate_uuid_v7,
 };
 pub use loam_macros::collection;
-pub use rusqlite::{self, params};
+pub use rusqlite::{self, named_params, params};

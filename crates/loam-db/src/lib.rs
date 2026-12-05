@@ -15,10 +15,13 @@ pub(crate) mod hooks;
 pub(crate) mod mst_store;
 /// Key-addressed [`Reader`] / [`Writer`] capability traits and [`DocTarget`] dispatch.
 pub mod ops;
+/// Fluent [`Query`] builder and read-only SQL helpers.
+pub mod query;
 /// Concurrent read-only WAL [`LoamReader`] connection.
 pub mod reader;
 /// Declarative **Collection** schema registration and **Present Table** DDL projection.
 pub mod schema;
+pub(crate) mod sql;
 /// Transactional [`LoamTx`] handle supporting key-addressed CRUD, savepoints, and raw SQL.
 pub mod tx;
 
@@ -27,6 +30,7 @@ pub use document::{Doc, Document, generate_uuid_v7};
 pub use engine::{LoamConfig, LoamDb};
 pub use error::LoamError;
 pub use ops::{DocTarget, Reader, Writer};
+pub use query::{Query, QueryParams};
 pub use reader::LoamReader;
 pub use schema::{CollectionSchema, DOC_ID_COLUMN, FieldDef, IndexDef};
 pub use tx::LoamTx;

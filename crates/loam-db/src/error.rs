@@ -28,6 +28,14 @@ pub enum LoamError {
     #[error("reader connection unavailable: {0}")]
     ReaderUnavailable(String),
 
+    /// Read-only SQL primitive was given a mutating, DDL, or transaction-control statement.
+    #[error("read-only query violation: {0}")]
+    ReadOnly(String),
+
+    /// Query builder configuration was invalid (e.g. empty filter/order clause or mixed parameters).
+    #[error("invalid query: {0}")]
+    InvalidQuery(String),
+
     /// Internal synchronization primitive was poisoned or worker failed.
     #[error("internal state error: {0}")]
     Internal(String),

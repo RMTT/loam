@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +37,7 @@ pub struct LoamTx<'a> {
     schemas: &'a HashMap<String, CollectionSchema>,
     clock: &'a dyn Clock,
     hook_state: &'a Arc<Mutex<HookState>>,
+    query_only_depth: &'a Cell<usize>,
     savepoint_depth: usize,
 }
 
@@ -45,12 +47,14 @@ impl<'a> LoamTx<'a> {
         schemas: &'a HashMap<String, CollectionSchema>,
         clock: &'a dyn Clock,
         hook_state: &'a Arc<Mutex<HookState>>,
+        query_only_depth: &'a Cell<usize>,
     ) -> Self {
         Self {
             conn,
             schemas,
             clock,
             hook_state,
+            query_only_depth,
             savepoint_depth: 0,
         }
     }
@@ -118,6 +122,7 @@ impl<'a> LoamTx<'a> {
             schemas: self.schemas,
             clock: self.clock,
             hook_state: self.hook_state,
+            query_only_depth: self.query_only_depth,
             savepoint_depth: depth,
         };
         match f(&mut nested) {
@@ -135,24 +140,15 @@ impl<'a> LoamTx<'a> {
     impl_inherent_read!();
     impl_inherent_write!();
 
-    /// Executes an arbitrary parameterized SQL statement inside the active transaction.
-    ///
-    /// Raw transaction-control SQL (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`)
-    /// is rejected so C-hook capture stays consistent with SQLite; use [`crate::LoamDb::tx`] and
-    /// [`Self::savepoint`] instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError::Aborted`] on raw transaction-control SQL or [`LoamError::Sqlite`] if
-    /// SQLite execution fails.
-    pub fn execute(&mut self, sql: &str, params: impl Params) -> Result<usize, LoamError> {
-        if is_transaction_control_sql(sql) {
-            return Err(LoamError::Aborted(
-                "raw transaction/savepoint SQL is forbidden inside LoamTx::execute; use LoamDb::tx or LoamTx::savepoint"
+    pub(crate) fn exec_sql(&mut self, sql: &str, params: impl Params) -> Result<usize, LoamError> {
+        let mut stmt = self.conn.prepare(sql)?;
+        if stmt.column_count() > 0 {
+            return Err(LoamError::InvalidQuery(
+                "sql_exec does not accept result-returning statements (e.g. SELECT or RETURNING); use sql_query for reads or omit RETURNING"
                     .to_string(),
             ));
         }
-        self.run_statement(|conn| conn.execute(sql, params))
+        self.run_statement(|_| stmt.execute(params))
     }
 
     pub(crate) fn create_doc(
@@ -300,6 +296,10 @@ impl sealed::ReaderSealed for LoamTx<'_> {
     fn read_parts(&self) -> (&Connection, &HashMap<String, CollectionSchema>) {
         (self.conn, self.schemas)
     }
+
+    fn query_only_depth(&self) -> Option<&Cell<usize>> {
+        Some(self.query_only_depth)
+    }
 }
 
 impl Reader for LoamTx<'_> {}
@@ -363,31 +363,4 @@ fn value_to_ref(val: &Value) -> ToSqlOutput<'_> {
         Value::Text(s) => ValueRef::Text(s.as_bytes()),
         Value::Bytes(b) => ValueRef::Blob(b.as_slice()),
     })
-}
-
-fn is_transaction_control_sql(sql: &str) -> bool {
-    let mut rest = sql;
-    loop {
-        rest = rest.trim_start();
-        if let Some(after_line) = rest.strip_prefix("--") {
-            rest = after_line
-                .find('\n')
-                .map_or("", |idx| &after_line[idx + 1..]);
-        } else if let Some(after_block) = rest.strip_prefix("/*") {
-            rest = after_block
-                .find("*/")
-                .map_or("", |idx| &after_block[idx + 2..]);
-        } else {
-            break;
-        }
-    }
-    let keyword: String = rest
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    matches!(
-        keyword.as_str(),
-        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
-    )
 }
