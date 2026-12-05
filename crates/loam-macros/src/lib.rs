@@ -16,7 +16,7 @@ use syn::{
 ///
 /// Loam manages the primary key automatically in column `_id` so domain structs contain only
 /// domain fields. Pass `replicated = false` to persist **Document**s locally in SQLite without
-/// emitting CRDT **EventBlock**s or **Sync MST** entries.
+/// emitting CRDT **EventBlock**s or **MST** entries.
 ///
 /// # Macro Arguments
 /// - `"collection_name"` (or `name = "..."` / `collection = "..."`) — sets the **Collection**

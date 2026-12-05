@@ -40,7 +40,7 @@ _Avoid_: Finalized op, confirmed block
 A cryptographic attestation signed by the **Authority** certifying that a batch of **Tentative Event**s passed the **Stability Horizon** fence and is now **Causally Stable**.
 _Avoid_: Server ack, commit ticket
 
-**Sync MST**:
+**MST**:
 A deterministic, history-independent search tree over uncompacted **EventBlock** keys ordered by logical timestamp, used to isolate missing events between peers in minimal round trips.
 _Avoid_: State tree, B-tree, event store
 

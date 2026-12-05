@@ -540,7 +540,7 @@ pub(crate) struct AdditiveUpgrade {
 
 /// Returns `true` if `table_name` belongs to Loam's reserved internal tables.
 pub(crate) fn is_internal_table_name(table_name: &str) -> bool {
-    table_name.starts_with('_') || table_name == "sync_mst"
+    table_name.starts_with('_')
 }
 
 fn validate_collection_name(name: &str) -> Result<(), LoamError> {

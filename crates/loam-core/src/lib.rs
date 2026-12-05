@@ -8,7 +8,13 @@ pub mod codec;
 pub mod error;
 /// Content-addressed [`EventBlock`] and **Document** mutation payloads.
 pub mod model;
+/// Deterministic base-16 **MST** data structure, node codec, and 512-node LRU cache.
+pub mod mst;
 
 pub use clock::{Clock, Hlc, LwwStamp, ManualClock, NodeId, SystemClock};
 pub use error::CoreError;
 pub use model::{Cid, DocOp, EventBlock, FieldType, Fields, Id, Value};
+pub use mst::{
+    EMPTY_ROOT_HASH, Mst, MstFlushDelta, MstKey, MstMeta, MstNode, MstNodeId, MstNodeRef,
+    MstRangeEntry, MstStore,
+};

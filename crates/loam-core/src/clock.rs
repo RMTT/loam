@@ -99,7 +99,7 @@ impl Clock for ManualClock {
 ///
 /// Encodes as a 10-byte big-endian byte array (`physical_ms || counter`) whose lexicographical
 /// unsigned byte order matches `(physical_ms, counter)` identically in SQLite `BLOB` indexes and
-/// **Sync MST** keys.
+/// **MST** keys.
 ///
 /// # Examples
 ///

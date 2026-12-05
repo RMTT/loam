@@ -12,6 +12,7 @@ pub mod engine;
 /// Error definitions for `loam-db`.
 pub mod error;
 pub(crate) mod hooks;
+pub(crate) mod mst_store;
 /// Key-addressed [`Reader`] / [`Writer`] capability traits and [`DocTarget`] dispatch.
 pub mod ops;
 /// Concurrent read-only WAL [`LoamReader`] connection.

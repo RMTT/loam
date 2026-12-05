@@ -12,8 +12,8 @@ For domain terminology, see [`GLOSSARY.md`](GLOSSARY.md). For design rationale, 
 | :--- | :--- | :--- |
 | `loam` | Public façade re-exporting core types, DB runtime, `#[collection]`, and `rusqlite` | `crates/loam/src/lib.rs` |
 | `loam-macros` | `#[collection(...)]` proc-macro generating `Document` impls and enforcing ADR 0002 rules at compile time | `crates/loam-macros/src/lib.rs` |
-| `loam-core` | Pure CRDT & causal primitives (zero SQLite dependency): 32-byte `NodeId`, 10-byte big-endian `Hlc`, `LwwStamp`, `Cid`, `Id<T = Fields>`, `Fields`, `DocOp`, `EventBlock`, deterministic binary codecs | `clock.rs`, `model.rs`, `codec.rs`, `error.rs` |
-| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, per-Document LWW `DocState`, key-addressed ops + optional `Reader`/`Writer` traits, `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `engine.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `doc_state.rs`, `document.rs`, `schema.rs` |
+| `loam-core` | Pure CRDT & causal primitives (zero SQLite dependency): 32-byte `NodeId`, 10-byte big-endian `Hlc`, `LwwStamp`, `Cid`, `Id<T = Fields>`, `Fields`, `DocOp`, `EventBlock`, base-16 `Mst` & packed binary `MstNode` codec, deterministic binary codecs | `clock.rs`, `model.rs`, `mst.rs`, `codec.rs`, `error.rs` |
+| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, normal-table MST persistence & startup self-healing, per-Document LWW `DocState`, key-addressed ops + optional `Reader`/`Writer` traits, `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `engine.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `mst_store.rs`, `doc_state.rs`, `document.rs`, `schema.rs` |
 
 ---
 
@@ -46,7 +46,7 @@ flowchart TD
     end
 
     subgraph Hooks["4. SQLite C Hooks (synchronous, same thread)"]
-        PRE["sqlite3_preupdate_hook\nskip _*, sync_mst,\nand replicated = false"]
+        PRE["sqlite3_preupdate_hook\nskip _*\nand replicated = false"]
         RB["sqlite3_rollback_hook\nreset_tx() + capture_enabled = false"]
         STMT["HookState.stmt_ops\n(per-statement staging)"]
         DOCS["HookState.docs\n(baseline vs. current per Id)"]
@@ -78,6 +78,8 @@ flowchart TD
         DOC_STATE[("_loam_doc_state\nstate_blob (DocState) +\nis_live, updated_hlc, updated_by, is_stable")]
         VIEW[("&lt;collection&gt;_meta VIEW\nlive rows from _loam_doc_state")]
         HLOG[("_loam_history_log\ncid, parents_blob, ops_blob,\nhlc_ts (10B), node_id (32B)")]
+        MST_NODES[("_mst_nodes\nnode_id, level, hash, packed data")]
+        MST_META[("_mst_meta\nroot_id, root_hash, entry_count,\nmax_hlc, next_node_id")]
         LMETA[("_loam_meta\nmaterialized_frontier")]
 
         DOC_STATE --> VIEW
@@ -91,6 +93,8 @@ flowchart TD
 
     SEAL -- "upsert DocState + summary" --> DOC_STATE
     SEAL -- "insert EventBlock" --> HLOG
+    SEAL -- "flush dirty base-16 pages" --> MST_NODES
+    SEAL -- "update MST header" --> MST_META
     SEAL -- "save [block.cid]" --> LMETA
 
     READ -- "Doc&lt;T&gt; { id, data }" --> PT
@@ -113,6 +117,8 @@ File-backed databases run in WAL mode (`journal_mode = WAL`, `synchronous = NORM
 | `_loam_history_log` | Internal event log | Keyed by 32-byte SHA-256 `cid`. Stores `parents_blob`, `ops_blob`, 10-byte big-endian `hlc_ts`, 32-byte `node_id`, `is_stable`, and `is_materialized`. Indexed on `(hlc_ts)` and `(is_materialized, hlc_ts)`. |
 | `_loam_collections` | Internal catalog | Persists serialized `CollectionSchema` blobs (`schema_blob`) reloaded on database open and by `LoamReader`. |
 | `_loam_meta` | Internal KV metadata | Stores replica metadata such as `'materialized_frontier'`. |
+| `_mst_nodes` | Internal MST table | Normal SQLite table keyed by `node_id`. Stores `(level, hash, data)` where `data` packs `entry_count`, `flags`, `subtree_count`, 42-byte keys, and `0`-sentinel / `(node_id, hash, subtree_count)` child descriptors under 4096 bytes per node, backed in `LoamDb` by a 512-node LRU cache and pinned right-spine ancestors. |
+| `_mst_meta` | Internal MST metadata | Normal single-row (`id = 1`) table holding `(root_id, root_hash, entry_count, max_hlc, next_node_id)`. Flushed atomically alongside `_loam_history_log` inside `LoamDb` write transactions and verified against `_loam_history_log` on `LoamDb::open` to auto-heal any drift via $O(n)$ right-spine reconstruction. |
 
 ---
 
@@ -136,14 +142,14 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 5. **Sealing (`seal_local_mutations`)**:
    - After the user closure returns `Ok`, `disarm_capture()` turns `capture_enabled = false` and `keep_open()` keeps the SQLite transaction open.
    - If `mutations` is empty (no-op or local-only `replicated = false` writes), SQLite commits immediately without emitting an `EventBlock`.
-   - Otherwise, `seal_local_mutations` ticks `self.hlc`, constructs one `EventBlock` anchored to `self.frontier`, updates `_loam_doc_state`, inserts into `_loam_history_log`, saves `[block.cid]` to `_loam_meta`, and commits SQLite—updating `self.frontier` in memory only after `COMMIT;` succeeds.
+   - Otherwise, `seal_local_mutations` ticks `self.hlc`, constructs one `EventBlock` anchored to `self.frontier`, updates `_loam_doc_state`, inserts into `_loam_history_log`, flushes dirty base-16 **MST** nodes into `_mst_nodes` and `_mst_meta`, saves `[block.cid]` to `_loam_meta`, and commits SQLite—updating `self.frontier` in memory only after `COMMIT;` succeeds (and reloading in-memory `Mst` on any rollback).
 
 ---
 
 ## 5. Identity, Clocks, and CRDT Merge Rules
 
 - **`NodeId` (`[u8; 32]`)**: 32-byte replica identity sized to hold an Ed25519 public key directly; breaks ties deterministically in `LwwStamp`.
-- **`Hlc { physical_ms: u64, counter: u16 }`**: Encodes as a 10-byte big-endian `BLOB` (`physical_ms || counter`) whose unsigned byte order matches `(physical_ms, counter)` identically in SQLite `MAX()`, `ORDER BY`, indexes, and future Sync MST keys.
+- **`Hlc { physical_ms: u64, counter: u16 }`**: Encodes as a 10-byte big-endian `BLOB` (`physical_ms || counter`) whose unsigned byte order matches `(physical_ms, counter)` identically in SQLite `MAX()`, `ORDER BY`, indexes, and future MST keys.
 - **`EventBlock`**: Content-addressed by SHA-256 `Cid` over `(sorted parents, canonical mutations, 10-byte Hlc, 32-byte NodeId)`. Lifecycle flags (`is_stable`, `is_materialized`) are excluded from the CID preimage (ADR 0001).
 - **`DocState` & `evaluate(schema)`**:
   - Each field independently stores its winning `FieldWinner { stamp: LwwStamp, value, is_stable }`, alongside an optional `TombstoneWinner { stamp, is_stable }`.
@@ -157,13 +163,14 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 | Primitive | Hook Capture | Tables / Views Touched |
 | :--- | :--- | :--- |
 | `register::<T>()` / `register_collection()` | Off | Creates `<col>`, indexes, `<col>_meta` (or applies additive `ALTER TABLE ADD COLUMN` / `CREATE INDEX`); upserts `_loam_collections` |
-| `create` / `create_raw` / `put` / `update` / `patch` / `delete` (replicated) | On (`preupdate_hook`) | `<col>`, `_loam_doc_state`, `_loam_history_log`, `_loam_meta` (atomic single tx) |
+| `create` / `create_raw` / `put` / `update` / `patch` / `delete` (replicated) | On (`preupdate_hook`) | `<col>`, `_loam_doc_state`, `_loam_history_log`, `_mst_nodes`, `_mst_meta`, `_loam_meta` (atomic single tx) |
 | Same writes on `replicated = false` | Ignored | `<col>` only (no `EventBlock` emitted) |
-| `db.tx(...)` / `tx.savepoint(...)` | On / Snapshotted | Returns `R` directly; rolls back SQLite + `HookState.docs` on `Err`/panic |
+| `db.tx(...)` / `tx.savepoint(...)` | On / Snapshotted | Returns `R` directly; rolls back SQLite + `HookState.docs` on `Err`/panic (reloads `Mst` if seal fails) |
 | `get(&id)` / `query` / `query_with_params` | Read-only | Reads `<col>` → returns `Doc<T>` (or `Doc` = `Doc<Fields>`) |
 | `meta(&id)` | Read-only | Reads `_loam_doc_state` → returns `DocMetaSummary` |
+| `sync_root_hash` / `mst_range` / `rebuild_mst` | Read-only / Rebuild | Reads `_mst_meta` & `_mst_nodes` (on `LoamDb` and `LoamReader`) or rebuilds in $O(n)$ from `_loam_history_log` |
 | `export_blocks` | Read-only | Reads `_loam_history_log` ordered by `(hlc_ts, cid)` |
-| `with_read_conn` / `open_reader` (`LoamReader`) | Read-only (`query_only = ON`) | Concurrent WAL snapshot reads & cross-collection SQL `JOIN`s |
+| `with_read_conn` / `open_reader` (`LoamReader`) | Read-only (`query_only = ON`) | Concurrent WAL snapshot reads, `mst_range` / `sync_root_hash`, & cross-collection SQL `JOIN`s |
 
 ---
 

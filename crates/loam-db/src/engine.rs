@@ -3,13 +3,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use loam_core::codec::{decode_parents, encode_parents};
-use loam_core::{Cid, Clock, DocOp, EventBlock, Hlc, Id, LwwStamp, NodeId, SystemClock};
+use loam_core::{
+    Cid, Clock, DocOp, EventBlock, Hlc, Id, LwwStamp, Mst, MstKey, MstRangeEntry, NodeId,
+    SystemClock,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::doc_state::DocState;
 use crate::document::Document;
 use crate::error::LoamError;
 use crate::hooks::{HookState, install_hooks};
+use crate::mst_store::{
+    SqliteMstStore, init_mst_tables, insert_mst_key_in_tx, load_or_heal_mst, read_sync_root_hash,
+    rebuild_mst_tx, reload_mst,
+};
 use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed};
 use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
@@ -74,6 +81,8 @@ pub struct LoamDb {
     hook_state: Arc<Mutex<HookState>>,
     schemas: Arc<HashMap<String, CollectionSchema>>,
     frontier: BTreeSet<Cid>,
+    mst: Mst,
+    mst_needs_reload: bool,
 }
 
 impl LoamDb {
@@ -162,6 +171,9 @@ impl LoamDb {
             );",
         )?;
 
+        init_mst_tables(&conn)?;
+        let mst = load_or_heal_mst(&conn)?;
+
         let hook_state = Arc::new(Mutex::new(HookState::default()));
         install_hooks(&conn, &hook_state);
 
@@ -192,6 +204,8 @@ impl LoamDb {
             hook_state,
             schemas,
             frontier,
+            mst,
+            mst_needs_reload: false,
         })
     }
 
@@ -370,6 +384,7 @@ impl LoamDb {
             Ok(next_frontier) => {
                 if let Err(e) = self.conn.execute_batch("COMMIT;") {
                     let _ = self.conn.execute_batch("ROLLBACK;");
+                    self.recover_mst_after_rollback();
                     return Err(LoamError::Sqlite(e));
                 }
                 self.frontier = next_frontier;
@@ -377,15 +392,37 @@ impl LoamDb {
             }
             Err(err) => {
                 let _ = self.conn.execute_batch("ROLLBACK;");
+                self.recover_mst_after_rollback();
                 Err(err)
             }
         }
+    }
+
+    fn recover_mst_after_rollback(&mut self) {
+        match reload_mst(&self.conn) {
+            Ok(reloaded) => {
+                self.mst = reloaded;
+                self.mst_needs_reload = false;
+            }
+            Err(_) => {
+                self.mst_needs_reload = true;
+            }
+        }
+    }
+
+    fn ensure_mst_loaded(&mut self) -> Result<(), LoamError> {
+        if self.mst_needs_reload {
+            self.mst = reload_mst(&self.conn)?;
+            self.mst_needs_reload = false;
+        }
+        Ok(())
     }
 
     fn seal_local_mutations(
         &mut self,
         mutations: BTreeMap<Id, DocOp>,
     ) -> Result<BTreeSet<Cid>, LoamError> {
+        self.ensure_mst_loaded()?;
         let hlc = self.hlc.tick(self.config.clock.now_ms())?;
         let parents: Vec<Cid> = self.frontier.iter().copied().collect();
         let block = EventBlock::new(parents, mutations, hlc, self.config.node_id)?;
@@ -456,6 +493,12 @@ impl LoamDb {
             ],
         )?;
 
+        insert_mst_key_in_tx(
+            &self.conn,
+            &mut self.mst,
+            MstKey::new(block.hlc_ts, block.cid),
+        )?;
+
         let mut next_frontier = BTreeSet::new();
         next_frontier.insert(block.cid);
         save_frontier(&self.conn, &next_frontier)?;
@@ -467,6 +510,85 @@ impl LoamDb {
     #[must_use]
     pub fn materialized_frontier(&self) -> Vec<Cid> {
         self.frontier.iter().copied().collect()
+    }
+
+    /// Returns the 32-byte canonical SHA-256 root hash of the replica's **MST**.
+    ///
+    /// Two replicas containing identical sets of [`EventBlock`]s in `_loam_history_log` always
+    /// produce the same root hash regardless of write order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{EMPTY_ROOT_HASH, NodeId};
+    /// use loam_db::LoamDb;
+    ///
+    /// let db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// assert_eq!(db.sync_root_hash().unwrap(), EMPTY_ROOT_HASH);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if `_mst_meta` cannot be queried or contains malformed metadata.
+    pub fn sync_root_hash(&self) -> Result<[u8; 32], LoamError> {
+        read_sync_root_hash(&self.conn)
+    }
+
+    /// Queries the replica's **MST** over inclusive 42-byte [`MstKey`] bounds
+    /// `[lower, upper]` in ascending `(hlc_ts, cid)` order, backed by the hot 512-node LRU cache
+    /// and pinned right spine.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{FieldType, Fields, NodeId};
+    /// use loam_db::{CollectionSchema, FieldDef, LoamDb};
+    ///
+    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// db.register_collection(
+    ///     &CollectionSchema::new("notes").field(FieldDef::new("body", FieldType::Text, false)),
+    /// )
+    /// .unwrap();
+    /// db.create_raw("notes", &Fields::new().set("body", "hello")).unwrap();
+    /// assert_eq!(db.mst_range(None, None).unwrap().len(), 1);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if loading or verifying a backing `_mst_nodes` page fails.
+    pub fn mst_range(
+        &mut self,
+        lower: Option<MstKey>,
+        upper: Option<MstKey>,
+    ) -> Result<Vec<MstRangeEntry>, LoamError> {
+        self.ensure_mst_loaded()?;
+        let mut store = SqliteMstStore::new(&self.conn);
+        Ok(self.mst.range_with_node_meta(&mut store, lower, upper)?)
+    }
+
+    /// Reconstructs `_mst_nodes` and `_mst_meta` in $O(n)$ linear time from `_loam_history_log`
+    /// via a sorted right-spine pass and returns the resulting canonical 32-byte `sync_root_hash`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{EMPTY_ROOT_HASH, NodeId};
+    /// use loam_db::LoamDb;
+    ///
+    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// assert_eq!(db.rebuild_mst().unwrap(), EMPTY_ROOT_HASH);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if `_loam_history_log` contains malformed keys or SQLite persistence
+    /// fails.
+    pub fn rebuild_mst(&mut self) -> Result<[u8; 32], LoamError> {
+        let rebuilt = rebuild_mst_tx(&self.conn)?;
+        let hash = rebuilt.root_hash();
+        self.mst = rebuilt;
+        self.mst_needs_reload = false;
+        Ok(hash)
     }
 
     /// Exports all [`EventBlock`]s stored in `_loam_history_log` ordered by `(hlc_ts, cid)`.
