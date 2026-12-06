@@ -1,35 +1,148 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read as _;
+use std::sync::Arc;
 
 use loam_core::codec::{decode_parents, encode_parents};
-use loam_core::{Cid, CoreError, EventBlock, Hlc, NodeId};
+use loam_core::{Cid, CoreError, EventBlock, Hlc, LwwStamp, NodeId};
+use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::doc_state::{DocMetaSummary, DocStamps, InlineMetaRow};
+use crate::doc_state::{DocMetaSummary, DocStamps, FieldStamp, InlineMetaRow, PeerId, PeerLookup};
 use crate::error::LoamError;
 use crate::mst_store::init_mst_tables;
 use crate::schema::{
     CollectionSchema, DOC_ID_COLUMN, LOAM_DELTAS_COLUMN, LOAM_FLAGS_COLUMN, LOAM_HLC_COLUMN,
     LOAM_PEER_COLUMN,
 };
+use crate::tx::value_to_ref;
 
 pub(crate) const STORAGE_FORMAT_VERSION: u32 = 2;
+pub(crate) const STMT_CACHE_CAPACITY: usize = 128;
+pub(crate) const OPS_ZSTD_LEVEL: i32 = 3;
 const OPS_BLOB_TAG_RAW: u8 = 0x00;
 const OPS_BLOB_TAG_ZSTD: u8 = 0x01;
-const OPS_ZSTD_LEVEL: i32 = 3;
+const MIN_ZSTD_RAW_LEN: usize = 48;
+const MAX_DECOMPRESSED_OPS_BLOB_BYTES: usize = 128 * 1024 * 1024;
 
 /// Internal typed primary key for `_loam_collections.collection_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CollectionId(pub(crate) i64);
 
-/// Internal typed primary key for `_loam_peers.peer_id`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct PeerId(pub(crate) i64);
+/// Precomputed per-collection SQL metadata and field-index map cached alongside [`CollectionId`].
+#[derive(Debug, Clone)]
+pub(crate) struct CatalogEntry {
+    pub(crate) id: CollectionId,
+    pub(crate) update_inline_meta_sql: String,
+    pub(crate) field_indices: HashMap<String, usize>,
+}
 
-pub(crate) type LoadedCollections = (
-    HashMap<String, CollectionSchema>,
-    HashMap<String, CollectionId>,
-);
+impl CatalogEntry {
+    fn new(schema: &CollectionSchema, id: CollectionId) -> Self {
+        let table_name = &schema.name;
+        let update_inline_meta_sql = format!(
+            "UPDATE \"{table_name}\"
+             SET \"{LOAM_HLC_COLUMN}\" = ?1, \"{LOAM_PEER_COLUMN}\" = ?2, \"{LOAM_FLAGS_COLUMN}\" = ?3, \"{LOAM_DELTAS_COLUMN}\" = ?4
+             WHERE \"{DOC_ID_COLUMN}\" = ?5",
+        );
+        let field_indices = schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| (f.name.clone(), idx))
+            .collect();
+        Self {
+            id,
+            update_inline_meta_sql,
+            field_indices,
+        }
+    }
+}
+
+/// Bundled in-memory catalog pairing shared [`CollectionSchema`] definitions with their integer
+/// `_loam_collections.collection_id` primary keys and precomputed SQL templates.
+#[derive(Debug, Default)]
+pub(crate) struct CollectionCatalog {
+    schemas: Arc<HashMap<String, CollectionSchema>>,
+    entries: HashMap<String, CatalogEntry>,
+}
+
+impl CollectionCatalog {
+    pub(crate) fn load(conn: &Connection) -> Result<Self, LoamError> {
+        let mut schemas = HashMap::new();
+        let mut entries = HashMap::new();
+        let mut stmt = conn.prepare("SELECT collection_id, schema_blob FROM _loam_collections")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (col_id, blob) = row?;
+            let schema = CollectionSchema::from_bytes(&blob)?;
+            entries.insert(
+                schema.name.clone(),
+                CatalogEntry::new(&schema, CollectionId(col_id)),
+            );
+            schemas.insert(schema.name.clone(), schema);
+        }
+        Ok(Self {
+            schemas: Arc::new(schemas),
+            entries,
+        })
+    }
+
+    pub(crate) const fn schemas(&self) -> &Arc<HashMap<String, CollectionSchema>> {
+        &self.schemas
+    }
+
+    pub(crate) fn get_entry(
+        &self,
+        collection: &str,
+    ) -> Result<(&CollectionSchema, &CatalogEntry), LoamError> {
+        let schema = self.schemas.get(collection).ok_or_else(|| {
+            LoamError::UnknownSchemaItem(format!("unregistered Collection '{collection}'"))
+        })?;
+        let entry = self.entries.get(collection).ok_or_else(|| {
+            LoamError::UnknownSchemaItem(format!("missing collection_id for '{collection}'"))
+        })?;
+        Ok((schema, entry))
+    }
+
+    pub(crate) fn upsert(
+        &mut self,
+        schema: CollectionSchema,
+        id: CollectionId,
+    ) -> Arc<HashMap<String, CollectionSchema>> {
+        self.entries
+            .insert(schema.name.clone(), CatalogEntry::new(&schema, id));
+        let mut next = (*self.schemas).clone();
+        next.insert(schema.name.clone(), schema);
+        let shared = Arc::new(next);
+        self.schemas = Arc::clone(&shared);
+        shared
+    }
+}
+
+/// Executes `f` atomically inside a SQLite `BEGIN IMMEDIATE ... COMMIT` transaction, rolling back
+/// on any closure or `COMMIT` failure.
+pub(crate) fn with_immediate_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, LoamError>,
+) -> Result<T, LoamError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    match f(conn) {
+        Ok(val) => {
+            if let Err(err) = conn.execute_batch("COMMIT;") {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(LoamError::Sqlite(err));
+            }
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
 
 /// Generic rollback-safe wrapper around an in-memory cache that can fail to reload immediately
 /// after a rolled-back SQLite transaction and lazily retries on the next operation.
@@ -90,7 +203,7 @@ impl StorageCaches {
         conn: &Connection,
         node_id: NodeId,
     ) -> Result<PeerId, LoamError> {
-        Ok(self.peers.intern(conn, node_id)?)
+        self.peers.intern(conn, node_id)
     }
 
     pub(crate) fn decode_inline_stamps(
@@ -99,9 +212,7 @@ impl StorageCaches {
         inline: &InlineMetaRow,
         schema: &CollectionSchema,
     ) -> Result<DocStamps, LoamError> {
-        Ok(DocStamps::from_inline_meta(inline, schema, &mut |pid| {
-            self.peers.resolve(conn, PeerId(pid))
-        })?)
+        DocStamps::from_inline_meta(inline, schema, &mut |pid| self.peers.resolve(conn, pid))
     }
 
     pub(crate) fn encode_inline_stamps(
@@ -110,7 +221,32 @@ impl StorageCaches {
         stamps: &DocStamps,
         schema: &CollectionSchema,
     ) -> Result<InlineMetaRow, LoamError> {
-        Ok(stamps.to_inline_meta(schema, &mut |nid| self.peers.intern(conn, nid).map(|p| p.0))?)
+        stamps.to_inline_meta(schema, &mut |nid| self.peers.intern(conn, nid))
+    }
+
+    pub(crate) fn advance_live_inline_meta<'a>(
+        &mut self,
+        conn: &Connection,
+        old_inline: &InlineMetaRow,
+        schema: &CollectionSchema,
+        entry: &CatalogEntry,
+        changed_fields: impl IntoIterator<Item = &'a str>,
+        stamp: LwwStamp,
+    ) -> Result<InlineMetaRow, LoamError> {
+        let mut lookup = SqlitePeerLookup {
+            conn,
+            peers: &mut self.peers,
+        };
+        old_inline.advance_live_fields(
+            schema,
+            &entry.field_indices,
+            changed_fields,
+            FieldStamp {
+                stamp,
+                is_stable: false,
+            },
+            &mut lookup,
+        )
     }
 
     pub(crate) fn load_dormant_blob(
@@ -131,8 +267,9 @@ impl StorageCaches {
         collection_id: CollectionId,
         doc_id: &str,
     ) -> Result<(), LoamError> {
-        delete_dormant_row(conn, collection_id, doc_id)?;
-        self.has_dormant = load_has_dormant(conn)?;
+        if delete_dormant_row(conn, collection_id, doc_id)? {
+            self.has_dormant = load_has_dormant(conn)?;
+        }
         Ok(())
     }
 
@@ -155,6 +292,21 @@ impl StorageCaches {
         )?;
         self.has_dormant = true;
         Ok(())
+    }
+}
+
+struct SqlitePeerLookup<'a> {
+    conn: &'a Connection,
+    peers: &'a mut PeerCache,
+}
+
+impl PeerLookup<LoamError> for SqlitePeerLookup<'_> {
+    fn resolve_peer(&mut self, peer_id: PeerId) -> Result<NodeId, LoamError> {
+        self.peers.resolve(self.conn, peer_id)
+    }
+
+    fn intern_peer(&mut self, node_id: NodeId) -> Result<PeerId, LoamError> {
+        self.peers.intern(self.conn, node_id)
     }
 }
 
@@ -186,24 +338,16 @@ impl PeerCache {
         &mut self,
         conn: &Connection,
         node_id: NodeId,
-    ) -> Result<PeerId, CoreError> {
+    ) -> Result<PeerId, LoamError> {
         if let Some(&id) = self.node_to_id.get(&node_id) {
             return Ok(id);
         }
-        let mut insert_stmt = conn
-            .prepare_cached("INSERT OR IGNORE INTO _loam_peers (node_id) VALUES (?1)")
-            .map_err(|e| CoreError::InvalidEncoding(format!("sqlite peer insert: {e}")))?;
-        insert_stmt
-            .execute(params![node_id.0.as_slice()])
-            .map_err(|e| CoreError::InvalidEncoding(format!("sqlite peer insert exec: {e}")))?;
-        let mut select_stmt = conn
-            .prepare_cached("SELECT peer_id FROM _loam_peers WHERE node_id = ?1")
-            .map_err(|e| CoreError::InvalidEncoding(format!("sqlite peer select: {e}")))?;
-        let peer_id = PeerId(
-            select_stmt
-                .query_row(params![node_id.0.as_slice()], |r| r.get(0))
-                .map_err(|e| CoreError::InvalidEncoding(format!("sqlite peer select exec: {e}")))?,
-        );
+        let mut insert_stmt =
+            conn.prepare_cached("INSERT OR IGNORE INTO _loam_peers (node_id) VALUES (?1)")?;
+        insert_stmt.execute(params![node_id.0.as_slice()])?;
+        let mut select_stmt =
+            conn.prepare_cached("SELECT peer_id FROM _loam_peers WHERE node_id = ?1")?;
+        let peer_id = PeerId(select_stmt.query_row(params![node_id.0.as_slice()], |r| r.get(0))?);
         self.node_to_id.insert(node_id, peer_id);
         self.id_to_node.insert(peer_id, node_id);
         Ok(peer_id)
@@ -213,18 +357,21 @@ impl PeerCache {
         &mut self,
         conn: &Connection,
         peer_id: PeerId,
-    ) -> Result<NodeId, CoreError> {
+    ) -> Result<NodeId, LoamError> {
         if let Some(&node_id) = self.id_to_node.get(&peer_id) {
             return Ok(node_id);
         }
-        let mut select_stmt = conn
-            .prepare_cached("SELECT node_id FROM _loam_peers WHERE peer_id = ?1")
-            .map_err(|e| CoreError::InvalidEncoding(format!("sqlite peer resolve: {e}")))?;
-        let node_bytes: Vec<u8> = select_stmt
+        let mut select_stmt =
+            conn.prepare_cached("SELECT node_id FROM _loam_peers WHERE peer_id = ?1")?;
+        let node_bytes: Option<Vec<u8>> = select_stmt
             .query_row(params![peer_id.0], |r| r.get(0))
-            .map_err(|e| {
-                CoreError::InvalidEncoding(format!("unknown interned peer_id {}: {e}", peer_id.0))
-            })?;
+            .optional()?;
+        let Some(node_bytes) = node_bytes else {
+            return Err(LoamError::Core(CoreError::InvalidEncoding(format!(
+                "unknown interned peer_id {}",
+                peer_id.0
+            ))));
+        };
         let node_id = NodeId::from_slice(&node_bytes)?;
         self.node_to_id.insert(node_id, peer_id);
         self.id_to_node.insert(peer_id, node_id);
@@ -293,8 +440,7 @@ pub(crate) fn check_storage_format_version(conn: &Connection) -> Result<(), Loam
 
 /// Atomically initializes Loam's internal tables, `storage_format_version`, and MST tables.
 pub(crate) fn init_internal_tables(conn: &Connection) -> Result<(), LoamError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    let init_res = (|| -> Result<(), LoamError> {
+    with_immediate_tx(conn, |conn| {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS _loam_peers (
                 peer_id INTEGER PRIMARY KEY,
@@ -339,36 +485,20 @@ pub(crate) fn init_internal_tables(conn: &Connection) -> Result<(), LoamError> {
             params![STORAGE_FORMAT_VERSION.to_be_bytes().as_slice()],
         )?;
         init_mst_tables(conn)?;
-        conn.execute_batch("COMMIT;")?;
         Ok(())
-    })();
-    if let Err(err) = init_res {
-        let _ = conn.execute_batch("ROLLBACK;");
-        return Err(err);
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn update_inline_meta_row(
     conn: &Connection,
-    table_name: &str,
+    update_sql: &str,
     doc_id: &str,
     meta: &InlineMetaRow,
 ) -> Result<(), LoamError> {
-    let update_sql = format!(
-        "UPDATE \"{table_name}\"
-         SET \"{hlc}\" = ?1, \"{peer}\" = ?2, \"{flags}\" = ?3, \"{deltas}\" = ?4
-         WHERE \"{id_col}\" = ?5",
-        hlc = LOAM_HLC_COLUMN,
-        peer = LOAM_PEER_COLUMN,
-        flags = LOAM_FLAGS_COLUMN,
-        deltas = LOAM_DELTAS_COLUMN,
-        id_col = DOC_ID_COLUMN,
-    );
-    let mut stmt = conn.prepare_cached(&update_sql)?;
+    let mut stmt = conn.prepare_cached(update_sql)?;
     stmt.execute(params![
         meta.base_hlc.to_bytes().as_slice(),
-        meta.base_peer_id,
+        meta.base_peer_id.0,
         meta.flags,
         meta.deltas.as_deref(),
         doc_id,
@@ -376,39 +506,170 @@ pub(crate) fn update_inline_meta_row(
     Ok(())
 }
 
-pub(crate) fn encode_stored_ops_blob(raw: &[u8]) -> Result<Vec<u8>, LoamError> {
-    let compressed = zstd::bulk::compress(raw, OPS_ZSTD_LEVEL).map_err(|e| {
-        LoamError::Core(CoreError::InvalidEncoding(format!(
-            "zstd ops_blob compression failed: {e}"
-        )))
-    })?;
-    if compressed.len() < raw.len() {
-        let mut out = Vec::with_capacity(1 + compressed.len());
-        out.push(OPS_BLOB_TAG_ZSTD);
-        out.extend_from_slice(&compressed);
-        Ok(out)
-    } else {
-        let mut out = Vec::with_capacity(1 + raw.len());
-        out.push(OPS_BLOB_TAG_RAW);
-        out.extend_from_slice(raw);
-        Ok(out)
+/// Promotes any unknown future-schema fields stored in `_loam_deltas` (`FLAG_HAS_EXTRA_FIELDS`)
+/// whose columns were just added to `target_schema` into the **Present Table** and re-encodes
+/// `_loam_*` metadata inside the caller's active schema-upgrade transaction.
+pub(crate) fn promote_extra_fields_on_upgrade(
+    conn: &Connection,
+    caches: &mut StorageCaches,
+    existing_schema: &CollectionSchema,
+    target_schema: &CollectionSchema,
+) -> Result<(), LoamError> {
+    if !target_schema.replicated || target_schema.fields.len() <= existing_schema.fields.len() {
+        return Ok(());
     }
+    let scan_sql = format!(
+        "SELECT \"{id_col}\", \"{hlc}\", \"{peer}\", \"{flags}\", \"{deltas}\"
+         FROM \"{table}\"
+         WHERE \"{deltas}\" IS NOT NULL",
+        id_col = DOC_ID_COLUMN,
+        hlc = LOAM_HLC_COLUMN,
+        peer = LOAM_PEER_COLUMN,
+        flags = LOAM_FLAGS_COLUMN,
+        deltas = LOAM_DELTAS_COLUMN,
+        table = target_schema.name,
+    );
+    let candidates = {
+        let mut stmt = conn.prepare(&scan_sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+            ))
+        })?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (doc_id, hlc_bytes, peer_id, flags, deltas) = row?;
+            if DocStamps::deltas_has_extra_fields(&deltas) {
+                hits.push((
+                    doc_id,
+                    InlineMetaRow {
+                        base_hlc: Hlc::from_slice(&hlc_bytes)?,
+                        base_peer_id: PeerId(peer_id),
+                        flags,
+                        deltas: Some(deltas),
+                    },
+                ));
+            }
+        }
+        hits
+    };
+
+    for (doc_id, old_inline) in candidates {
+        let mut stamps = caches.decode_inline_stamps(conn, &old_inline, existing_schema)?;
+        if !stamps
+            .extra_fields
+            .keys()
+            .any(|k| target_schema.find_field(k).is_some())
+        {
+            continue;
+        }
+        let promoted_values = stamps.promote_known_fields(target_schema);
+        let new_inline = caches.encode_inline_stamps(conn, &stamps, target_schema)?;
+        let hlc_bytes = new_inline.base_hlc.to_bytes();
+
+        let mut set_clauses = vec![
+            format!("\"{LOAM_HLC_COLUMN}\" = ?1"),
+            format!("\"{LOAM_PEER_COLUMN}\" = ?2"),
+            format!("\"{LOAM_FLAGS_COLUMN}\" = ?3"),
+            format!("\"{LOAM_DELTAS_COLUMN}\" = ?4"),
+        ];
+        let mut param_refs: Vec<ToSqlOutput<'_>> = Vec::with_capacity(5 + promoted_values.len());
+        param_refs.push(ToSqlOutput::Borrowed(ValueRef::Blob(&hlc_bytes)));
+        param_refs.push(ToSqlOutput::Borrowed(ValueRef::Integer(
+            new_inline.base_peer_id.0,
+        )));
+        param_refs.push(ToSqlOutput::Borrowed(ValueRef::Integer(new_inline.flags)));
+        param_refs.push(match new_inline.deltas.as_deref() {
+            Some(bytes) => ToSqlOutput::Borrowed(ValueRef::Blob(bytes)),
+            None => ToSqlOutput::Borrowed(ValueRef::Null),
+        });
+        for (idx, (col_name, val)) in promoted_values.iter().enumerate() {
+            set_clauses.push(format!("\"{col_name}\" = ?{}", idx + 5));
+            param_refs.push(value_to_ref(val));
+        }
+        let id_placeholder = 5 + promoted_values.len();
+        param_refs.push(ToSqlOutput::Borrowed(ValueRef::Text(doc_id.as_bytes())));
+        let update_sql = format!(
+            "UPDATE \"{table}\" SET {sets} WHERE \"{DOC_ID_COLUMN}\" = ?{id_placeholder}",
+            table = target_schema.name,
+            sets = set_clauses.join(", "),
+        );
+        conn.execute(&update_sql, rusqlite::params_from_iter(param_refs))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_stored_ops_blob(
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    raw: &[u8],
+) -> Result<Vec<u8>, LoamError> {
+    if raw.len() >= MIN_ZSTD_RAW_LEN {
+        let compressed = compressor.compress(raw).map_err(|e| {
+            LoamError::Core(CoreError::InvalidEncoding(format!(
+                "zstd ops_blob compression failed: {e}"
+            )))
+        })?;
+        if compressed.len() < raw.len() {
+            let mut out = Vec::with_capacity(1 + compressed.len());
+            out.push(OPS_BLOB_TAG_ZSTD);
+            out.extend_from_slice(&compressed);
+            return Ok(out);
+        }
+    }
+    let mut out = Vec::with_capacity(1 + raw.len());
+    out.push(OPS_BLOB_TAG_RAW);
+    out.extend_from_slice(raw);
+    Ok(out)
 }
 
 pub(crate) fn decode_stored_ops_blob(stored: &[u8]) -> Result<Cow<'_, [u8]>, LoamError> {
+    decode_stored_ops_blob_bounded(stored, MAX_DECOMPRESSED_OPS_BLOB_BYTES)
+}
+
+pub(crate) fn decode_stored_ops_blob_bounded(
+    stored: &[u8],
+    max_bytes: usize,
+) -> Result<Cow<'_, [u8]>, LoamError> {
     let (&tag, payload) = stored.split_first().ok_or_else(|| {
         LoamError::Core(CoreError::InvalidEncoding(
             "empty ops_blob in _loam_history_log".to_string(),
         ))
     })?;
     match tag {
-        OPS_BLOB_TAG_RAW => Ok(Cow::Borrowed(payload)),
+        OPS_BLOB_TAG_RAW => {
+            if payload.len() > max_bytes {
+                return Err(LoamError::Core(CoreError::InvalidEncoding(format!(
+                    "raw ops_blob length {} exceeds {max_bytes}-byte safety limit",
+                    payload.len()
+                ))));
+            }
+            Ok(Cow::Borrowed(payload))
+        }
         OPS_BLOB_TAG_ZSTD => {
-            let decompressed = zstd::stream::decode_all(payload).map_err(|e| {
+            let decoder = zstd::Decoder::new(payload).map_err(|e| {
                 LoamError::Core(CoreError::InvalidEncoding(format!(
-                    "zstd ops_blob decompression failed: {e}"
+                    "zstd ops_blob decoder init failed: {e}"
                 )))
             })?;
+            let cap_plus_one = (max_bytes as u64).saturating_add(1);
+            let mut decompressed = Vec::new();
+            decoder
+                .take(cap_plus_one)
+                .read_to_end(&mut decompressed)
+                .map_err(|e| {
+                    LoamError::Core(CoreError::InvalidEncoding(format!(
+                        "zstd ops_blob decompression failed: {e}"
+                    )))
+                })?;
+            if decompressed.len() > max_bytes {
+                return Err(LoamError::Core(CoreError::InvalidEncoding(format!(
+                    "decompressed ops_blob exceeds {max_bytes}-byte safety limit"
+                ))));
+            }
             Ok(Cow::Owned(decompressed))
         }
         other => Err(LoamError::Core(CoreError::InvalidEncoding(format!(
@@ -418,11 +679,8 @@ pub(crate) fn decode_stored_ops_blob(stored: &[u8]) -> Result<Cow<'_, [u8]>, Loa
 }
 
 pub(crate) fn load_has_dormant(conn: &Connection) -> Result<bool, LoamError> {
-    let exists: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM _loam_dormant_state)",
-        [],
-        |r| r.get(0),
-    )?;
+    let mut stmt = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM _loam_dormant_state)")?;
+    let exists: i64 = stmt.query_row([], |r| r.get(0))?;
     Ok(exists != 0)
 }
 
@@ -444,13 +702,13 @@ pub(crate) fn delete_dormant_row(
     conn: &Connection,
     collection_id: CollectionId,
     doc_id: &str,
-) -> Result<(), LoamError> {
+) -> Result<bool, LoamError> {
     let mut stmt = conn.prepare_cached(
         "DELETE FROM _loam_dormant_state
          WHERE collection_id = ?1 AND doc_id = ?2",
     )?;
-    stmt.execute(params![collection_id.0, doc_id])?;
-    Ok(())
+    let deleted = stmt.execute(params![collection_id.0, doc_id])?;
+    Ok(deleted > 0)
 }
 
 pub(crate) fn upsert_dormant_row(
@@ -502,19 +760,14 @@ pub(crate) fn load_live_meta(
     doc_id: &str,
 ) -> Result<Option<DocMetaSummary>, LoamError> {
     let live_sql = format!(
-        "SELECT t.\"{hlc}\", p.node_id, (t.\"{flags}\" & 1)
+        "SELECT t.\"{LOAM_HLC_COLUMN}\", p.node_id, (t.\"{LOAM_FLAGS_COLUMN}\" & 1)
          FROM \"{table_name}\" t
-         JOIN _loam_peers p ON p.peer_id = t.\"{peer}\"
-         WHERE t.\"{id_col}\" = ?1",
-        hlc = LOAM_HLC_COLUMN,
-        flags = LOAM_FLAGS_COLUMN,
-        peer = LOAM_PEER_COLUMN,
-        id_col = DOC_ID_COLUMN,
+         JOIN _loam_peers p ON p.peer_id = t.\"{LOAM_PEER_COLUMN}\"
+         WHERE t.\"{DOC_ID_COLUMN}\" = ?1",
     );
-    let row: Option<(Vec<u8>, Vec<u8>, i64)> = conn
-        .query_row(&live_sql, params![doc_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+    let mut stmt = conn.prepare_cached(&live_sql)?;
+    let row: Option<(Vec<u8>, Vec<u8>, i64)> = stmt
+        .query_row(params![doc_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     row.map(|(hlc_vec, by_vec, is_stable)| {
         decode_meta_summary_row(true, &hlc_vec, &by_vec, is_stable)
@@ -527,16 +780,17 @@ pub(crate) fn load_dormant_meta(
     collection: &str,
     doc_id: &str,
 ) -> Result<Option<DocMetaSummary>, LoamError> {
-    let row: Option<(Vec<u8>, Vec<u8>, i64)> = conn
-        .query_row(
-            "SELECT d.updated_hlc, p.node_id, d.is_stable
-             FROM _loam_dormant_state d
-             JOIN _loam_collections c ON c.collection_id = d.collection_id
-             JOIN _loam_peers p ON p.peer_id = d.updated_peer_id
-             WHERE c.collection = ?1 AND d.doc_id = ?2",
-            params![collection, doc_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+    let mut stmt = conn.prepare_cached(
+        "SELECT d.updated_hlc, p.node_id, d.is_stable
+         FROM _loam_dormant_state d
+         JOIN _loam_collections c ON c.collection_id = d.collection_id
+         JOIN _loam_peers p ON p.peer_id = d.updated_peer_id
+         WHERE c.collection = ?1 AND d.doc_id = ?2",
+    )?;
+    let row: Option<(Vec<u8>, Vec<u8>, i64)> = stmt
+        .query_row(params![collection, doc_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
     row.map(|(hlc_vec, by_vec, is_stable)| {
         decode_meta_summary_row(false, &hlc_vec, &by_vec, is_stable)
@@ -546,12 +800,13 @@ pub(crate) fn load_dormant_meta(
 
 pub(crate) fn insert_history_block(
     conn: &Connection,
+    compressor: &mut zstd::bulk::Compressor<'_>,
     block: &EventBlock,
     peer_id: PeerId,
 ) -> Result<(), LoamError> {
     let parents_blob = block.encode_parents_blob()?;
     let raw_ops_blob = block.encode_ops_blob()?;
-    let stored_ops_blob = encode_stored_ops_blob(&raw_ops_blob)?;
+    let stored_ops_blob = encode_stored_ops_blob(compressor, &raw_ops_blob)?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO _loam_history_log
          (cid, parents_blob, ops_blob, hlc_ts, peer_id, is_stable, is_materialized)
@@ -631,22 +886,17 @@ pub(crate) fn upsert_collection_schema(
     Ok(CollectionId(col_id))
 }
 
-pub(crate) fn load_registered_collections_with_ids(
+pub(crate) fn load_registered_schemas(
     conn: &Connection,
-) -> Result<LoadedCollections, LoamError> {
+) -> Result<HashMap<String, CollectionSchema>, LoamError> {
     let mut schemas = HashMap::new();
-    let mut ids = HashMap::new();
-    let mut stmt = conn.prepare("SELECT collection_id, schema_blob FROM _loam_collections")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-    })?;
+    let mut stmt = conn.prepare("SELECT schema_blob FROM _loam_collections")?;
+    let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
     for row in rows {
-        let (col_id, blob) = row?;
-        let schema = CollectionSchema::from_bytes(&blob)?;
-        ids.insert(schema.name.clone(), CollectionId(col_id));
+        let schema = CollectionSchema::from_bytes(&row?)?;
         schemas.insert(schema.name.clone(), schema);
     }
-    Ok((schemas, ids))
+    Ok(schemas)
 }
 
 pub(crate) fn load_frontier(conn: &Connection) -> Result<BTreeSet<Cid>, LoamError> {
@@ -666,10 +916,38 @@ pub(crate) fn load_frontier(conn: &Connection) -> Result<BTreeSet<Cid>, LoamErro
 pub(crate) fn save_frontier(conn: &Connection, frontier: &BTreeSet<Cid>) -> Result<(), LoamError> {
     let vec: Vec<Cid> = frontier.iter().copied().collect();
     let blob = encode_parents(&vec)?;
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO _loam_meta (key, value) VALUES ('materialized_frontier', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![blob],
     )?;
+    stmt.execute(params![blob])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use loam_core::CoreError;
+
+    use super::{OPS_ZSTD_LEVEL, decode_stored_ops_blob_bounded, encode_stored_ops_blob};
+    use crate::error::LoamError;
+
+    #[test]
+    fn bounded_zstd_decode_rejects_decompression_bomb_cleanly() {
+        let mut compressor = zstd::bulk::Compressor::new(OPS_ZSTD_LEVEL).expect("compressor");
+        let raw = vec![b'A'; 8_192];
+        let encoded = encode_stored_ops_blob(&mut compressor, &raw).expect("encode");
+        assert_eq!(encoded[0], 0x01, "8 KiB repetitive blob must use zstd");
+
+        // Exact cap succeeds.
+        let ok = decode_stored_ops_blob_bounded(&encoded, 8_192).expect("within cap");
+        assert_eq!(ok.as_ref(), raw.as_slice());
+
+        // Cap below expanded size aborts immediately without exhausting memory.
+        let err = decode_stored_ops_blob_bounded(&encoded, 1_024)
+            .expect_err("must reject expansion beyond cap");
+        assert!(matches!(
+            err,
+            LoamError::Core(CoreError::InvalidEncoding(_))
+        ));
+    }
 }

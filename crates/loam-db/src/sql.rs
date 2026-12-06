@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use rusqlite::{Connection, Statement};
+use rusqlite::{CachedStatement, Connection};
 
 use crate::error::LoamError;
 use crate::schema::CollectionSchema;
@@ -85,11 +86,11 @@ pub(crate) fn validate_exec_sql(
     Ok(())
 }
 
-fn first_non_semicolon_token(tokens: &[SqlToken]) -> Option<&SqlToken> {
+fn first_non_semicolon_token<'a>(tokens: &'a [SqlToken<'a>]) -> Option<&'a SqlToken<'a>> {
     tokens.iter().find(|t| **t != SqlToken::Punct(b';'))
 }
 
-fn is_tx_control_token(tok: &SqlToken) -> bool {
+fn is_tx_control_token(tok: &SqlToken<'_>) -> bool {
     tok.is_keyword("BEGIN")
         || tok.is_keyword("COMMIT")
         || tok.is_keyword("END")
@@ -98,11 +99,11 @@ fn is_tx_control_token(tok: &SqlToken) -> bool {
         || tok.is_keyword("RELEASE")
 }
 
-fn is_connection_state_token(tok: &SqlToken) -> bool {
+fn is_connection_state_token(tok: &SqlToken<'_>) -> bool {
     tok.is_keyword("PRAGMA") || tok.is_keyword("ATTACH") || tok.is_keyword("DETACH")
 }
 
-fn tokens_have_extra_or_leading_semicolon(tokens: &[SqlToken]) -> bool {
+fn tokens_have_extra_or_leading_semicolon(tokens: &[SqlToken<'_>]) -> bool {
     if let Some(first_semi) = tokens.iter().position(|t| *t == SqlToken::Punct(b';')) {
         return first_semi == 0 || first_semi + 1 < tokens.len();
     }
@@ -110,23 +111,23 @@ fn tokens_have_extra_or_leading_semicolon(tokens: &[SqlToken]) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum SqlToken {
-    /// Unquoted keyword or identifier (stored in original case) or unquoted text of a quoted ident.
-    Ident { text: String, quoted: bool },
+enum SqlToken<'a> {
+    /// Unquoted keyword or identifier (borrowed from `sql`) or unquoted text of a quoted ident.
+    Ident { text: Cow<'a, str>, quoted: bool },
     /// Single punctuation character (`(`, `)`, `,`, `=`, `.`, `;`).
     Punct(u8),
     /// String literal, numeric literal, bind parameter (`:p`, `@p`, `$p`, `?`), or other operator.
     Other,
 }
 
-impl SqlToken {
+impl SqlToken<'_> {
     fn is_keyword(&self, kw: &str) -> bool {
         matches!(self, Self::Ident { text, quoted: false } if text.eq_ignore_ascii_case(kw))
     }
 
     fn as_ident(&self) -> Option<&str> {
         match self {
-            Self::Ident { text, .. } => Some(text.as_str()),
+            Self::Ident { text, .. } => Some(text.as_ref()),
             _ => None,
         }
     }
@@ -145,27 +146,44 @@ fn protected_loam_meta_col(ident: &str) -> Option<&'static str> {
         .find(|p| ident.eq_ignore_ascii_case(p))
 }
 
-fn unquote_sql_ident(raw: &str) -> String {
+fn unquote_sql_ident(raw: &str) -> Cow<'_, str> {
     let bytes = raw.as_bytes();
-    if bytes.len() < 2 {
-        return raw.to_string();
-    }
-    match bytes[0] {
-        b'[' => raw[1..raw.len().saturating_sub(1)].to_string(),
-        q @ (b'"' | b'`') => {
-            let inner = &raw[1..raw.len().saturating_sub(1)];
-            let doubled = [q, q];
-            let single = [q];
-            inner.replace(
-                std::str::from_utf8(&doubled).unwrap_or("\""),
-                std::str::from_utf8(&single).unwrap_or("\""),
-            )
+    let Some(&open) = bytes.first() else {
+        return Cow::Borrowed("");
+    };
+    match open {
+        b'[' => Cow::Borrowed(raw[1..].strip_suffix(']').unwrap_or(&raw[1..])),
+        b'"' | b'`' => {
+            // Fast zero-copy path when properly closed with no doubled-quote escapes inside.
+            if bytes.len() >= 2 && bytes.last() == Some(&open) {
+                let inner = &raw[1..raw.len() - 1];
+                if !inner.as_bytes().contains(&open) {
+                    return Cow::Borrowed(inner);
+                }
+            }
+            let quote = open as char;
+            let rest = &raw[1..];
+            let mut out = String::with_capacity(rest.len());
+            let mut chars = rest.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == quote {
+                    if chars.peek() == Some(&quote) {
+                        out.push(quote);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            Cow::Owned(out)
         }
-        _ => raw.to_string(),
+        _ => Cow::Borrowed(raw),
     }
 }
 
-fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
+fn tokenize_sql(sql: &str) -> Vec<SqlToken<'_>> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut tokens = Vec::new();
@@ -223,7 +241,7 @@ fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
                 i += 1;
             }
             tokens.push(SqlToken::Ident {
-                text: sql[start..i].to_string(),
+                text: Cow::Borrowed(&sql[start..i]),
                 quoted: false,
             });
             continue;
@@ -239,13 +257,9 @@ fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
     tokens
 }
 
-/// Validates that `sql` does not assign Loam's four inline CRDT metadata columns (`_loam_hlc`,
-/// `_loam_peer`, `_loam_flags`, `_loam_deltas`) in `UPDATE SET`, `INSERT`/`REPLACE` column lists,
-/// `ON CONFLICT ... DO UPDATE SET` (including chained upserts), or positional
-/// `INSERT`/`REPLACE ... VALUES (...)` against replicated **Present Table**s, while allowing
-/// positional `INSERT`/`REPLACE` on `replicated = false` tables and read-only references in
-/// `WHERE` predicates and bind parameters.
-fn skip_balanced_parens(tokens: &[SqlToken], start: usize) -> usize {
+/// Advances past a balanced `(...)` token group starting at `start`, returning the token index
+/// immediately following the closing `)` (or `tokens.len()` if unclosed).
+fn skip_balanced_parens(tokens: &[SqlToken<'_>], start: usize) -> usize {
     if tokens.get(start) != Some(&SqlToken::Punct(b'(')) {
         return start;
     }
@@ -269,7 +283,7 @@ fn skip_balanced_parens(tokens: &[SqlToken], start: usize) -> usize {
 
 /// Skips an optional leading SQLite `WITH [RECURSIVE] <cte> [(cols)] AS [NOT] [MATERIALIZED] (...) [, ...]`
 /// preamble and returns the token index of the main statement verb.
-fn skip_with_cte_preamble(tokens: &[SqlToken]) -> usize {
+fn skip_with_cte_preamble(tokens: &[SqlToken<'_>]) -> usize {
     if !tokens.first().is_some_and(|t| t.is_keyword("WITH")) {
         return 0;
     }
@@ -309,8 +323,14 @@ fn skip_with_cte_preamble(tokens: &[SqlToken]) -> usize {
     i
 }
 
+/// Validates that `tokens` do not assign Loam's four inline CRDT metadata columns (`_loam_hlc`,
+/// `_loam_peer`, `_loam_flags`, `_loam_deltas`) in `UPDATE SET`, `INSERT`/`REPLACE` column lists,
+/// `ON CONFLICT ... DO UPDATE SET` (including chained upserts), or positional
+/// `INSERT`/`REPLACE ... VALUES (...)` against replicated **Present Table**s, while allowing
+/// positional `INSERT`/`REPLACE` on `replicated = false` tables and read-only references in
+/// `WHERE` predicates and bind parameters.
 fn validate_no_protected_loam_write_targets(
-    tokens: &[SqlToken],
+    tokens: &[SqlToken<'_>],
     schemas: &HashMap<String, CollectionSchema>,
 ) -> Result<(), LoamError> {
     let mut i = skip_with_cte_preamble(tokens);
@@ -375,7 +395,7 @@ fn is_replicated_collection(table: &str, schemas: &HashMap<String, CollectionSch
 /// `open_idx` (`tokens[open_idx] == Punct(b'(')`), returning the index immediately past the
 /// matching `)`.
 fn check_paren_column_list(
-    tokens: &[SqlToken],
+    tokens: &[SqlToken<'_>],
     open_idx: usize,
     context: &str,
 ) -> Result<usize, LoamError> {
@@ -400,7 +420,7 @@ fn check_paren_column_list(
 }
 
 /// Scans top-level tokens from `start_idx` onward and validates every `SET` clause's LHS targets.
-fn check_all_set_clauses(tokens: &[SqlToken], mut i: usize) -> Result<(), LoamError> {
+fn check_all_set_clauses(tokens: &[SqlToken<'_>], mut i: usize) -> Result<(), LoamError> {
     let mut depth = 0usize;
     while i < tokens.len() {
         match tokens[i] {
@@ -420,7 +440,7 @@ fn check_all_set_clauses(tokens: &[SqlToken], mut i: usize) -> Result<(), LoamEr
 /// Validates LHS assignment column names starting right after `SET` until the end of the `SET`
 /// clause (`WHERE`, `ON`, `FROM`, `RETURNING`, `ORDER`, `LIMIT`, `;`, or EOF), returning the index
 /// of the terminating token.
-fn check_set_clause_targets(tokens: &[SqlToken], mut i: usize) -> Result<usize, LoamError> {
+fn check_set_clause_targets(tokens: &[SqlToken<'_>], mut i: usize) -> Result<usize, LoamError> {
     let mut expect_target = true;
     let mut depth = 0usize;
 
@@ -466,12 +486,13 @@ fn check_set_clause_targets(tokens: &[SqlToken], mut i: usize) -> Result<usize, 
     Ok(i)
 }
 
-/// Prepares a single SQL statement and verifies it is strictly read-only (rejecting mutating,
-/// DDL, PRAGMA, ATTACH/DETACH, multi-statement, leading-semicolon, and transaction-control SQL).
+/// Prepares a cached single SQL statement and verifies it is strictly read-only (rejecting
+/// mutating, DDL, PRAGMA, ATTACH/DETACH, multi-statement, leading-semicolon, and
+/// transaction-control SQL).
 pub(crate) fn prepare_readonly_stmt<'c>(
     conn: &'c Connection,
     sql: &str,
-) -> Result<Statement<'c>, LoamError> {
+) -> Result<CachedStatement<'c>, LoamError> {
     let tokens = tokenize_sql(sql);
     let leading = first_non_semicolon_token(&tokens);
     if leading.is_some_and(is_tx_control_token) {
@@ -491,7 +512,7 @@ pub(crate) fn prepare_readonly_stmt<'c>(
                 .to_string(),
         ));
     }
-    let stmt = conn.prepare(sql)?;
+    let stmt = conn.prepare_cached(sql)?;
     if !stmt.readonly() {
         return Err(LoamError::ReadOnly(
             "mutating or non-read-only SQL is forbidden in sql_query / sql_query_one; use sql_exec"

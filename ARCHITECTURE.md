@@ -137,13 +137,13 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
    - Calls `hook_state.begin_stmt()`, runs the SQL statement against SQLite, and synchronously captures row diffs into `stmt_ops` via `preupdate_hook` (skipping internal tables and `replicated = false` collections).
    - If SQLite returns `Ok`, `commit_stmt()` folds `stmt_ops` into `HookState.docs`. If SQLite returns `Err` (e.g., constraint violation mid-statement), `discard_stmt()` drops `stmt_ops` so SQLite's statement-journal rollback never leaves phantom mutations in memory.
 3. **Intra-transaction coalescing (`HookState::take_coalesced`)**:
-   - Tracks `{ baseline, baseline_meta, current, id_rename_target, needs_meta_restore }` per `Id` (`(collection, _id)`).
+   - Tracks `Inserted`, `UpdatedInPlace` (only columns that actually changed), or `Full` (pre-delete baseline + optional re-insert) per `Id` (`(collection, _id)`).
    - Repeated updates to one document preserve the starting `baseline` and emit only fields whose final value differs from `baseline` (no-op `put`s emit nothing).
    - Insert-then-delete within the same transaction cancels to zero net effect.
-   - Changing `_id` via SQL `UPDATE` decomposes into `DeleteDoc(old_id)` + `Upsert(new_id)`.
+   - Changing `_id` via SQL `UPDATE` decomposes into `DeleteDoc(old_id)` + `Upsert(new_id)` (and elides to zero net effect if renamed back to the original `_id` unmodified).
 4. **Three-layer rollback protection**:
    - **Statement failure**: `run_statement` discards `stmt_ops`.
-   - **Nested `LoamTx::savepoint`**: `SavepointGuard` runs `SAVEPOINT` and snapshots `HookState.docs`, restoring both SQLite and `docs` on `Err` or panic (raw `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/`SAVEPOINT`/`RELEASE` SQL in `sql_exec` is rejected).
+   - **Nested `LoamTx::savepoint`**: `SavepointGuard` runs `SAVEPOINT` and records an $O(\Delta)$ per-savepoint undo frame on `HookState`, restoring both SQLite and `HookState` on `Err` or panic (raw `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/`SAVEPOINT`/`RELEASE` SQL in `sql_exec` is rejected).
    - **Outer transaction error or panic**: `TxAbortGuard::drop` and `rollback_hook` disarm capture, clear `HookState`, and run `ROLLBACK;`.
 5. **Sealing (`seal_local_mutations`)**:
    - After the user closure returns `Ok`, `disarm_capture()` turns `capture_enabled = false` and `keep_open()` keeps the SQLite transaction open.
@@ -176,6 +176,7 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 | `meta(&id)` | Read-only | Reads `<col>` ⋈ `_loam_peers` (`is_live = true`), falling back to `_loam_dormant_state` (`is_live = false`) → returns `DocMetaSummary` |
 | `sync_root_hash` / `mst_range` / `rebuild_mst` | Read-only / Rebuild | Reads `_mst_meta` & `_mst_nodes` (on `LoamDb` and `LoamReader`) or rebuilds in $O(n)$ from `_loam_history_log` |
 | `export_blocks` | Read-only | Reads `_loam_history_log` ordered by `(hlc_ts, cid)` |
+| `wal_checkpoint` / `vacuum` | Off | Checkpoints WAL frames (`PASSIVE`/`FULL`/`RESTART`/`TRUNCATE`) or compacts free pages via `VACUUM` on open `LoamDb` |
 | `open_reader` (`LoamReader`) | Read-only (`query_only = ON`) | Concurrent WAL snapshot reads (`get`, `meta`, `query`, `query_raw`, `sql_query`, `sql_query_one`, `mst_range`, `sync_root_hash`) without exposing `rusqlite::Connection` |
 
 ---

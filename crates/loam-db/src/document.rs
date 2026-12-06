@@ -149,12 +149,16 @@ impl DocReadCtx<'_> {
             f(&mut stmt)
         })
     }
-    fn require_collection_by_name(&self, name: &str) -> Result<&CollectionSchema, LoamError> {
-        require_collection_from_map(self.schemas, name)
-    }
 
-    fn resolve_typed_projection<D: Document>(&self) -> Result<CollectionSchema, LoamError> {
-        resolve_typed_projection_from_map::<D>(self.schemas)
+    /// Fast path for purely Loam-synthesized `SELECT` statements with zero user filter/order SQL.
+    pub(crate) fn run_trusted_select<F, R>(&self, sql: &str, f: F) -> Result<R, LoamError>
+    where
+        F: FnOnce(&mut rusqlite::Statement<'_>) -> Result<R, LoamError>,
+    {
+        with_query_only_guard(self.conn, self.query_only_depth, |conn| {
+            let mut stmt = conn.prepare_cached(sql)?;
+            f(&mut stmt)
+        })
     }
 
     fn get_by_id<T, F>(
@@ -167,15 +171,24 @@ impl DocReadCtx<'_> {
     where
         F: Fn(&CollectionSchema, &rusqlite::Row<'_>) -> rusqlite::Result<T>,
     {
-        let cols = select_fields_csv(projection);
-        let sql = format!(
-            "SELECT {cols} FROM \"{col_table}\" WHERE \"{id_col}\" = ?1",
-            col_table = projection.name,
-            id_col = DOC_ID_COLUMN,
-        );
-        Ok(self
-            .conn
-            .query_row(&sql, params![id], |row| {
+        let mut sql = String::with_capacity(64 + projection.fields.len() * 16);
+        sql.push_str("SELECT \"");
+        sql.push_str(DOC_ID_COLUMN);
+        sql.push('"');
+        for field in &projection.fields {
+            sql.push_str(", \"");
+            sql.push_str(&field.name);
+            sql.push('"');
+        }
+        sql.push_str(" FROM \"");
+        sql.push_str(&projection.name);
+        sql.push_str("\" WHERE \"");
+        sql.push_str(DOC_ID_COLUMN);
+        sql.push_str("\" = ?1");
+
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        Ok(stmt
+            .query_row(params![id], |row| {
                 let raw_id: String = row.get(0usize)?;
                 Ok(Doc {
                     id: make_id(raw_id),
@@ -187,7 +200,7 @@ impl DocReadCtx<'_> {
 
     pub(crate) fn get_typed<D: Document>(&self, id: &Id<D>) -> Result<Option<Doc<D>>, LoamError> {
         validate_typed_id::<D>(id)?;
-        let projection = self.resolve_typed_projection::<D>()?;
+        let projection = self.schemas.resolve_typed_projection::<D>()?;
         self.get_by_id(&projection, id.as_str(), D::id, |_, row| {
             D::from_sql_row(row)
         })
@@ -195,9 +208,9 @@ impl DocReadCtx<'_> {
 
     pub(crate) fn get_raw(&self, id: &Id) -> Result<Option<Doc>, LoamError> {
         let collection = id.collection();
-        let registered = self.require_collection_by_name(collection)?;
+        let registered = self.schemas.resolve_collection(collection)?;
         self.get_by_id(
-            registered,
+            &registered,
             id.as_str(),
             |raw_id| Id::raw(collection.to_owned(), raw_id),
             raw_fields_from_row,
@@ -209,7 +222,7 @@ impl DocReadCtx<'_> {
         collection: &str,
         id: &str,
     ) -> Result<Option<DocMetaSummary>, LoamError> {
-        let schema = self.require_collection_by_name(collection)?;
+        let schema = self.schemas.resolve_collection(collection)?;
         if !schema.replicated {
             return Ok(None);
         }
@@ -271,10 +284,14 @@ pub(crate) fn raw_fields_from_row(
 }
 
 pub(crate) fn select_fields_csv(schema: &CollectionSchema) -> String {
-    let mut cols = Vec::with_capacity(1 + schema.fields.len());
-    cols.push(format!("\"{DOC_ID_COLUMN}\""));
+    let mut out = String::with_capacity(16 + schema.fields.len() * 16);
+    out.push('"');
+    out.push_str(DOC_ID_COLUMN);
+    out.push('"');
     for field in &schema.fields {
-        cols.push(format!("\"{}\"", field.name));
+        out.push_str(", \"");
+        out.push_str(&field.name);
+        out.push('"');
     }
-    cols.join(", ")
+    out
 }

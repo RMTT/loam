@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 /// Errors produced by `loam-core` codecs and Hybrid Logical Clocks.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum CoreError {
     /// Binary payload failed structural or UTF-8 decoding.
     #[error("invalid binary encoding: {0}")]

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use loam_core::{MstKey, MstRangeEntry};
@@ -7,6 +8,7 @@ use crate::error::LoamError;
 use crate::mst_store::{read_mst_range_snapshot, read_sync_root_hash};
 use crate::ops::{Reader, impl_inherent_read, sealed};
 use crate::schema::CollectionSchema;
+use crate::storage::load_registered_schemas;
 
 /// Concurrent read-only SQLite WAL connection supporting typed and dynamic **Document** reads
 /// (`get`, `meta`, `query`, `query_raw`, `sql_query`, `sql_query_one` + [`Reader`]) with
@@ -25,15 +27,44 @@ use crate::schema::CollectionSchema;
 /// ```
 pub struct LoamReader {
     conn: Connection,
-    schemas: HashMap<String, CollectionSchema>,
+    schemas: RefCell<HashMap<String, CollectionSchema>>,
 }
 
 impl LoamReader {
     pub(crate) fn new(conn: Connection, schemas: HashMap<String, CollectionSchema>) -> Self {
-        Self { conn, schemas }
+        Self {
+            conn,
+            schemas: RefCell::new(schemas),
+        }
     }
 
     impl_inherent_read!();
+
+    /// Reloads the registered **Collection** schema catalog from `_loam_collections`.
+    ///
+    /// Typed reads (`get::<D>`, `query::<D>`) and newly registered **Collection** names reload
+    /// automatically on miss; call `refresh_schemas` explicitly if you want dynamic `get(&raw_id)`
+    /// or `query_raw` to immediately project nullable columns added after this reader was opened.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::NodeId;
+    /// use loam_db::LoamDb;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let db = LoamDb::open(dir.path().join("refresh.db"), NodeId([1u8; 32])).unwrap();
+    /// let mut reader = db.open_reader().unwrap();
+    /// reader.refresh_schemas().unwrap();
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if `_loam_collections` cannot be queried or decoded.
+    pub fn refresh_schemas(&mut self) -> Result<(), LoamError> {
+        *self.schemas.get_mut() = load_registered_schemas(&self.conn)?;
+        Ok(())
+    }
 
     /// Returns the 32-byte canonical SHA-256 root hash of the **MST** visible to this
     /// reader's SQLite WAL snapshot.
@@ -87,7 +118,7 @@ impl sealed::ReaderSealed for LoamReader {
     fn read_ctx(&self) -> sealed::DocReadCtx<'_> {
         sealed::DocReadCtx {
             conn: &self.conn,
-            schemas: &self.schemas,
+            schemas: sealed::SchemaSource::Reloadable(&self.conn, &self.schemas),
             query_only_depth: None,
         }
     }

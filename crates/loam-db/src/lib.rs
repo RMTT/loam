@@ -27,9 +27,12 @@ pub(crate) mod storage;
 /// Transactional [`LoamTx`] handle supporting key-addressed CRUD, savepoints, and raw SQL.
 pub mod tx;
 
-pub use doc_state::{DocMetaSummary, DocStamps, FieldStamp, InlineMetaRow};
+pub use doc_state::{DocMetaSummary, DocStamps, FieldStamp, InlineMetaRow, PeerId};
 pub use document::{Doc, Document, generate_uuid_v7};
-pub use engine::{DEFAULT_WAL_AUTOCHECKPOINT, LoamConfig, LoamDb, WalSynchronous};
+pub use engine::{
+    DEFAULT_WAL_AUTOCHECKPOINT, LoamConfig, LoamDb, WalCheckpointMode, WalCheckpointStatus,
+    WalSynchronous,
+};
 pub use error::LoamError;
 pub use ops::{DocTarget, Reader, Writer};
 pub use query::{Query, QueryParams};

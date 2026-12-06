@@ -8,7 +8,7 @@ use crate::query::Query;
 use crate::sql::validate_exec_sql;
 
 pub(crate) mod sealed {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
     use loam_core::{Fields, Id};
@@ -20,14 +20,66 @@ pub(crate) mod sealed {
     };
     use crate::error::LoamError;
     use crate::schema::CollectionSchema;
+    use crate::storage::load_registered_schemas;
     use crate::tx::LoamTx;
+
+    /// Schema catalog source shared across [`crate::LoamDb`], [`crate::LoamTx`], and
+    /// [`crate::LoamReader`] (lazily reloading `_loam_collections` on miss for long-lived readers).
+    #[derive(Clone, Copy)]
+    pub enum SchemaSource<'a> {
+        Borrowed(&'a HashMap<String, CollectionSchema>),
+        Reloadable(
+            &'a Connection,
+            &'a RefCell<HashMap<String, CollectionSchema>>,
+        ),
+    }
+
+    impl SchemaSource<'_> {
+        pub(crate) fn with_schemas<R>(
+            &self,
+            f: impl FnOnce(&HashMap<String, CollectionSchema>) -> R,
+        ) -> R {
+            match self {
+                Self::Borrowed(map) => f(map),
+                Self::Reloadable(_, cell) => f(&cell.borrow()),
+            }
+        }
+
+        pub(crate) fn resolve_collection(&self, name: &str) -> Result<CollectionSchema, LoamError> {
+            match self {
+                Self::Borrowed(map) => Ok(require_collection_from_map(map, name)?.clone()),
+                Self::Reloadable(conn, cell) => {
+                    if let Some(found) = cell.borrow().get(name) {
+                        return Ok(found.clone());
+                    }
+                    *cell.borrow_mut() = load_registered_schemas(conn)?;
+                    Ok(require_collection_from_map(&cell.borrow(), name)?.clone())
+                }
+            }
+        }
+
+        pub(crate) fn resolve_typed_projection<D: Document>(
+            &self,
+        ) -> Result<CollectionSchema, LoamError> {
+            match self {
+                Self::Borrowed(map) => resolve_typed_projection_from_map::<D>(map),
+                Self::Reloadable(conn, cell) => {
+                    if let Ok(proj) = resolve_typed_projection_from_map::<D>(&cell.borrow()) {
+                        return Ok(proj);
+                    }
+                    *cell.borrow_mut() = load_registered_schemas(conn)?;
+                    resolve_typed_projection_from_map::<D>(&cell.borrow())
+                }
+            }
+        }
+    }
 
     /// Borrowed `(conn, schemas, query_only_depth)` read context shared across [`crate::LoamDb`],
     /// [`crate::LoamTx`], and [`crate::LoamReader`].
     #[derive(Clone, Copy)]
     pub struct DocReadCtx<'a> {
         pub(crate) conn: &'a Connection,
-        pub(crate) schemas: &'a HashMap<String, CollectionSchema>,
+        pub(crate) schemas: SchemaSource<'a>,
         pub(crate) query_only_depth: Option<&'a Cell<usize>>,
     }
 
@@ -49,7 +101,7 @@ pub(crate) mod sealed {
         fn read_doc(ctx: &DocReadCtx<'_>, id: &Id<Self>) -> Result<Option<Doc<Self>>, LoamError>;
         fn put_doc(tx: &mut LoamTx<'_>, id: &Id<Self>, val: &Self) -> Result<(), LoamError>;
         fn resolve_query_projection(
-            schemas: &HashMap<String, CollectionSchema>,
+            schemas: &SchemaSource<'_>,
             collection: &str,
         ) -> Result<CollectionSchema, LoamError>;
         fn decode_query_row(
@@ -70,10 +122,10 @@ pub(crate) mod sealed {
         }
 
         fn resolve_query_projection(
-            schemas: &HashMap<String, CollectionSchema>,
+            schemas: &SchemaSource<'_>,
             _collection: &str,
         ) -> Result<CollectionSchema, LoamError> {
-            resolve_typed_projection_from_map::<D>(schemas)
+            schemas.resolve_typed_projection::<D>()
         }
 
         fn decode_query_row(
@@ -97,10 +149,10 @@ pub(crate) mod sealed {
         }
 
         fn resolve_query_projection(
-            schemas: &HashMap<String, CollectionSchema>,
+            schemas: &SchemaSource<'_>,
             collection: &str,
         ) -> Result<CollectionSchema, LoamError> {
-            Ok(require_collection_from_map(schemas, collection)?.clone())
+            schemas.resolve_collection(collection)
         }
 
         fn decode_query_row(
@@ -378,7 +430,9 @@ pub trait Writer: Reader + sealed::WriterSealed {
     /// `INSERT`/`REPLACE`, or `_loam_*`-mutating SQL, or [`LoamError::Sqlite`] if SQLite
     /// execution fails.
     fn sql_exec<P: Params>(&mut self, sql: &str, params: P) -> Result<usize, LoamError> {
-        validate_exec_sql(sql, self.read_ctx().schemas)?;
+        self.read_ctx()
+            .schemas
+            .with_schemas(|schemas| validate_exec_sql(sql, schemas))?;
         self.with_write_tx(|tx| tx.exec_sql(sql, params))
     }
 }

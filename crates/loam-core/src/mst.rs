@@ -295,6 +295,12 @@ impl MstNode {
             )));
         }
         let subtree_count = reader.read_u64()?;
+        if entry_count
+            .checked_mul(MST_KEY_LEN)
+            .is_none_or(|needed| needed > reader.remaining())
+        {
+            return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+        }
 
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {

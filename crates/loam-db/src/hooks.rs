@@ -6,11 +6,11 @@ use rusqlite::Connection;
 use rusqlite::hooks::PreUpdateCase;
 use rusqlite::types::ValueRef;
 
-use crate::doc_state::InlineMetaRow;
+use crate::doc_state::{InlineMetaRow, PeerId};
 use crate::error::LoamError;
 use crate::schema::{
-    CollectionSchema, LOAM_DELTAS_COLUMN, LOAM_FLAGS_COLUMN, LOAM_HLC_COLUMN, LOAM_PEER_COLUMN,
-    REPLICATED_DOMAIN_COL_OFFSET, is_internal_table_name,
+    CollectionSchema, FieldDef, LOAM_DELTAS_COLUMN, LOAM_FLAGS_COLUMN, LOAM_HLC_COLUMN,
+    LOAM_PEER_COLUMN, REPLICATED_DOMAIN_COL_OFFSET, is_internal_table_name,
 };
 
 #[derive(Debug, Clone)]
@@ -21,15 +21,24 @@ struct ExtractedDoc {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct TrackedDoc {
-    baseline: Option<BTreeMap<String, Value>>,
-    baseline_meta: Option<InlineMetaRow>,
-    current: Option<BTreeMap<String, Value>>,
-    id_rename_target: bool,
-    /// `true` when an existing row was deleted and re-inserted within this transaction, meaning
-    /// SQLite replaced its inline `_loam_*` columns with defaults that must be restored if the net
-    /// domain diff turns out to be a no-op.
-    needs_meta_restore: bool,
+pub(crate) enum TrackedDoc {
+    /// Newly inserted in this transaction (`baseline` did not exist prior to tx).
+    Inserted { current: BTreeMap<String, Value> },
+    /// Existed prior to tx and modified only via same-`_id` `UPDATE`s so far (stores pre-tx and
+    /// latest values exclusively for columns that actually changed).
+    UpdatedInPlace {
+        meta: InlineMetaRow,
+        orig_touched: BTreeMap<String, Value>,
+        current_touched: BTreeMap<String, Value>,
+    },
+    /// Existed prior to tx and underwent `DELETE` (possibly followed by re-`INSERT` / `UPDATE`).
+    Full {
+        meta: InlineMetaRow,
+        orig_fields: BTreeMap<String, Value>,
+        current: Option<BTreeMap<String, Value>>,
+        /// `true` when deleted and re-inserted within this tx so SQLite reset/overwrote `_loam_*`.
+        needs_meta_restore: bool,
+    },
 }
 
 /// Pre-delete inline CRDT metadata and domain baseline captured together by `sqlite3_preupdate_old`.
@@ -59,7 +68,22 @@ pub(crate) struct CoalescedTx {
 enum StepOp {
     Insert(ExtractedDoc),
     Delete(ExtractedDoc),
-    Update(ExtractedDoc, ExtractedDoc),
+    UpdateSameId {
+        id: String,
+        meta: InlineMetaRow,
+        changed_cols: Vec<(String, Value, Value)>,
+    },
+    Rename {
+        old_doc: ExtractedDoc,
+        new_doc: ExtractedDoc,
+    },
+}
+
+#[derive(Debug)]
+struct SavepointUndoFrame {
+    /// Prior `TrackedDoc` state (`None` if absent) recorded on first touch inside this savepoint.
+    undo_docs: HashMap<Id, Option<TrackedDoc>>,
+    had_hook_error: bool,
 }
 
 /// Shared state driven by SQLite's C `sqlite3_preupdate_hook` and `sqlite3_rollback_hook`.
@@ -68,20 +92,16 @@ pub(crate) struct HookState {
     pub(crate) capture_enabled: bool,
     pub(crate) schemas: Arc<HashMap<String, CollectionSchema>>,
     docs: BTreeMap<Id, TrackedDoc>,
+    savepoint_undos: Vec<SavepointUndoFrame>,
     stmt_ops: Vec<(String, StepOp)>,
     stmt_error: Option<LoamError>,
     hook_error: Option<LoamError>,
 }
 
-/// Snapshot of buffered hook state saved before entering a nested `SAVEPOINT`.
-pub(crate) struct HookSavepointSnapshot {
-    docs: BTreeMap<Id, TrackedDoc>,
-    had_hook_error: bool,
-}
-
 impl HookState {
     pub(crate) fn reset_tx(&mut self) {
         self.docs.clear();
+        self.savepoint_undos.clear();
         self.stmt_ops.clear();
         self.stmt_error = None;
         self.hook_error = None;
@@ -96,17 +116,23 @@ impl HookState {
         if let Some(err) = self.stmt_error.take() {
             self.stmt_ops.clear();
             if self.hook_error.is_none() {
-                self.hook_error = Some(LoamError::InvalidQuery(err.to_string()));
+                self.hook_error = Some(latch_hook_error(&err));
             }
             return Err(err);
         }
         let ops = std::mem::take(&mut self.stmt_ops);
         for (collection, op) in ops {
             match op {
-                StepOp::Insert(new_doc) => self.record_insert(&collection, new_doc, false),
+                StepOp::Insert(new_doc) => self.record_insert(&collection, new_doc),
                 StepOp::Delete(old_doc) => self.record_delete(&collection, old_doc),
-                StepOp::Update(old_doc, new_doc) => {
-                    self.record_update(&collection, old_doc, new_doc);
+                StepOp::UpdateSameId {
+                    id,
+                    meta,
+                    changed_cols,
+                } => self.record_update_same_id(&collection, id, meta, changed_cols),
+                StepOp::Rename { old_doc, new_doc } => {
+                    self.record_delete(&collection, old_doc);
+                    self.record_insert(&collection, new_doc);
                 }
             }
         }
@@ -118,44 +144,82 @@ impl HookState {
         self.stmt_error = None;
     }
 
-    pub(crate) fn snapshot_for_savepoint(&self) -> HookSavepointSnapshot {
-        HookSavepointSnapshot {
-            docs: self.docs.clone(),
+    pub(crate) fn enter_savepoint(&mut self) {
+        self.savepoint_undos.push(SavepointUndoFrame {
+            undo_docs: HashMap::new(),
             had_hook_error: self.hook_error.is_some(),
+        });
+    }
+
+    pub(crate) fn release_savepoint(&mut self) {
+        let Some(child) = self.savepoint_undos.pop() else {
+            return;
+        };
+        if let Some(parent) = self.savepoint_undos.last_mut() {
+            for (key, prior) in child.undo_docs {
+                parent.undo_docs.entry(key).or_insert(prior);
+            }
         }
     }
 
-    pub(crate) fn restore_savepoint(&mut self, snapshot: HookSavepointSnapshot) {
-        self.docs = snapshot.docs;
+    pub(crate) fn rollback_savepoint(&mut self) {
         self.stmt_ops.clear();
         self.stmt_error = None;
-        if !snapshot.had_hook_error {
+        let Some(frame) = self.savepoint_undos.pop() else {
+            return;
+        };
+        for (key, prior) in frame.undo_docs {
+            match prior {
+                Some(prev) => {
+                    self.docs.insert(key, prev);
+                }
+                None => {
+                    self.docs.remove(&key);
+                }
+            }
+        }
+        if !frame.had_hook_error {
             self.hook_error = None;
         }
     }
 
-    fn record_insert(&mut self, collection: &str, doc: ExtractedDoc, from_id_rename: bool) {
+    fn record_undo(&mut self, key: &Id) {
+        if let Some(top) = self.savepoint_undos.last_mut()
+            && !top.undo_docs.contains_key(key)
+        {
+            top.undo_docs
+                .insert(key.clone(), self.docs.get(key).cloned());
+        }
+    }
+
+    fn record_insert(&mut self, collection: &str, doc: ExtractedDoc) {
         let key = Id::raw(collection.to_owned(), doc.id);
+        self.record_undo(&key);
         match self.docs.get_mut(&key) {
             None => {
                 self.docs.insert(
                     key,
-                    TrackedDoc {
-                        baseline: None,
-                        baseline_meta: None,
-                        current: Some(doc.fields),
-                        id_rename_target: from_id_rename,
-                        needs_meta_restore: false,
+                    TrackedDoc::Inserted {
+                        current: doc.fields,
                     },
                 );
             }
-            Some(entry) => {
-                entry.current = Some(doc.fields);
-                if entry.baseline_meta.is_some() {
-                    entry.needs_meta_restore = true;
-                }
-                if from_id_rename {
-                    entry.id_rename_target = true;
+            Some(TrackedDoc::Full {
+                current,
+                needs_meta_restore,
+                ..
+            }) => {
+                *current = Some(doc.fields);
+                *needs_meta_restore = true;
+            }
+            Some(TrackedDoc::Inserted { current }) => {
+                *current = doc.fields;
+            }
+            Some(TrackedDoc::UpdatedInPlace {
+                current_touched, ..
+            }) => {
+                for (k, v) in doc.fields {
+                    current_touched.insert(k, v);
                 }
             }
         }
@@ -163,53 +227,108 @@ impl HookState {
 
     fn record_delete(&mut self, collection: &str, doc: ExtractedDoc) {
         let key = Id::raw(collection.to_owned(), doc.id);
-        match self.docs.get_mut(&key) {
+        self.record_undo(&key);
+        match self.docs.remove(&key) {
             None => {
                 self.docs.insert(
                     key,
-                    TrackedDoc {
-                        baseline: Some(doc.fields),
-                        baseline_meta: Some(doc.meta),
+                    TrackedDoc::Full {
+                        meta: doc.meta,
+                        orig_fields: doc.fields,
                         current: None,
-                        id_rename_target: false,
                         needs_meta_restore: false,
                     },
                 );
             }
-            Some(entry) => {
-                if entry.baseline.is_none() {
-                    self.docs.remove(&key);
-                } else {
-                    entry.current = None;
-                    entry.id_rename_target = false;
+            Some(TrackedDoc::Inserted { .. }) => {}
+            Some(TrackedDoc::UpdatedInPlace {
+                meta, orig_touched, ..
+            }) => {
+                let mut orig_fields = doc.fields;
+                for (col, orig_val) in orig_touched {
+                    orig_fields.insert(col, orig_val);
                 }
+                self.docs.insert(
+                    key,
+                    TrackedDoc::Full {
+                        meta,
+                        orig_fields,
+                        current: None,
+                        needs_meta_restore: false,
+                    },
+                );
+            }
+            Some(TrackedDoc::Full {
+                meta,
+                orig_fields,
+                needs_meta_restore,
+                ..
+            }) => {
+                self.docs.insert(
+                    key,
+                    TrackedDoc::Full {
+                        meta,
+                        orig_fields,
+                        current: None,
+                        needs_meta_restore,
+                    },
+                );
             }
         }
     }
 
-    fn record_update(&mut self, collection: &str, old_doc: ExtractedDoc, new_doc: ExtractedDoc) {
-        if old_doc.id != new_doc.id {
-            self.record_delete(collection, old_doc);
-            self.record_insert(collection, new_doc, true);
+    fn record_update_same_id(
+        &mut self,
+        collection: &str,
+        id: String,
+        meta: InlineMetaRow,
+        changed_cols: Vec<(String, Value, Value)>,
+    ) {
+        if changed_cols.is_empty() {
             return;
         }
-        let key = Id::raw(collection.to_owned(), new_doc.id);
+        let key = Id::raw(collection.to_owned(), id);
+        self.record_undo(&key);
         match self.docs.get_mut(&key) {
             None => {
+                let mut orig_touched = BTreeMap::new();
+                let mut current_touched = BTreeMap::new();
+                for (col, old_v, new_v) in changed_cols {
+                    orig_touched.insert(col.clone(), old_v);
+                    current_touched.insert(col, new_v);
+                }
                 self.docs.insert(
                     key,
-                    TrackedDoc {
-                        baseline: Some(old_doc.fields),
-                        baseline_meta: Some(old_doc.meta),
-                        current: Some(new_doc.fields),
-                        id_rename_target: false,
-                        needs_meta_restore: false,
+                    TrackedDoc::UpdatedInPlace {
+                        meta,
+                        orig_touched,
+                        current_touched,
                     },
                 );
             }
-            Some(entry) => {
-                entry.current = Some(new_doc.fields);
+            Some(TrackedDoc::Inserted { current }) => {
+                for (col, _old_v, new_v) in changed_cols {
+                    current.insert(col, new_v);
+                }
             }
+            Some(TrackedDoc::UpdatedInPlace {
+                orig_touched,
+                current_touched,
+                ..
+            }) => {
+                for (col, old_v, new_v) in changed_cols {
+                    orig_touched.entry(col.clone()).or_insert(old_v);
+                    current_touched.insert(col, new_v);
+                }
+            }
+            Some(TrackedDoc::Full {
+                current: Some(cur), ..
+            }) => {
+                for (col, _old_v, new_v) in changed_cols {
+                    cur.insert(col, new_v);
+                }
+            }
+            Some(TrackedDoc::Full { current: None, .. }) => {}
         }
     }
 
@@ -221,21 +340,37 @@ impl HookState {
             return Err(err);
         }
         let drained = std::mem::take(&mut self.docs);
+        self.savepoint_undos.clear();
         self.stmt_ops.clear();
         self.stmt_error = None;
         let mut out = CoalescedTx::default();
         for (key, tracked) in drained {
-            match (tracked.baseline, tracked.current) {
-                (None, None) => {}
-                (None, Some(new_fields)) => {
-                    out.mutations.insert(key, DocOp::Upsert(new_fields));
+            match tracked {
+                TrackedDoc::Inserted { current } => {
+                    out.mutations.insert(key, DocOp::Upsert(current));
                 }
-                (Some(orig_fields), None) => {
-                    let meta = tracked.baseline_meta.ok_or_else(|| {
-                        LoamError::Internal(format!(
-                            "missing pre-delete inline metadata for '{key}'"
-                        ))
-                    })?;
+                TrackedDoc::UpdatedInPlace {
+                    meta,
+                    orig_touched,
+                    current_touched,
+                } => {
+                    let mut diff = BTreeMap::new();
+                    for (field_name, new_val) in current_touched {
+                        if orig_touched.get(&field_name) != Some(&new_val) {
+                            diff.insert(field_name, new_val);
+                        }
+                    }
+                    if !diff.is_empty() {
+                        out.updated_meta.insert(key.clone(), meta);
+                        out.mutations.insert(key, DocOp::Upsert(diff));
+                    }
+                }
+                TrackedDoc::Full {
+                    meta,
+                    orig_fields,
+                    current: None,
+                    ..
+                } => {
                     out.deleted_docs.insert(
                         key.clone(),
                         DeletedDocCapture {
@@ -245,29 +380,23 @@ impl HookState {
                     );
                     out.mutations.insert(key, DocOp::DeleteDoc);
                 }
-                (Some(orig_fields), Some(new_fields)) => {
-                    if tracked.id_rename_target {
-                        if let Some(meta) = tracked.baseline_meta {
-                            out.updated_meta.insert(key.clone(), meta);
+                TrackedDoc::Full {
+                    meta,
+                    orig_fields,
+                    current: Some(new_fields),
+                    needs_meta_restore,
+                } => {
+                    let mut diff = BTreeMap::new();
+                    for (field_name, new_val) in new_fields {
+                        if orig_fields.get(&field_name) != Some(&new_val) {
+                            diff.insert(field_name, new_val);
                         }
-                        out.mutations.insert(key, DocOp::Upsert(new_fields));
-                    } else {
-                        let mut diff = BTreeMap::new();
-                        for (field_name, new_val) in new_fields {
-                            if orig_fields.get(&field_name) != Some(&new_val) {
-                                diff.insert(field_name, new_val);
-                            }
-                        }
-                        if !diff.is_empty() {
-                            if let Some(meta) = tracked.baseline_meta {
-                                out.updated_meta.insert(key.clone(), meta);
-                            }
-                            out.mutations.insert(key, DocOp::Upsert(diff));
-                        } else if tracked.needs_meta_restore
-                            && let Some(meta) = tracked.baseline_meta
-                        {
-                            out.restore_noop_meta.push((key, meta));
-                        }
+                    }
+                    if !diff.is_empty() {
+                        out.updated_meta.insert(key.clone(), meta);
+                        out.mutations.insert(key, DocOp::Upsert(diff));
+                    } else if needs_meta_restore {
+                        out.restore_noop_meta.push((key, meta));
                     }
                 }
             }
@@ -308,36 +437,29 @@ pub(crate) fn install_hooks(conn: &Connection, state: &Arc<Mutex<HookState>>) {
                                         schema.name
                                     )));
                                 }
-                                Ok(StepOp::Insert(doc))
+                                Ok(Some(StepOp::Insert(doc)))
                             },
                         )
                     }
                     PreUpdateCase::Delete(old_acc) => {
                         extract_doc_with(schema, |i| old_acc.get_old_column_value(i))
-                            .map(StepOp::Delete)
+                            .map(|doc| Some(StepOp::Delete(doc)))
                     }
                     PreUpdateCase::Update {
                         old_value_accessor,
                         new_value_accessor,
-                    } => extract_doc_with(schema, |i| old_value_accessor.get_old_column_value(i))
-                        .and_then(|old_doc| {
-                            extract_doc_with(schema, |i| new_value_accessor.get_new_column_value(i))
-                                .and_then(|new_doc| {
-                                    if old_doc.meta != new_doc.meta {
-                                        return Err(LoamError::InvalidQuery(format!(
-                                            "cannot directly modify internal '_loam_*' columns on UPDATE of '{}'",
-                                            schema.name
-                                        )));
-                                    }
-                                    Ok(StepOp::Update(old_doc, new_doc))
-                                })
-                        }),
+                    } => extract_update_op(
+                        schema,
+                        |i| old_value_accessor.get_old_column_value(i),
+                        |i| new_value_accessor.get_new_column_value(i),
+                    ),
                     PreUpdateCase::Unknown => return,
                 }
             };
 
             match extracted {
-                Ok(op) => guard.stmt_ops.push((table_name.to_owned(), op)),
+                Ok(Some(op)) => guard.stmt_ops.push((table_name.to_owned(), op)),
+                Ok(None) => {}
                 Err(e) => {
                     if guard.stmt_error.is_none() {
                         guard.stmt_error = Some(e);
@@ -356,6 +478,49 @@ pub(crate) fn install_hooks(conn: &Connection, state: &Arc<Mutex<HookState>>) {
     }));
 }
 
+fn latch_hook_error(err: &LoamError) -> LoamError {
+    match err {
+        LoamError::Core(c) => LoamError::Core(c.clone()),
+        LoamError::InvalidSchema(s) => LoamError::InvalidSchema(s.clone()),
+        LoamError::UnknownSchemaItem(s) => LoamError::UnknownSchemaItem(s.clone()),
+        LoamError::Aborted(s) => LoamError::Aborted(s.clone()),
+        LoamError::ReaderUnavailable(s) => LoamError::ReaderUnavailable(s.clone()),
+        LoamError::ReadOnly(s) => LoamError::ReadOnly(s.clone()),
+        LoamError::InvalidQuery(s) => LoamError::InvalidQuery(s.clone()),
+        LoamError::IncompatibleStorageFormat(s) => LoamError::IncompatibleStorageFormat(s.clone()),
+        LoamError::Internal(s) => LoamError::Internal(s.clone()),
+        LoamError::Sqlite(e) => LoamError::Internal(format!("sqlite preupdate hook error: {e}")),
+    }
+}
+
+fn extract_inline_meta<'a, F>(mut read_col: F) -> Result<InlineMetaRow, LoamError>
+where
+    F: FnMut(i32) -> rusqlite::Result<ValueRef<'a>>,
+{
+    Ok(InlineMetaRow {
+        base_hlc: value_ref_to_hlc(read_col(1)?)?,
+        base_peer_id: PeerId(value_ref_to_i64(read_col(2)?, LOAM_PEER_COLUMN)?),
+        flags: value_ref_to_i64(read_col(3)?, LOAM_FLAGS_COLUMN)?,
+        deltas: value_ref_to_opt_blob(read_col(4)?, LOAM_DELTAS_COLUMN)?,
+    })
+}
+
+fn extract_all_fields<'a, F>(
+    schema: &CollectionSchema,
+    mut read_col: F,
+) -> Result<BTreeMap<String, Value>, LoamError>
+where
+    F: FnMut(i32) -> rusqlite::Result<ValueRef<'a>>,
+{
+    let mut fields = BTreeMap::new();
+    for (idx, field_def) in schema.fields.iter().enumerate() {
+        let col_idx = domain_col_idx(schema, idx)?;
+        let typed = decode_col_value(schema, field_def, read_col(col_idx)?)?;
+        fields.insert(field_def.name.clone(), typed);
+    }
+    Ok(fields)
+}
+
 fn extract_doc_with<'a, F>(
     schema: &CollectionSchema,
     mut read_col: F,
@@ -364,31 +529,121 @@ where
     F: FnMut(i32) -> rusqlite::Result<ValueRef<'a>>,
 {
     let id = value_ref_to_id(read_col(0)?)?;
-    let meta = InlineMetaRow {
-        base_hlc: value_ref_to_hlc(read_col(1)?)?,
-        base_peer_id: value_ref_to_i64(read_col(2)?, LOAM_PEER_COLUMN)?,
-        flags: value_ref_to_i64(read_col(3)?, LOAM_FLAGS_COLUMN)?,
-        deltas: value_ref_to_opt_blob(read_col(4)?, LOAM_DELTAS_COLUMN)?,
-    };
+    let meta = extract_inline_meta(&mut read_col)?;
+    let fields = extract_all_fields(schema, &mut read_col)?;
+    Ok(ExtractedDoc { id, meta, fields })
+}
 
-    let mut fields = BTreeMap::new();
+fn extract_update_op<'a, FOld, FNew>(
+    schema: &CollectionSchema,
+    mut read_old: FOld,
+    mut read_new: FNew,
+) -> Result<Option<StepOp>, LoamError>
+where
+    FOld: FnMut(i32) -> rusqlite::Result<ValueRef<'a>>,
+    FNew: FnMut(i32) -> rusqlite::Result<ValueRef<'a>>,
+{
+    let old_id = value_ref_to_id(read_old(0)?)?;
+    let new_id = value_ref_to_id(read_new(0)?)?;
+    let old_meta = extract_inline_meta(&mut read_old)?;
+    let new_meta = extract_inline_meta(&mut read_new)?;
+    if old_meta != new_meta {
+        return Err(LoamError::InvalidQuery(format!(
+            "cannot directly modify internal '_loam_*' columns on UPDATE of '{}'",
+            schema.name
+        )));
+    }
+
+    if old_id != new_id {
+        let old_fields = extract_all_fields(schema, &mut read_old)?;
+        let new_fields = extract_all_fields(schema, &mut read_new)?;
+        return Ok(Some(StepOp::Rename {
+            old_doc: ExtractedDoc {
+                id: old_id,
+                meta: old_meta,
+                fields: old_fields,
+            },
+            new_doc: ExtractedDoc {
+                id: new_id,
+                meta: new_meta,
+                fields: new_fields,
+            },
+        }));
+    }
+
+    let mut changed_cols = Vec::new();
     for (idx, field_def) in schema.fields.iter().enumerate() {
-        let col_idx = i32::try_from(idx + REPLICATED_DOMAIN_COL_OFFSET).map_err(|_| {
-            LoamError::InvalidSchema(format!(
-                "Collection '{}' exceeds maximum SQLite column index",
-                schema.name
-            ))
-        })?;
-        let val_ref = read_col(col_idx)?;
-        let typed = value_ref_to_value(val_ref, field_def.field_type).map_err(|msg| {
+        let col_idx = domain_col_idx(schema, idx)?;
+        let old_ref = read_old(col_idx)?;
+        let new_ref = read_new(col_idx)?;
+        if value_refs_unchanged(old_ref, new_ref, field_def.field_type).map_err(|msg| {
             LoamError::Core(CoreError::InvalidEncoding(format!(
                 "field '{}.{}': {msg}",
                 schema.name, field_def.name
             )))
-        })?;
-        fields.insert(field_def.name.clone(), typed);
+        })? {
+            continue;
+        }
+        let old_val = decode_col_value(schema, field_def, old_ref)?;
+        let new_val = decode_col_value(schema, field_def, new_ref)?;
+        if old_val != new_val {
+            changed_cols.push((field_def.name.clone(), old_val, new_val));
+        }
     }
-    Ok(ExtractedDoc { id, meta, fields })
+
+    if changed_cols.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(StepOp::UpdateSameId {
+            id: new_id,
+            meta: old_meta,
+            changed_cols,
+        }))
+    }
+}
+
+fn domain_col_idx(schema: &CollectionSchema, idx: usize) -> Result<i32, LoamError> {
+    i32::try_from(idx + REPLICATED_DOMAIN_COL_OFFSET).map_err(|_| {
+        LoamError::InvalidSchema(format!(
+            "Collection '{}' exceeds maximum SQLite column index",
+            schema.name
+        ))
+    })
+}
+
+fn decode_col_value(
+    schema: &CollectionSchema,
+    field_def: &FieldDef,
+    val_ref: ValueRef<'_>,
+) -> Result<Value, LoamError> {
+    value_ref_to_value(val_ref, field_def.field_type).map_err(|msg| {
+        LoamError::Core(CoreError::InvalidEncoding(format!(
+            "field '{}.{}': {msg}",
+            schema.name, field_def.name
+        )))
+    })
+}
+
+fn value_refs_unchanged(
+    old_ref: ValueRef<'_>,
+    new_ref: ValueRef<'_>,
+    expected: FieldType,
+) -> Result<bool, String> {
+    match (old_ref, new_ref, expected) {
+        (ValueRef::Null, ValueRef::Null, _) => Ok(true),
+        (ValueRef::Integer(a), ValueRef::Integer(b), FieldType::Bool) => Ok((a != 0) == (b != 0)),
+        (ValueRef::Integer(a), ValueRef::Integer(b), FieldType::Integer | FieldType::Real) => {
+            Ok(a == b)
+        }
+        (ValueRef::Real(a), ValueRef::Real(b), FieldType::Real) => {
+            Ok(Value::Real(a) == Value::Real(b))
+        }
+        (ValueRef::Text(a), ValueRef::Text(b), FieldType::Text) if a == b => std::str::from_utf8(a)
+            .map(|_| true)
+            .map_err(|e| format!("invalid UTF-8: {e}")),
+        (ValueRef::Blob(a), ValueRef::Blob(b), FieldType::Bytes) => Ok(a == b),
+        _ => Ok(false),
+    }
 }
 
 fn value_ref_to_hlc(v: ValueRef<'_>) -> Result<Hlc, LoamError> {

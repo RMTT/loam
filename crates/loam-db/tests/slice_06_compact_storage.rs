@@ -1,28 +1,28 @@
 use std::collections::BTreeMap;
 
 use loam_core::{FieldType, Hlc, LwwStamp, NodeId, Value};
-use loam_db::doc_state::{DocStamps, DocState, FieldStamp, InlineMetaRow};
+use loam_db::doc_state::{DocStamps, DocState, FieldStamp, FieldWinner, InlineMetaRow, PeerId};
 use loam_db::{CollectionSchema, FieldDef};
 
 #[derive(Default)]
 struct TestPeers(Vec<NodeId>);
 
 impl TestPeers {
-    fn intern(&mut self, node: NodeId) -> Result<i64, loam_core::CoreError> {
+    fn intern(&mut self, node: NodeId) -> Result<PeerId, loam_core::CoreError> {
         if let Some(pos) = self.0.iter().position(|n| *n == node) {
-            return Ok((pos + 1) as i64);
+            return Ok(PeerId((pos + 1) as i64));
         }
         self.0.push(node);
-        Ok(self.0.len() as i64)
+        Ok(PeerId(self.0.len() as i64))
     }
 
-    fn resolve(&self, id: i64) -> Result<NodeId, loam_core::CoreError> {
-        let idx = usize::try_from(id - 1)
-            .map_err(|_| loam_core::CoreError::InvalidEncoding(format!("invalid peer_id {id}")))?;
-        self.0
-            .get(idx)
-            .copied()
-            .ok_or_else(|| loam_core::CoreError::InvalidEncoding(format!("unknown peer_id {id}")))
+    fn resolve(&self, id: PeerId) -> Result<NodeId, loam_core::CoreError> {
+        let idx = usize::try_from(id.0 - 1).map_err(|_| {
+            loam_core::CoreError::InvalidEncoding(format!("invalid peer_id {}", id.0))
+        })?;
+        self.0.get(idx).copied().ok_or_else(|| {
+            loam_core::CoreError::InvalidEncoding(format!("unknown peer_id {}", id.0))
+        })
     }
 }
 
@@ -1491,4 +1491,712 @@ fn incomplete_not_null_doc_state_evaluates_dormant_and_round_trips_dormant_table
         "supplying missing NOT NULL `score` must make Document live"
     );
     assert_eq!(live_summary.updated_hlc, stamp2.hlc_ts);
+}
+
+#[test]
+fn whole_update_after_single_field_patch_collapses_loam_deltas_to_null() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([0x81; 32])).expect("open");
+    let schema_v1 = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false));
+    db.register_collection(&schema_v1).expect("register v1");
+
+    let id = db
+        .create_raw(
+            "items",
+            &loam_core::Fields::new()
+                .set("title", "initial")
+                .set("score", 1i64),
+        )
+        .expect("create");
+
+    let read_deltas_and_flags = |db: &loam_db::LoamDb, doc_id: &str| -> (Option<Vec<u8>>, i64) {
+        db.sql_query_one(
+            "SELECT _loam_deltas, _loam_flags FROM items WHERE _id = ?1",
+            [doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("query _loam_deltas")
+        .expect("row exists")
+    };
+
+    assert_eq!(read_deltas_and_flags(&db, id.as_str()).0, None);
+
+    // Single-field patch diverges field stamps -> `_loam_deltas` becomes non-NULL.
+    assert!(
+        db.patch(&id, loam_core::Fields::new().set("score", 2i64))
+            .expect("patch score")
+    );
+    assert!(
+        read_deltas_and_flags(&db, id.as_str()).0.is_some(),
+        "single-field patch must populate _loam_deltas"
+    );
+
+    // Whole-updating all fields in one transaction collapses `_loam_deltas` back to NULL.
+    db.put(
+        &id,
+        &loam_core::Fields::new()
+            .set("title", "rewritten")
+            .set("score", 3i64),
+    )
+    .expect("whole put");
+    assert_eq!(
+        read_deltas_and_flags(&db, id.as_str()).0,
+        None,
+        "whole-updating a patched live Document must collapse _loam_deltas back to NULL"
+    );
+
+    // After additive schema evolution adds `tag` (unstamped), patching one v1 field and then
+    // updating both v1 fields (leaving `tag` unstamped NULL) also collapses `_loam_deltas` to NULL
+    // while keeping `base_field_count == 2`.
+    let schema_v2 = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false))
+        .field(FieldDef::new("tag", FieldType::Text, true));
+    db.register_collection(&schema_v2).expect("register v2");
+
+    assert!(
+        db.patch(&id, loam_core::Fields::new().set("score", 4i64))
+            .expect("patch score under v2")
+    );
+    assert!(read_deltas_and_flags(&db, id.as_str()).0.is_some());
+
+    assert!(
+        db.patch(
+            &id,
+            loam_core::Fields::new()
+                .set("title", "both-v1-updated")
+                .set("score", 5i64),
+        )
+        .expect("update all stamped prefix columns")
+    );
+    let (deltas_after, flags_after) = read_deltas_and_flags(&db, id.as_str());
+    assert_eq!(
+        deltas_after, None,
+        "updating all 0..base_field_count fields must collapse _loam_deltas to NULL"
+    );
+    assert_eq!(
+        InlineMetaRow::unpack_flags(flags_after).expect("unpack"),
+        (2, false),
+        "unstamped additive column >= base_field_count must remain unstamped"
+    );
+}
+
+#[test]
+fn unclosed_quoted_utf8_identifiers_return_sqlite_error_without_panicking() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([0x82; 32])).expect("open");
+    db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "title",
+        FieldType::Text,
+        false,
+    )))
+    .expect("register");
+
+    for malformed_write in [
+        "UPDATE items SET \"é",
+        "UPDATE items SET `é",
+        "UPDATE items SET [é",
+        "UPDATE items SET \"\"\"é",
+        "INSERT INTO items (\"é",
+        "UPDATE items SET \"",
+    ] {
+        let err = db
+            .sql_exec(malformed_write, [])
+            .expect_err("malformed unclosed quote must fail");
+        assert!(
+            matches!(err, loam_db::LoamError::Sqlite(_)),
+            "expected LoamError::Sqlite for `{malformed_write}`, got {err:?}"
+        );
+    }
+
+    for malformed_read in ["SELECT \"é", "SELECT `é", "SELECT [é", "SELECT \""] {
+        let err = db
+            .sql_query(malformed_read, [], |_| Ok(()))
+            .expect_err("malformed unclosed quote in sql_query must fail");
+        assert!(
+            matches!(err, loam_db::LoamError::Sqlite(_)),
+            "expected LoamError::Sqlite for `{malformed_read}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn extra_fields_reconcile_cleanly_across_additive_schema_evolution() {
+    let schema_v1 = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false));
+    let schema_v2 = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false))
+        .field(FieldDef::new("tag", FieldType::Text, true));
+
+    let peer_a = NodeId([0x91; 32]);
+    let peer_b = NodeId([0x92; 32]);
+    let stamp_100 = LwwStamp::new(Hlc::new(100, 0), peer_a);
+    let stamp_150 = LwwStamp::new(Hlc::new(150, 0), peer_a);
+    let stamp_200 = LwwStamp::new(Hlc::new(200, 0), peer_b);
+    let stamp_300 = LwwStamp::new(Hlc::new(300, 0), peer_a);
+    let mut peers = TestPeers::default();
+
+    // 1. Direct in-memory `DocStamps` / `DocState` LWW arbitration against `extra_fields`:
+    let mut in_mem = DocStamps::default();
+    in_mem.apply_field_stamps(["title".to_owned(), "score".to_owned()], stamp_100, true);
+    in_mem.extra_fields.insert(
+        "tag".to_owned(),
+        FieldWinner {
+            stamp: stamp_200,
+            value: Value::Text("remote-v2".to_owned()),
+            is_stable: false,
+        },
+    );
+
+    // Older incoming stamp (150 < 200) must NOT overwrite or shadow `extra_fields["tag"]`.
+    assert!(!in_mem.apply_field_stamps(["tag".to_owned()], stamp_150, true));
+    assert!(!in_mem.fields.contains_key("tag"));
+    let state_at_150 = DocState::from_live_stamps_and_values(
+        &in_mem,
+        &BTreeMap::from([
+            ("title".to_owned(), Value::Text("a".to_owned())),
+            ("score".to_owned(), Value::Integer(1)),
+            ("tag".to_owned(), Value::Null),
+        ]),
+    );
+    assert_eq!(state_at_150.fields["tag"].stamp, stamp_200);
+    assert_eq!(
+        state_at_150.fields["tag"].value,
+        Value::Text("remote-v2".to_owned())
+    );
+
+    // Newer whole-doc ratified stamp (300 > 200) evicts `extra_fields["tag"]`, flips `is_stable`
+    // to `true`, and collapses `_loam_deltas` back to `NULL` under `schema_v2`.
+    let mut ratified = in_mem.clone();
+    assert!(ratified.apply_field_stamps(
+        ["title".to_owned(), "score".to_owned(), "tag".to_owned()],
+        stamp_300,
+        true,
+    ));
+    assert!(ratified.extra_fields.is_empty());
+    assert!(ratified.summary().is_stable);
+    let collapsed = ratified
+        .to_inline_meta(&schema_v2, &mut |n| peers.intern(n))
+        .expect("encode v2");
+    assert_eq!(collapsed.deltas, None);
+
+    // Decoding a v1 `InlineMetaRow` carrying `FLAG_HAS_EXTRA_FIELDS` under `schema_v2` promotes
+    // `tag` directly into `fields`.
+    let row_v1 = in_mem
+        .to_inline_meta(&schema_v1, &mut |n| peers.intern(n))
+        .expect("encode v1 with extra_fields");
+    assert!(row_v1.deltas.is_some());
+    let decoded_v2 = DocStamps::from_inline_meta(&row_v1, &schema_v2, &mut |p| peers.resolve(p))
+        .expect("decode under v2");
+    assert!(decoded_v2.extra_fields.is_empty());
+    assert_eq!(
+        decoded_v2.fields.get("tag"),
+        Some(&FieldStamp {
+            stamp: stamp_200,
+            is_stable: false,
+        })
+    );
+
+    // 2. End-to-end `LoamDb::register_collection(&schema_v2)` backfills promoted `extra_fields`
+    // into the newly added Present Table column and cleans up `_loam_deltas`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("promote_extra.db");
+    let mut db = loam_db::LoamDb::open(&db_path, peer_a).expect("open");
+    db.register_collection(&schema_v1).expect("register v1");
+    let id = db
+        .create_raw(
+            "items",
+            &loam_core::Fields::new()
+                .set("title", "v1-doc")
+                .set("score", 10i64),
+        )
+        .expect("create");
+    drop(db);
+
+    // Inject a remote `extra_fields["tag"] = "from-future"` into `_loam_deltas` while still on v1.
+    {
+        let raw = loam_db::rusqlite::Connection::open(&db_path).expect("raw open");
+        raw.execute(
+            "INSERT OR IGNORE INTO _loam_peers (node_id) VALUES (?1)",
+            [peer_b.0.as_slice()],
+        )
+        .expect("insert peer_b");
+        let peer_a_id: i64 = raw
+            .query_row(
+                "SELECT peer_id FROM _loam_peers WHERE node_id = ?1",
+                [peer_a.0.as_slice()],
+                |r| r.get(0),
+            )
+            .expect("peer_a_id");
+        let peer_b_id: i64 = raw
+            .query_row(
+                "SELECT peer_id FROM _loam_peers WHERE node_id = ?1",
+                [peer_b.0.as_slice()],
+                |r| r.get(0),
+            )
+            .expect("peer_b_id");
+        let mut s = DocStamps::default();
+        s.apply_field_stamps(["title".to_owned(), "score".to_owned()], stamp_100, false);
+        s.extra_fields.insert(
+            "tag".to_owned(),
+            FieldWinner {
+                stamp: stamp_200,
+                value: Value::Text("from-future".to_owned()),
+                is_stable: false,
+            },
+        );
+        let encoded = s
+            .to_inline_meta(&schema_v1, &mut |nid| {
+                if nid == peer_a {
+                    Ok::<_, loam_core::CoreError>(PeerId(peer_a_id))
+                } else {
+                    Ok(PeerId(peer_b_id))
+                }
+            })
+            .expect("encode injected row");
+        raw.execute(
+            "UPDATE items SET _loam_hlc = ?1, _loam_peer = ?2, _loam_flags = ?3, _loam_deltas = ?4 WHERE _id = ?5",
+            loam_db::rusqlite::params![
+                encoded.base_hlc.to_bytes().as_slice(),
+                encoded.base_peer_id.0,
+                encoded.flags,
+                encoded.deltas.as_deref(),
+                id.as_str(),
+            ],
+        )
+        .expect("inject inline meta");
+    }
+
+    let mut db = loam_db::LoamDb::open(&db_path, peer_a).expect("reopen");
+    db.register_collection(&schema_v2)
+        .expect("upgrade v1 -> v2");
+
+    let upgraded_doc = db.get(&id).expect("get upgraded").expect("present");
+    assert_eq!(
+        upgraded_doc.data.get("tag"),
+        Some(&Value::Text("from-future".to_owned())),
+        "additive register() must backfill promoted extra_fields into the new Present Table column"
+    );
+
+    // Whole-updating all three fields now collapses `_loam_deltas` cleanly to NULL.
+    db.put(
+        &id,
+        &loam_core::Fields::new()
+            .set("title", "v2-whole")
+            .set("score", 20i64)
+            .set("tag", "settled"),
+    )
+    .expect("whole put on v2");
+    let deltas_after: Option<Vec<u8>> = db
+        .sql_query_one(
+            "SELECT _loam_deltas FROM items WHERE _id = ?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )
+        .expect("query")
+        .expect("row");
+    assert_eq!(deltas_after, None);
+}
+
+#[test]
+fn peer_table_sqlite_error_surfaces_as_loam_error_sqlite() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("peer_err.db");
+    let mut db = loam_db::LoamDb::open(&db_path, NodeId([0x93; 32])).expect("open");
+    db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "title",
+        FieldType::Text,
+        false,
+    )))
+    .expect("register");
+
+    // Drop `_loam_peers` externally while `db` is open with an empty `PeerCache` so `PeerCache::intern`
+    // hits a genuine SQLite error during `seal_local_mutations`.
+    {
+        let raw = loam_db::rusqlite::Connection::open(&db_path).expect("raw open");
+        raw.execute_batch("DROP TABLE _loam_peers;")
+            .expect("drop _loam_peers");
+    }
+
+    let err = db
+        .create_raw("items", &loam_core::Fields::new().set("title", "boom"))
+        .expect_err("missing _loam_peers must fail");
+    assert!(
+        matches!(err, loam_db::LoamError::Sqlite(_)),
+        "SQLite failure in PeerCache must surface LoamError::Sqlite, got {err:?}"
+    );
+}
+
+#[test]
+fn round_trip_id_rename_elides_noop_and_update_then_delete_preserves_pre_tx_dormant_baseline() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([0x94; 32])).expect("open");
+    let schema = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false));
+    db.register_collection(&schema).expect("register");
+
+    let a_id = loam_core::Id::raw("items", "doc-a");
+    db.put(
+        &a_id,
+        &loam_core::Fields::new()
+            .set("title", "orig-title")
+            .set("score", 10i64),
+    )
+    .expect("put doc-a");
+    // Patch one field so `_loam_deltas` is non-NULL before the round-trip rename.
+    assert!(
+        db.patch(&a_id, loam_core::Fields::new().set("score", 20i64))
+            .expect("patch doc-a")
+    );
+
+    let read_raw_meta = |db: &loam_db::LoamDb, id: &str| -> (Vec<u8>, i64, i64, Option<Vec<u8>>) {
+        db.sql_query_one(
+            "SELECT _loam_hlc, _loam_peer, _loam_flags, _loam_deltas FROM items WHERE _id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("query raw meta")
+        .expect("row present")
+    };
+    let meta_before = read_raw_meta(&db, "doc-a");
+    assert!(meta_before.3.is_some());
+    let blocks_before = db.export_blocks().expect("export").len();
+
+    // 1. Round-trip rename `doc-a -> doc-b -> doc-a` with zero field edits must emit 0 EventBlocks
+    // and preserve `doc-a`'s exact inline `_loam_*` metadata.
+    db.tx(|tx| {
+        tx.sql_exec("UPDATE items SET _id = 'doc-b' WHERE _id = 'doc-a'", [])?;
+        tx.sql_exec("UPDATE items SET _id = 'doc-a' WHERE _id = 'doc-b'", [])?;
+        Ok(())
+    })
+    .expect("round-trip rename tx");
+    assert_eq!(db.export_blocks().expect("export").len(), blocks_before);
+    assert_eq!(read_raw_meta(&db, "doc-a"), meta_before);
+
+    // 2. Updating a row in-place and then deleting it in the SAME transaction must store the
+    // pre-tx domain values (`orig-title`, `20`)—not the mid-tx temporary edit—in `_loam_dormant_state`.
+    db.tx(|tx| {
+        tx.patch(
+            &a_id,
+            loam_core::Fields::new()
+                .set("title", "transient-mid-tx")
+                .set("score", 999i64),
+        )?;
+        tx.delete(&a_id)?;
+        Ok(())
+    })
+    .expect("update-then-delete tx");
+
+    let dormant_blob: Vec<u8> = db
+        .sql_query_one(
+            "SELECT state_blob FROM _loam_dormant_state WHERE doc_id = 'doc-a'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query dormant")
+        .expect("dormant row");
+    let dormant = DocState::from_bytes(&dormant_blob).expect("decode dormant");
+    assert_eq!(
+        dormant.fields["title"].value,
+        Value::Text("orig-title".to_owned())
+    );
+    assert_eq!(dormant.fields["score"].value, Value::Integer(20));
+}
+
+#[test]
+fn nested_savepoints_merge_and_rollback_delta_undo_frames_cleanly() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([0x95; 32])).expect("open");
+    db.register_collection(
+        &CollectionSchema::new("items")
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .field(FieldDef::new("score", FieldType::Integer, false)),
+    )
+    .expect("register");
+
+    let k1 = loam_core::Id::raw("items", "k1");
+    let k2 = loam_core::Id::raw("items", "k2");
+    db.put(
+        &k1,
+        &loam_core::Fields::new()
+            .set("title", "k1-v0")
+            .set("score", 1i64),
+    )
+    .expect("put k1");
+    db.put(
+        &k2,
+        &loam_core::Fields::new()
+            .set("title", "k2-v0")
+            .set("score", 2i64),
+    )
+    .expect("put k2");
+
+    db.tx(|tx| {
+        // Outer tx edits k1 -> score=10.
+        tx.patch(&k1, loam_core::Fields::new().set("score", 10i64))?;
+
+        // sp1 edits k1 -> score=20, then nested sp2 edits k1 -> score=30 AND k2 -> score=40
+        // and commits sp2, then sp1 fails -> BOTH k1 (back to 10) and k2 (back to 2) must revert!
+        let sp1_res: Result<(), loam_db::LoamError> = tx.savepoint(|sp1| {
+            sp1.patch(&k1, loam_core::Fields::new().set("score", 20i64))?;
+            sp1.savepoint(|sp2| {
+                sp2.patch(&k1, loam_core::Fields::new().set("score", 30i64))?;
+                sp2.patch(&k2, loam_core::Fields::new().set("score", 40i64))?;
+                Ok(())
+            })?;
+            Err(loam_db::LoamError::Aborted("abort sp1".to_string()))
+        });
+        assert!(sp1_res.is_err());
+
+        // Next savepoint succeeds on outer, rolls back inner.
+        tx.savepoint(|sp_ok| {
+            sp_ok.patch(&k2, loam_core::Fields::new().set("title", "k2-v1"))?;
+            let inner_err: Result<(), loam_db::LoamError> = sp_ok.savepoint(|sp_fail| {
+                sp_fail.delete(&k2)?;
+                Err(loam_db::LoamError::Aborted(
+                    "abort inner delete".to_string(),
+                ))
+            });
+            assert!(inner_err.is_err());
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("outer tx");
+
+    let doc1 = db.get(&k1).expect("get k1").expect("k1 live");
+    let doc2 = db.get(&k2).expect("get k2").expect("k2 live");
+    assert_eq!(doc1.data.get("score"), Some(&Value::Integer(10)));
+    assert_eq!(
+        doc1.data.get("title"),
+        Some(&Value::Text("k1-v0".to_owned()))
+    );
+    assert_eq!(doc2.data.get("score"), Some(&Value::Integer(2)));
+    assert_eq!(
+        doc2.data.get("title"),
+        Some(&Value::Text("k2-v1".to_owned()))
+    );
+
+    let blocks = db.export_blocks().expect("export");
+    let last = blocks.last().expect("block");
+    assert_eq!(
+        last.mutations.get(&k1),
+        Some(&loam_core::DocOp::Upsert(BTreeMap::from([(
+            "score".to_owned(),
+            Value::Integer(10)
+        )])))
+    );
+    assert_eq!(
+        last.mutations.get(&k2),
+        Some(&loam_core::DocOp::Upsert(BTreeMap::from([(
+            "title".to_owned(),
+            Value::Text("k2-v1".to_owned())
+        )])))
+    );
+}
+
+#[test]
+fn live_wal_checkpoint_and_vacuum_compact_database_without_closing_loam_db() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("live_maint.db");
+    let mut wal_path = db_path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_path);
+
+    let mut db = loam_db::LoamDb::open(&db_path, NodeId([0x96; 32])).expect("open");
+    db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "payload",
+        FieldType::Text,
+        false,
+    )))
+    .expect("register");
+
+    let ids: Vec<loam_core::Id> = db
+        .tx(|tx| {
+            let mut created = Vec::new();
+            for i in 0..200 {
+                created.push(
+                    tx.create_raw(
+                        "items",
+                        &loam_core::Fields::new()
+                            .set("payload", format!("blob-{i}-{}", "x".repeat(256))),
+                    )?,
+                );
+            }
+            Ok(created)
+        })
+        .expect("bulk insert");
+
+    // Delete 150 rows to create free pages, checkpoint+truncate WAL, then VACUUM live.
+    db.tx(|tx| {
+        for id in &ids[..150] {
+            tx.delete(id)?;
+        }
+        Ok(())
+    })
+    .expect("bulk delete");
+
+    let ckpt = db
+        .wal_checkpoint(loam_db::WalCheckpointMode::Truncate)
+        .expect("wal_checkpoint truncate");
+    assert!(!ckpt.busy);
+    if wal_path.exists() {
+        assert_eq!(
+            std::fs::metadata(&wal_path).expect("wal stat").len(),
+            0,
+            "Truncate checkpoint must reduce -wal file to 0 bytes"
+        );
+    }
+
+    let root_before = db.sync_root_hash().expect("root before");
+    let blocks_before = db.export_blocks().expect("blocks before");
+    db.vacuum().expect("live vacuum");
+    assert_eq!(db.sync_root_hash().expect("root after"), root_before);
+    assert_eq!(db.export_blocks().expect("blocks after"), blocks_before);
+
+    // Subsequent writes and reads on the same open `LoamDb` continue working cleanly.
+    let post_id = db
+        .create_raw(
+            "items",
+            &loam_core::Fields::new().set("payload", "after-vacuum"),
+        )
+        .expect("write after vacuum");
+    assert!(db.get(&post_id).expect("get").is_some());
+    assert!(
+        db.meta(&ids[0])
+            .expect("dormant meta")
+            .is_some_and(|m| !m.is_live)
+    );
+}
+
+#[test]
+fn corrupt_oversized_length_prefixes_fail_gracefully_without_oom() {
+    // 1. `decode_parents` with count = u32::MAX on a 4-byte buffer must return InvalidEncoding, not OOM.
+    let err_parents = loam_core::codec::decode_parents(&u32::MAX.to_be_bytes())
+        .expect_err("truncated u32::MAX parent count must fail");
+    assert!(matches!(
+        err_parents,
+        loam_core::CoreError::InvalidEncoding(_)
+    ));
+
+    // 2. `CollectionSchema::from_bytes` with field_count = u32::MAX on a tiny buffer must return Err, not OOM.
+    let mut bad_schema_fields = Vec::new();
+    loam_core::codec::put_str(&mut bad_schema_fields, "items").unwrap();
+    bad_schema_fields.push(1); // replicated = true
+    loam_core::codec::put_u32(&mut bad_schema_fields, u32::MAX);
+    let err_fields = CollectionSchema::from_bytes(&bad_schema_fields)
+        .expect_err("truncated u32::MAX field_count must fail");
+    assert!(matches!(
+        err_fields,
+        loam_db::LoamError::Core(loam_core::CoreError::InvalidEncoding(_))
+    ));
+
+    // 3. `CollectionSchema::from_bytes` with idx_count = u32::MAX on a tiny buffer must return Err, not OOM.
+    let mut bad_schema_indexes = Vec::new();
+    loam_core::codec::put_str(&mut bad_schema_indexes, "items").unwrap();
+    bad_schema_indexes.push(1);
+    loam_core::codec::put_u32(&mut bad_schema_indexes, 0); // 0 fields
+    loam_core::codec::put_u32(&mut bad_schema_indexes, u32::MAX); // u32::MAX indexes
+    let err_indexes = CollectionSchema::from_bytes(&bad_schema_indexes)
+        .expect_err("truncated u32::MAX idx_count must fail");
+    assert!(matches!(
+        err_indexes,
+        loam_db::LoamError::Core(loam_core::CoreError::InvalidEncoding(_))
+    ));
+}
+
+#[test]
+fn long_lived_loam_reader_auto_discovers_new_collections_and_additive_columns() {
+    struct ReaderNoteV2 {
+        title: String,
+        tag: Option<String>,
+    }
+
+    impl loam_db::Document for ReaderNoteV2 {
+        fn collection_name() -> &'static str {
+            "notes"
+        }
+
+        fn schema() -> CollectionSchema {
+            CollectionSchema::new("notes")
+                .field(FieldDef::new("title", FieldType::Text, false))
+                .field(FieldDef::new("tag", FieldType::Text, true))
+        }
+
+        fn to_fields(&self) -> BTreeMap<String, Value> {
+            BTreeMap::from([
+                ("title".to_owned(), Value::Text(self.title.clone())),
+                (
+                    "tag".to_owned(),
+                    self.tag
+                        .as_ref()
+                        .map_or(Value::Null, |t| Value::Text(t.clone())),
+                ),
+            ])
+        }
+
+        fn from_sql_row(row: &loam_db::rusqlite::Row<'_>) -> loam_db::rusqlite::Result<Self> {
+            Ok(Self {
+                title: row.get(1)?,
+                tag: row.get(2)?,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("reader_live_schema.db");
+    let mut db = loam_db::LoamDb::open(&db_path, NodeId([0x97; 32])).expect("open");
+
+    // Open a long-lived WAL reader BEFORE any collection is registered on `db`.
+    let mut reader = db.open_reader().expect("open_reader before register");
+
+    let schema_v1 =
+        CollectionSchema::new("notes").field(FieldDef::new("title", FieldType::Text, false));
+    db.register_collection(&schema_v1).expect("register v1");
+    let id = db
+        .create_raw("notes", &loam_core::Fields::new().set("title", "hello-v1"))
+        .expect("create v1");
+
+    // `reader` lazily reloads `_loam_collections` on collection miss without reopening!
+    let raw_v1 = reader.get(&id).expect("reader get v1").expect("present");
+    assert_eq!(
+        raw_v1.data.get("title"),
+        Some(&Value::Text("hello-v1".to_owned()))
+    );
+    assert!(reader.meta(&id).expect("reader meta").is_some());
+    assert_eq!(reader.query_raw("notes").count().expect("count"), 1);
+
+    // Upgrade `notes` to v2 (adding nullable `tag`) on `db` while keeping `reader` open.
+    db.register::<ReaderNoteV2>().expect("register v2");
+    db.patch(&id, loam_core::Fields::new().set("tag", "live-upgraded"))
+        .expect("patch tag");
+
+    // Typed `reader.get::<ReaderNoteV2>` & `reader.query::<ReaderNoteV2>` auto-reload on column miss!
+    let typed_id = <ReaderNoteV2 as loam_db::Document>::id(id.as_str());
+    let typed_v2 = reader
+        .get(&typed_id)
+        .expect("reader get typed v2")
+        .expect("present");
+    assert_eq!(typed_v2.data.tag.as_deref(), Some("live-upgraded"));
+    assert_eq!(
+        reader
+            .query::<ReaderNoteV2>()
+            .fetch()
+            .expect("query v2")
+            .len(),
+        1
+    );
+
+    // Explicit `refresh_schemas()` also keeps dynamic `query_raw` aligned with newly added columns.
+    reader.refresh_schemas().expect("refresh_schemas");
+    let raw_v2 = reader
+        .query_raw("notes")
+        .first()
+        .expect("query_raw v2")
+        .expect("present");
+    assert_eq!(
+        raw_v2.data.get("tag"),
+        Some(&Value::Text("live-upgraded".to_owned()))
+    );
 }

@@ -389,12 +389,18 @@ impl<T: DocTarget> Query<'_, T> {
         if let Some(err) = self.deferred_err.take() {
             return Err(err);
         }
-        let projection = T::resolve_query_projection(self.ctx.schemas, self.collection)?;
+        let projection = T::resolve_query_projection(&self.ctx.schemas, self.collection)?;
+        let has_user_clauses = !self.filters.is_empty() || !self.order_by.is_empty();
         let sql = build_sql(&self, &projection);
-        self.ctx.run_readonly_stmt(&sql, |stmt| {
+        let run = |stmt: &mut Statement<'_>| {
             let mut rows = query_with_parsed_params(stmt, &self.params)?;
             handle_rows(&projection, &mut rows)
-        })
+        };
+        if has_user_clauses {
+            self.ctx.run_readonly_stmt(&sql, run)
+        } else {
+            self.ctx.run_trusted_select(&sql, run)
+        }
     }
 
     /// Executes the query and returns all matching live **Document**s.

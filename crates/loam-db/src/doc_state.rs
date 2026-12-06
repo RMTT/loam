@@ -15,6 +15,29 @@ const FLAG_HAS_EXTRA_FIELDS: u8 = 1 << 3;
 const FLAG_KNOWN_MASK: u8 =
     FLAG_BASE_IS_STABLE | FLAG_HAS_UNSTAMPED | FLAG_HAS_TOMBSTONE | FLAG_HAS_EXTRA_FIELDS;
 
+/// Interned integer replica identifier referencing `_loam_peers.peer_id`.
+///
+/// # Examples
+///
+/// ```
+/// use loam_db::PeerId;
+///
+/// assert_eq!(PeerId::ZERO, PeerId(0));
+/// assert_ne!(PeerId(1), PeerId::ZERO);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PeerId(pub i64);
+
+impl PeerId {
+    /// Uninitialized SQLite column default (`_loam_peer = 0`).
+    pub const ZERO: Self = Self(0);
+}
+
+pub(crate) trait PeerLookup<E> {
+    fn resolve_peer(&mut self, peer_id: PeerId) -> Result<NodeId, E>;
+    fn intern_peer(&mut self, node_id: NodeId) -> Result<PeerId, E>;
+}
+
 /// Winning LWW entry for a single **Document** field inside dormant CRDT state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldWinner {
@@ -47,8 +70,8 @@ impl FieldWinner {
     }
 }
 
-/// HLC-only LWW stamp for a single live **Document** field (whose winning value resides in its
-/// **Present Table**).
+/// Value-free LWW stamp (`(hlc_ts, node_id)` + `is_stable`) for a single live **Document** field
+/// whose winning value resides in its **Present Table**.
 ///
 /// # Examples
 ///
@@ -62,7 +85,7 @@ impl FieldWinner {
 /// };
 /// assert!(!stamp.is_stable);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FieldStamp {
     /// Winning `(hlc_ts, node_id)` Last-Write-Wins stamp.
     pub stamp: LwwStamp,
@@ -70,32 +93,8 @@ pub struct FieldStamp {
     pub is_stable: bool,
 }
 
-/// **Document**-level deletion tombstone watermark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TombstoneWinner {
-    /// Winning `(hlc_ts, node_id)` deletion stamp.
-    pub stamp: LwwStamp,
-    /// Whether the deletion event is **Causally Stable**.
-    pub is_stable: bool,
-}
-
-impl From<TombstoneWinner> for FieldStamp {
-    fn from(tomb: TombstoneWinner) -> Self {
-        Self {
-            stamp: tomb.stamp,
-            is_stable: tomb.is_stable,
-        }
-    }
-}
-
-impl From<FieldStamp> for TombstoneWinner {
-    fn from(fs: FieldStamp) -> Self {
-        Self {
-            stamp: fs.stamp,
-            is_stable: fs.is_stable,
-        }
-    }
-}
+/// **Document**-level deletion tombstone watermark (`(stamp, is_stable)`).
+pub type TombstoneWinner = FieldStamp;
 
 /// Summary metadata projected by `<collection>_meta` views and [`crate::Reader::meta`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,9 +116,9 @@ pub struct DocMetaSummary {
 ///
 /// ```
 /// use loam_core::Hlc;
-/// use loam_db::InlineMetaRow;
+/// use loam_db::{InlineMetaRow, PeerId};
 ///
-/// let row = InlineMetaRow::fresh_live(Hlc::new(100, 0), 1, 3, false).unwrap();
+/// let row = InlineMetaRow::fresh_live(Hlc::new(100, 0), PeerId(1), 3, false).unwrap();
 /// assert!(row.deltas.is_none());
 /// assert_eq!(InlineMetaRow::unpack_flags(row.flags).unwrap(), (3, false));
 /// ```
@@ -128,7 +127,7 @@ pub struct InlineMetaRow {
     /// Winning maximum HLC timestamp across the live **Document** (`_loam_hlc`, 10-byte BE).
     pub base_hlc: Hlc,
     /// Interned `_loam_peers.peer_id` associated with `base_hlc` (`_loam_peer`).
-    pub base_peer_id: i64,
+    pub base_peer_id: PeerId,
     /// Packed integer `((base_field_count as i64) << 1) | i64::from(doc_is_stable)` (`_loam_flags`).
     pub flags: i64,
     /// Optional versioned stamp-grouped override blob (`_loam_deltas`); `None` whenever fields
@@ -183,7 +182,7 @@ impl InlineMetaRow {
     /// Returns [`CoreError::InvalidEncoding`] if `field_count` overflows `_loam_flags`.
     pub fn fresh_live(
         base_hlc: Hlc,
-        base_peer_id: i64,
+        base_peer_id: PeerId,
         field_count: usize,
         is_stable: bool,
     ) -> Result<Self, CoreError> {
@@ -195,17 +194,64 @@ impl InlineMetaRow {
         })
     }
     /// Returns `true` iff all four inline columns still hold their SQLite `DEFAULT` placeholder
-    /// values (`Hlc::ZERO`, `peer_id = 0`, `flags = 0`, `deltas = None`).
+    /// values (`Hlc::ZERO`, `PeerId::ZERO`, `flags = 0`, `deltas = None`).
     #[must_use]
     pub fn is_default(&self) -> bool {
         self.base_hlc == Hlc::ZERO
-            && self.base_peer_id == 0
+            && self.base_peer_id == PeerId::ZERO
             && self.flags == 0
             && self.deltas.is_none()
     }
+
+    /// Decodes an existing live [`InlineMetaRow`], applies `candidate` LWW stamp to
+    /// `changed_fields` directly by column index (without allocating per-field `String` maps),
+    /// and re-encodes the updated [`InlineMetaRow`].
+    pub(crate) fn advance_live_fields<'a, E>(
+        &self,
+        schema: &CollectionSchema,
+        field_indices: &HashMap<String, usize>,
+        changed_fields: impl IntoIterator<Item = &'a str>,
+        candidate: FieldStamp,
+        peers: &mut impl PeerLookup<E>,
+    ) -> Result<Self, E>
+    where
+        E: From<CoreError>,
+    {
+        let (mut slots, tombstone, mut extra_fields) = decode_inline_slots(
+            self,
+            schema.fields.len(),
+            |name| field_indices.get(name).copied(),
+            &mut |pid| peers.resolve_peer(pid),
+        )?;
+        for name in changed_fields {
+            let Some(&idx) = field_indices.get(name) else {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "field '{name}' is not in Collection '{}' schema",
+                    schema.name
+                ))
+                .into());
+            };
+            let existing_extra = extra_fields.get(name).map(|fw| fw.stamp);
+            let existing_slot = slots[idx].map(|fs| fs.stamp);
+            if existing_slot
+                .into_iter()
+                .chain(existing_extra)
+                .max()
+                .is_none_or(|prev| candidate.stamp > prev)
+            {
+                extra_fields.remove(name);
+                slots[idx] = Some(candidate);
+            }
+        }
+        let unknown_extra: Vec<(&String, &FieldWinner)> = extra_fields.iter().collect();
+        encode_inline_slots(&slots, tombstone, &unknown_extra, &mut |nid| {
+            peers.intern_peer(nid)
+        })
+    }
 }
 
-/// HLC-only CRDT stamp state for a live **Document** (domain values reside in the **Present Table**).
+/// Live **Document** CRDT stamp metadata (known-column domain values reside in the
+/// **Present Table**, while unknown future-schema fields are retained in [`Self::extra_fields`]).
 ///
 /// # Examples
 ///
@@ -232,7 +278,16 @@ pub struct DocStamps {
 }
 
 impl DocStamps {
-    /// Merges per-field LWW stamps for `field_names`, replacing any absent or older stamp.
+    /// Returns `true` iff a non-null `_loam_deltas` blob carries `FLAG_HAS_EXTRA_FIELDS`.
+    #[must_use]
+    pub(crate) fn deltas_has_extra_fields(deltas: &[u8]) -> bool {
+        deltas.len() >= 2
+            && deltas[0] == DELTAS_FORMAT_V1
+            && (deltas[1] & FLAG_HAS_EXTRA_FIELDS) != 0
+    }
+
+    /// Merges per-field LWW stamps for `field_names`, replacing any absent or older stamp across
+    /// both [`Self::fields`] and [`Self::extra_fields`].
     pub fn apply_field_stamps(
         &mut self,
         field_names: impl IntoIterator<Item = String>,
@@ -241,11 +296,15 @@ impl DocStamps {
     ) -> bool {
         let mut changed = false;
         for name in field_names {
-            let replace = match self.fields.get(&name) {
-                None => true,
-                Some(existing) => incoming > existing.stamp,
-            };
-            if replace {
+            let existing_stamp = self
+                .fields
+                .get(&name)
+                .map(|fs| fs.stamp)
+                .into_iter()
+                .chain(self.extra_fields.get(&name).map(|fw| fw.stamp))
+                .max();
+            if existing_stamp.is_none_or(|prev| incoming > prev) {
+                self.extra_fields.remove(&name);
                 self.fields.insert(
                     name,
                     FieldStamp {
@@ -259,292 +318,197 @@ impl DocStamps {
         changed
     }
 
+    /// Promotes any [`Self::extra_fields`] entries whose field names are now declared in `schema`
+    /// into [`Self::fields`] (arbitrating by [`LwwStamp`]), returning the winning field [`Value`]s
+    /// for each promoted column.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{FieldType, Hlc, LwwStamp, NodeId, Value};
+    /// use loam_db::doc_state::FieldWinner;
+    /// use loam_db::{CollectionSchema, DocStamps, FieldDef};
+    ///
+    /// let schema_v2 = CollectionSchema::new("items")
+    ///     .field(FieldDef::new("title", FieldType::Text, false))
+    ///     .field(FieldDef::new("tag", FieldType::Text, true));
+    ///
+    /// let stamp = LwwStamp::new(Hlc::new(200, 0), NodeId([2u8; 32]));
+    /// let mut stamps = DocStamps::default();
+    /// stamps.extra_fields.insert(
+    ///     "tag".to_owned(),
+    ///     FieldWinner {
+    ///         stamp,
+    ///         value: Value::Text("urgent".to_owned()),
+    ///         is_stable: false,
+    ///     },
+    /// );
+    ///
+    /// let promoted = stamps.promote_known_fields(&schema_v2);
+    /// assert_eq!(promoted.get("tag"), Some(&Value::Text("urgent".to_owned())));
+    /// assert!(stamps.extra_fields.is_empty());
+    /// assert!(stamps.fields.contains_key("tag"));
+    /// ```
+    pub fn promote_known_fields(&mut self, schema: &CollectionSchema) -> BTreeMap<String, Value> {
+        let promoted_names: Vec<String> = self
+            .extra_fields
+            .keys()
+            .filter(|name| schema.find_field(name).is_some())
+            .cloned()
+            .collect();
+        let mut promoted_values = BTreeMap::new();
+        for name in promoted_names {
+            if let Some(winner) = self.extra_fields.remove(&name) {
+                let fs = winner.field_stamp();
+                if upsert_lww_map(
+                    &mut self.fields,
+                    name.clone(),
+                    fs.stamp,
+                    |existing| existing.stamp,
+                    || fs,
+                ) {
+                    promoted_values.insert(name, winner.value);
+                }
+            }
+        }
+        promoted_values
+    }
+
     /// Computes live [`DocMetaSummary`] (`updated_hlc`, `updated_by`, `is_stable`).
     #[must_use]
     pub fn summary(&self) -> DocMetaSummary {
-        let max_field = self
-            .fields
-            .values()
-            .map(|w| w.stamp)
-            .chain(self.extra_fields.values().map(|w| w.stamp))
-            .max();
-        let all_fields_stable = self.fields.values().all(|w| w.is_stable)
-            && self.extra_fields.values().all(|w| w.is_stable);
-        let has_any =
-            !self.fields.is_empty() || !self.extra_fields.is_empty() || self.tombstone.is_some();
+        let mut effective_fields: BTreeMap<&str, FieldStamp> = BTreeMap::new();
+        for (name, &fs) in &self.fields {
+            effective_fields.insert(name.as_str(), fs);
+        }
+        for (name, fw) in &self.extra_fields {
+            let fs = fw.field_stamp();
+            effective_fields
+                .entry(name.as_str())
+                .and_modify(|existing| {
+                    if fs.stamp > existing.stamp {
+                        *existing = fs;
+                    }
+                })
+                .or_insert(fs);
+        }
+        let max_field = effective_fields.values().map(|w| w.stamp).max();
+        let all_fields_stable = effective_fields.values().all(|w| w.is_stable);
+        let has_any = !effective_fields.is_empty() || self.tombstone.is_some();
         summarize_stamps(max_field, self.tombstone, all_fields_stable, has_any, true)
     }
 
     /// Encodes live stamps into compact [`InlineMetaRow`] columns for `schema`.
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{CoreError, FieldType, Hlc, LwwStamp, NodeId};
+    /// use loam_db::{CollectionSchema, DocStamps, FieldDef, PeerId};
+    ///
+    /// let schema = CollectionSchema::new("items")
+    ///     .field(FieldDef::new("title", FieldType::Text, false));
+    /// let mut stamps = DocStamps::default();
+    /// stamps.apply_field_stamps(
+    ///     ["title".to_owned()],
+    ///     LwwStamp::new(Hlc::new(100, 0), NodeId([1u8; 32])),
+    ///     false,
+    /// );
+    /// let row = stamps
+    ///     .to_inline_meta(&schema, &mut |_| Ok::<_, CoreError>(PeerId(1)))
+    ///     .unwrap();
+    /// assert!(row.deltas.is_none());
+    /// ```
+    ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidEncoding`] if the document has no winning field stamps, peer
-    /// interning fails, or any timestamp invariant is violated.
-    pub fn to_inline_meta(
+    /// Returns `E` (converting [`CoreError::InvalidEncoding`] via [`From`]) if the document has no
+    /// winning field stamps, peer interning fails, or any timestamp invariant is violated.
+    pub fn to_inline_meta<E>(
         &self,
         schema: &CollectionSchema,
-        intern_peer: &mut impl FnMut(NodeId) -> Result<i64, CoreError>,
-    ) -> Result<InlineMetaRow, CoreError> {
-        if self.fields.is_empty() && self.extra_fields.is_empty() {
-            return Err(CoreError::InvalidEncoding(
-                "cannot encode empty DocStamps without winning field stamps".to_string(),
-            ));
-        }
-        let summary = self.summary();
-        let base_stamp = LwwStamp::new(summary.updated_hlc, summary.updated_by);
-        let base_peer_id = intern_peer(base_stamp.node_id)?;
-
+        intern_peer: &mut impl FnMut(NodeId) -> Result<PeerId, E>,
+    ) -> Result<InlineMetaRow, E>
+    where
+        E: From<CoreError>,
+    {
         // Map schema field names -> append-only column indices.
         let mut index_by_name: HashMap<&str, usize> = HashMap::with_capacity(schema.fields.len());
         for (idx, field_def) in schema.fields.iter().enumerate() {
             index_by_name.insert(field_def.name.as_str(), idx);
         }
 
-        // Validate schema membership, determine `base_field_count`, and identify `base_is_stable`.
-        let mut base_field_count = 0usize;
-        let mut base_is_stable_opt: Option<bool> = None;
-        for (name, fs) in &self.fields {
+        // Resolve effective per-schema-field stamps (folding any promoted `extra_fields` entries
+        // whose column is now in `schema`) and partition remaining unknown fields.
+        let mut schema_stamps: Vec<Option<FieldStamp>> = vec![None; schema.fields.len()];
+        for (name, &fs) in &self.fields {
             let Some(&idx) = index_by_name.get(name.as_str()) else {
                 return Err(CoreError::InvalidEncoding(format!(
                     "DocStamps field '{name}' is not in Collection '{}' schema (store unknown fields in extra_fields)",
                     schema.name
-                )));
+                ))
+                .into());
             };
-            base_field_count = base_field_count.max(idx + 1);
-            if fs.stamp == base_stamp {
-                base_is_stable_opt = Some(fs.is_stable);
-            }
+            merge_stamp_slot(&mut schema_stamps[idx], fs);
         }
-        if base_is_stable_opt.is_none() {
-            for fw in self.extra_fields.values() {
-                if fw.stamp == base_stamp {
-                    base_is_stable_opt = Some(fw.is_stable);
-                    break;
-                }
-            }
-        }
-        let base_is_stable = base_is_stable_opt.unwrap_or(summary.is_stable);
-
-        // Collect stamp-grouped overrides and unstamped holes within `0..base_field_count`.
-        let base_fs = FieldStamp {
-            stamp: base_stamp,
-            is_stable: base_is_stable,
-        };
-        let mut groups: BTreeMap<FieldStamp, Vec<usize>> = BTreeMap::new();
-        let mut unstamped_indices: Vec<usize> = Vec::new();
-        for (idx, field_def) in schema.fields.iter().take(base_field_count).enumerate() {
-            match self.fields.get(&field_def.name) {
-                None => unstamped_indices.push(idx),
-                Some(&fs) => {
-                    if fs != base_fs {
-                        groups.entry(fs).or_default().push(idx);
-                    }
-                }
+        let mut unknown_extra: Vec<(&String, &FieldWinner)> = Vec::new();
+        for (name, fw) in &self.extra_fields {
+            if let Some(&idx) = index_by_name.get(name.as_str()) {
+                merge_stamp_slot(&mut schema_stamps[idx], fw.field_stamp());
+            } else {
+                unknown_extra.push((name, fw));
             }
         }
 
-        let flags = InlineMetaRow::pack_flags(base_field_count, summary.is_stable)?;
-
-        // Fast path: 0 bytes in `_loam_deltas` whenever `0..base_field_count` share the base stamp.
-        if groups.is_empty()
-            && unstamped_indices.is_empty()
-            && self.tombstone.is_none()
-            && self.extra_fields.is_empty()
-            && base_is_stable == summary.is_stable
-        {
-            return Ok(InlineMetaRow {
-                base_hlc: base_stamp.hlc_ts,
-                base_peer_id,
-                flags,
-                deltas: None,
-            });
-        }
-
-        let mut buf = Vec::new();
-        buf.push(DELTAS_FORMAT_V1);
-
-        let mut header_flags = 0u8;
-        if base_is_stable {
-            header_flags |= FLAG_BASE_IS_STABLE;
-        }
-        if !unstamped_indices.is_empty() {
-            header_flags |= FLAG_HAS_UNSTAMPED;
-        }
-        if self.tombstone.is_some() {
-            header_flags |= FLAG_HAS_TOMBSTONE;
-        }
-        if !self.extra_fields.is_empty() {
-            header_flags |= FLAG_HAS_EXTRA_FIELDS;
-        }
-        buf.push(header_flags);
-
-        put_varint(&mut buf, groups.len() as u64);
-        for (group_stamp, indices) in groups {
-            encode_delta_stamp(
-                &mut buf,
-                base_stamp.hlc_ts,
-                group_stamp,
-                "field",
-                intern_peer,
-            )?;
-            encode_bitset(&mut buf, &indices);
-        }
-
-        if !unstamped_indices.is_empty() {
-            encode_bitset(&mut buf, &unstamped_indices);
-        }
-
-        if let Some(tomb) = self.tombstone {
-            encode_delta_stamp(
-                &mut buf,
-                base_stamp.hlc_ts,
-                FieldStamp::from(tomb),
-                "tombstone",
-                intern_peer,
-            )?;
-        }
-
-        if !self.extra_fields.is_empty() {
-            put_varint(&mut buf, self.extra_fields.len() as u64);
-            for (name, winner) in &self.extra_fields {
-                put_str(&mut buf, name)?;
-                encode_delta_stamp(
-                    &mut buf,
-                    base_stamp.hlc_ts,
-                    winner.field_stamp(),
-                    "extra field",
-                    intern_peer,
-                )?;
-                encode_value(&mut buf, &winner.value)?;
-            }
-        }
-
-        Ok(InlineMetaRow {
-            base_hlc: base_stamp.hlc_ts,
-            base_peer_id,
-            flags,
-            deltas: Some(buf),
-        })
+        encode_inline_slots(&schema_stamps, self.tombstone, &unknown_extra, intern_peer)
     }
 
     /// Decodes an [`InlineMetaRow`] back into [`DocStamps`] under `schema`.
     ///
     /// Columns in `schema` with index `>= base_field_count` (added later via additive schema
-    /// evolution) remain unstamped (`None`).
+    /// evolution) remain unstamped (`None`), while any `_loam_deltas` `extra_fields` entries whose
+    /// field names are now declared in `schema` are automatically promoted into [`Self::fields`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{CoreError, FieldType, Hlc, NodeId};
+    /// use loam_db::{CollectionSchema, DocStamps, FieldDef, InlineMetaRow, PeerId};
+    ///
+    /// let schema = CollectionSchema::new("items")
+    ///     .field(FieldDef::new("title", FieldType::Text, false));
+    /// let row = InlineMetaRow::fresh_live(Hlc::new(100, 0), PeerId(1), 1, false).unwrap();
+    /// let stamps = DocStamps::from_inline_meta(&row, &schema, &mut |_| {
+    ///     Ok::<_, CoreError>(NodeId([1u8; 32]))
+    /// })
+    /// .unwrap();
+    /// assert_eq!(stamps.summary().updated_hlc, Hlc::new(100, 0));
+    /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidEncoding`] if `_loam_flags`, `_loam_deltas`, or any interned
-    /// peer ID is malformed.
-    pub fn from_inline_meta(
+    /// Returns `E` (converting [`CoreError::InvalidEncoding`] via [`From`]) if `_loam_flags`,
+    /// `_loam_deltas`, or any interned peer ID is malformed.
+    pub fn from_inline_meta<E>(
         row: &InlineMetaRow,
         schema: &CollectionSchema,
-        resolve_peer: &mut impl FnMut(i64) -> Result<NodeId, CoreError>,
-    ) -> Result<Self, CoreError> {
-        let (base_field_count, doc_is_stable) = InlineMetaRow::unpack_flags(row.flags)?;
-        if base_field_count > schema.fields.len() {
-            return Err(CoreError::InvalidEncoding(format!(
-                "base_field_count ({base_field_count}) exceeds schema field count ({})",
-                schema.fields.len()
-            )));
-        }
-        let base_node = resolve_peer(row.base_peer_id)?;
-        let base_stamp = LwwStamp::new(row.base_hlc, base_node);
-
-        let Some(delta_bytes) = row.deltas.as_deref() else {
-            let mut fields = BTreeMap::new();
-            for field_def in schema.fields.iter().take(base_field_count) {
-                fields.insert(
-                    field_def.name.clone(),
-                    FieldStamp {
-                        stamp: base_stamp,
-                        is_stable: doc_is_stable,
-                    },
-                );
-            }
-            return Ok(Self {
-                fields,
-                tombstone: None,
-                extra_fields: BTreeMap::new(),
-            });
-        };
-
-        let mut reader = BinaryReader::new(delta_bytes);
-        let version = reader.read_u8()?;
-        if version != DELTAS_FORMAT_V1 {
-            return Err(CoreError::InvalidEncoding(format!(
-                "unsupported _loam_deltas version {version}"
-            )));
-        }
-        let header_flags = reader.read_u8()?;
-        if (header_flags & !FLAG_KNOWN_MASK) != 0 {
-            return Err(CoreError::InvalidEncoding(format!(
-                "unknown _loam_deltas flags 0x{header_flags:02x}"
-            )));
-        }
-        let base_is_stable = (header_flags & FLAG_BASE_IS_STABLE) != 0;
-
-        let mut per_idx: Vec<Option<FieldStamp>> = vec![
-            Some(FieldStamp {
-                stamp: base_stamp,
-                is_stable: base_is_stable,
-            });
-            base_field_count
-        ];
-
-        let group_count = usize::try_from(read_varint(&mut reader)?).map_err(|_| {
-            CoreError::InvalidEncoding("delta group_count exceeds usize::MAX".to_string())
-        })?;
-        for _ in 0..group_count {
-            let group_stamp = decode_delta_stamp(&mut reader, row.base_hlc, "field", resolve_peer)?;
-            let indices = decode_bitset(&mut reader, base_field_count)?;
-            for idx in indices {
-                per_idx[idx] = Some(group_stamp);
-            }
-        }
-
-        if (header_flags & FLAG_HAS_UNSTAMPED) != 0 {
-            let unstamped = decode_bitset(&mut reader, base_field_count)?;
-            for idx in unstamped {
-                per_idx[idx] = None;
-            }
-        }
-
-        let tombstone = if (header_flags & FLAG_HAS_TOMBSTONE) != 0 {
-            let fs = decode_delta_stamp(&mut reader, row.base_hlc, "tombstone", resolve_peer)?;
-            Some(TombstoneWinner::from(fs))
-        } else {
-            None
-        };
-
-        let mut extra_fields = BTreeMap::new();
-        if (header_flags & FLAG_HAS_EXTRA_FIELDS) != 0 {
-            let extra_count = usize::try_from(read_varint(&mut reader)?).map_err(|_| {
-                CoreError::InvalidEncoding("extra_fields count exceeds usize::MAX".to_string())
-            })?;
-            for _ in 0..extra_count {
-                let name = reader.read_str()?;
-                let fs =
-                    decode_delta_stamp(&mut reader, row.base_hlc, "extra field", resolve_peer)?;
-                let value = decode_value(&mut reader)?;
-                extra_fields.insert(name, FieldWinner::from_stamp(fs, value));
-            }
-        }
-
-        if !reader.is_empty() {
-            return Err(CoreError::InvalidEncoding(
-                "trailing bytes in _loam_deltas".to_string(),
-            ));
-        }
-
+        resolve_peer: &mut impl FnMut(PeerId) -> Result<NodeId, E>,
+    ) -> Result<Self, E>
+    where
+        E: From<CoreError>,
+    {
+        let (slots, tombstone, extra_fields) = decode_inline_slots(
+            row,
+            schema.fields.len(),
+            |name| schema.fields.iter().position(|f| f.name == name),
+            resolve_peer,
+        )?;
         let mut fields = BTreeMap::new();
-        for (idx, maybe_stamp) in per_idx.into_iter().enumerate() {
+        for (idx, maybe_stamp) in slots.into_iter().enumerate() {
             if let Some(fs) = maybe_stamp {
                 fields.insert(schema.fields[idx].name.clone(), fs);
             }
         }
-
         Ok(Self {
             fields,
             tombstone,
@@ -567,6 +531,25 @@ impl DocState {
     /// Constructs a full [`DocState`] from a live **Document**'s inline [`DocStamps`] and
     /// **Present Table** field values (e.g., when moving a deleted **Document** into
     /// `_loam_dormant_state`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use loam_core::{Hlc, LwwStamp, NodeId, Value};
+    /// use loam_db::doc_state::DocState;
+    /// use loam_db::DocStamps;
+    ///
+    /// let mut stamps = DocStamps::default();
+    /// stamps.apply_field_stamps(
+    ///     ["title".to_owned()],
+    ///     LwwStamp::new(Hlc::new(100, 0), NodeId([1u8; 32])),
+    ///     false,
+    /// );
+    /// let values = BTreeMap::from([("title".to_owned(), Value::Text("hello".to_owned()))]);
+    /// let state = DocState::from_live_stamps_and_values(&stamps, &values);
+    /// assert_eq!(state.fields["title"].value, Value::Text("hello".to_owned()));
+    /// ```
     #[must_use]
     pub fn from_live_stamps_and_values(
         stamps: &DocStamps,
@@ -579,7 +562,13 @@ impl DocState {
             }
         }
         for (name, fw) in &stamps.extra_fields {
-            fields.entry(name.clone()).or_insert_with(|| fw.clone());
+            upsert_lww_map(
+                &mut fields,
+                name.clone(),
+                fw.stamp,
+                |existing| existing.stamp,
+                || fw.clone(),
+            );
         }
         Self {
             fields,
@@ -587,8 +576,32 @@ impl DocState {
         }
     }
 
-    /// Extracts HLC-only [`DocStamps`] for projecting a live [`DocState`] into a **Present Table**,
+    /// Extracts live [`DocStamps`] for projecting a [`DocState`] into a **Present Table**,
     /// placing fields unknown to `schema` into [`DocStamps::extra_fields`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use loam_core::{FieldType, Hlc, LwwStamp, NodeId, Value};
+    /// use loam_db::doc_state::DocState;
+    /// use loam_db::{CollectionSchema, FieldDef};
+    ///
+    /// let schema = CollectionSchema::new("items")
+    ///     .field(FieldDef::new("title", FieldType::Text, false));
+    /// let mut state = DocState::default();
+    /// state.apply_upsert(
+    ///     &BTreeMap::from([
+    ///         ("title".to_owned(), Value::Text("hi".to_owned())),
+    ///         ("future_col".to_owned(), Value::Integer(7)),
+    ///     ]),
+    ///     LwwStamp::new(Hlc::new(100, 0), NodeId([1u8; 32])),
+    ///     false,
+    /// );
+    /// let live = state.to_live_stamps(&schema);
+    /// assert!(live.fields.contains_key("title"));
+    /// assert!(live.extra_fields.contains_key("future_col"));
+    /// ```
     #[must_use]
     pub fn to_live_stamps(&self, schema: &CollectionSchema) -> DocStamps {
         let mut fields = BTreeMap::new();
@@ -616,19 +629,17 @@ impl DocState {
     ) -> bool {
         let mut changed = false;
         for (field_name, val) in incoming_fields {
-            let replace = match self.fields.get(field_name) {
-                None => true,
-                Some(existing) => incoming > existing.stamp,
-            };
-            if replace {
-                self.fields.insert(
-                    field_name.clone(),
-                    FieldWinner {
-                        stamp: incoming,
-                        value: val.clone(),
-                        is_stable,
-                    },
-                );
+            if upsert_lww_map(
+                &mut self.fields,
+                field_name.clone(),
+                incoming,
+                |existing| existing.stamp,
+                || FieldWinner {
+                    stamp: incoming,
+                    value: val.clone(),
+                    is_stable,
+                },
+            ) {
                 changed = true;
             }
         }
@@ -637,26 +648,13 @@ impl DocState {
 
     /// Merges a **Document** deletion tombstone using [`LwwStamp`] arbitration.
     pub fn apply_delete(&mut self, incoming: LwwStamp, is_stable: bool) -> bool {
-        match &mut self.tombstone {
-            None => {
-                self.tombstone = Some(TombstoneWinner {
-                    stamp: incoming,
-                    is_stable,
-                });
-                true
-            }
-            Some(existing) => {
-                if incoming > existing.stamp {
-                    *existing = TombstoneWinner {
-                        stamp: incoming,
-                        is_stable,
-                    };
-                    true
-                } else {
-                    false
-                }
-            }
-        }
+        merge_stamp_slot(
+            &mut self.tombstone,
+            FieldStamp {
+                stamp: incoming,
+                is_stable,
+            },
+        )
     }
 
     /// Evaluates liveness, max stamp, and all-field stability for `schema`.
@@ -747,6 +745,292 @@ impl DocState {
     }
 }
 
+type DecodedInlineSlots = (
+    Vec<Option<FieldStamp>>,
+    Option<TombstoneWinner>,
+    BTreeMap<String, FieldWinner>,
+);
+
+fn decode_inline_slots<E>(
+    row: &InlineMetaRow,
+    schema_len: usize,
+    find_schema_idx: impl Fn(&str) -> Option<usize>,
+    resolve_peer: &mut impl FnMut(PeerId) -> Result<NodeId, E>,
+) -> Result<DecodedInlineSlots, E>
+where
+    E: From<CoreError>,
+{
+    let (base_field_count, doc_is_stable) = InlineMetaRow::unpack_flags(row.flags)?;
+    if base_field_count > schema_len {
+        return Err(CoreError::InvalidEncoding(format!(
+            "base_field_count ({base_field_count}) exceeds schema field count ({schema_len})"
+        ))
+        .into());
+    }
+    let base_node = resolve_peer(row.base_peer_id)?;
+    let base_stamp = LwwStamp::new(row.base_hlc, base_node);
+
+    let mut slots: Vec<Option<FieldStamp>> = vec![None; schema_len];
+
+    let Some(delta_bytes) = row.deltas.as_deref() else {
+        let fs = FieldStamp {
+            stamp: base_stamp,
+            is_stable: doc_is_stable,
+        };
+        for slot in slots.iter_mut().take(base_field_count) {
+            *slot = Some(fs);
+        }
+        return Ok((slots, None, BTreeMap::new()));
+    };
+
+    let mut reader = BinaryReader::new(delta_bytes);
+    let version = reader.read_u8()?;
+    if version != DELTAS_FORMAT_V1 {
+        return Err(CoreError::InvalidEncoding(format!(
+            "unsupported _loam_deltas version {version}"
+        ))
+        .into());
+    }
+    let header_flags = reader.read_u8()?;
+    if (header_flags & !FLAG_KNOWN_MASK) != 0 {
+        return Err(CoreError::InvalidEncoding(format!(
+            "unknown _loam_deltas flags 0x{header_flags:02x}"
+        ))
+        .into());
+    }
+    let base_is_stable = (header_flags & FLAG_BASE_IS_STABLE) != 0;
+    let base_fs = FieldStamp {
+        stamp: base_stamp,
+        is_stable: base_is_stable,
+    };
+    for slot in slots.iter_mut().take(base_field_count) {
+        *slot = Some(base_fs);
+    }
+
+    let group_count = usize::try_from(read_varint(&mut reader)?).map_err(|_| {
+        CoreError::InvalidEncoding("delta group_count exceeds usize::MAX".to_string())
+    })?;
+    for _ in 0..group_count {
+        let group_stamp = decode_delta_stamp(&mut reader, row.base_hlc, "field", resolve_peer)?;
+        let indices = decode_bitset(&mut reader, base_field_count)?;
+        for idx in indices {
+            slots[idx] = Some(group_stamp);
+        }
+    }
+
+    if (header_flags & FLAG_HAS_UNSTAMPED) != 0 {
+        let unstamped = decode_bitset(&mut reader, base_field_count)?;
+        for idx in unstamped {
+            slots[idx] = None;
+        }
+    }
+
+    let tombstone = if (header_flags & FLAG_HAS_TOMBSTONE) != 0 {
+        Some(decode_delta_stamp(
+            &mut reader,
+            row.base_hlc,
+            "tombstone",
+            resolve_peer,
+        )?)
+    } else {
+        None
+    };
+
+    let mut extra_fields = BTreeMap::new();
+    if (header_flags & FLAG_HAS_EXTRA_FIELDS) != 0 {
+        let extra_count = usize::try_from(read_varint(&mut reader)?).map_err(|_| {
+            CoreError::InvalidEncoding("extra_fields count exceeds usize::MAX".to_string())
+        })?;
+        for _ in 0..extra_count {
+            let name = reader.read_str()?;
+            let fs = decode_delta_stamp(&mut reader, row.base_hlc, "extra field", resolve_peer)?;
+            let value = decode_value(&mut reader)?;
+            if let Some(idx) = find_schema_idx(&name) {
+                merge_stamp_slot(&mut slots[idx], fs);
+            } else {
+                extra_fields.insert(name, FieldWinner::from_stamp(fs, value));
+            }
+        }
+    }
+
+    if !reader.is_empty() {
+        return Err(
+            CoreError::InvalidEncoding("trailing bytes in _loam_deltas".to_string()).into(),
+        );
+    }
+
+    Ok((slots, tombstone, extra_fields))
+}
+
+fn encode_inline_slots<E>(
+    schema_stamps: &[Option<FieldStamp>],
+    tombstone: Option<TombstoneWinner>,
+    unknown_extra: &[(&String, &FieldWinner)],
+    intern_peer: &mut impl FnMut(NodeId) -> Result<PeerId, E>,
+) -> Result<InlineMetaRow, E>
+where
+    E: From<CoreError>,
+{
+    let max_field = schema_stamps
+        .iter()
+        .flatten()
+        .map(|fs| fs.stamp)
+        .chain(unknown_extra.iter().map(|(_, fw)| fw.stamp))
+        .max();
+    if max_field.is_none() {
+        return Err(CoreError::InvalidEncoding(
+            "cannot encode empty DocStamps without winning field stamps".to_string(),
+        )
+        .into());
+    }
+    let all_fields_stable = schema_stamps.iter().flatten().all(|fs| fs.is_stable)
+        && unknown_extra.iter().all(|(_, fw)| fw.is_stable);
+    let summary = summarize_stamps(max_field, tombstone, all_fields_stable, true, true);
+    let base_stamp = LwwStamp::new(summary.updated_hlc, summary.updated_by);
+    let base_peer_id = intern_peer(base_stamp.node_id)?;
+
+    let mut base_field_count = 0usize;
+    let mut base_is_stable_opt: Option<bool> = None;
+    for (idx, maybe_fs) in schema_stamps.iter().enumerate() {
+        if let Some(fs) = maybe_fs {
+            base_field_count = idx + 1;
+            if fs.stamp == base_stamp {
+                base_is_stable_opt = Some(fs.is_stable);
+            }
+        }
+    }
+    if base_is_stable_opt.is_none() {
+        for (_, fw) in unknown_extra {
+            if fw.stamp == base_stamp {
+                base_is_stable_opt = Some(fw.is_stable);
+                break;
+            }
+        }
+    }
+    let base_is_stable = base_is_stable_opt.unwrap_or(summary.is_stable);
+
+    let base_fs = FieldStamp {
+        stamp: base_stamp,
+        is_stable: base_is_stable,
+    };
+    let mut groups: BTreeMap<FieldStamp, Vec<usize>> = BTreeMap::new();
+    let mut unstamped_indices: Vec<usize> = Vec::new();
+    for (idx, maybe_fs) in schema_stamps.iter().take(base_field_count).enumerate() {
+        match maybe_fs {
+            None => unstamped_indices.push(idx),
+            Some(fs) => {
+                if *fs != base_fs {
+                    groups.entry(*fs).or_default().push(idx);
+                }
+            }
+        }
+    }
+
+    let flags = InlineMetaRow::pack_flags(base_field_count, summary.is_stable)?;
+
+    if groups.is_empty()
+        && unstamped_indices.is_empty()
+        && tombstone.is_none()
+        && unknown_extra.is_empty()
+        && base_is_stable == summary.is_stable
+    {
+        return Ok(InlineMetaRow {
+            base_hlc: base_stamp.hlc_ts,
+            base_peer_id,
+            flags,
+            deltas: None,
+        });
+    }
+
+    let mut buf = Vec::new();
+    buf.push(DELTAS_FORMAT_V1);
+
+    let mut header_flags = 0u8;
+    if base_is_stable {
+        header_flags |= FLAG_BASE_IS_STABLE;
+    }
+    if !unstamped_indices.is_empty() {
+        header_flags |= FLAG_HAS_UNSTAMPED;
+    }
+    if tombstone.is_some() {
+        header_flags |= FLAG_HAS_TOMBSTONE;
+    }
+    if !unknown_extra.is_empty() {
+        header_flags |= FLAG_HAS_EXTRA_FIELDS;
+    }
+    buf.push(header_flags);
+
+    put_varint(&mut buf, groups.len() as u64);
+    for (group_stamp, indices) in groups {
+        encode_delta_stamp(
+            &mut buf,
+            base_stamp.hlc_ts,
+            group_stamp,
+            "field",
+            intern_peer,
+        )?;
+        encode_bitset(&mut buf, &indices);
+    }
+
+    if !unstamped_indices.is_empty() {
+        encode_bitset(&mut buf, &unstamped_indices);
+    }
+
+    if let Some(tomb) = tombstone {
+        encode_delta_stamp(&mut buf, base_stamp.hlc_ts, tomb, "tombstone", intern_peer)?;
+    }
+
+    if !unknown_extra.is_empty() {
+        put_varint(&mut buf, unknown_extra.len() as u64);
+        for (name, winner) in unknown_extra {
+            put_str(&mut buf, name)?;
+            encode_delta_stamp(
+                &mut buf,
+                base_stamp.hlc_ts,
+                winner.field_stamp(),
+                "extra field",
+                intern_peer,
+            )?;
+            encode_value(&mut buf, &winner.value)?;
+        }
+    }
+
+    Ok(InlineMetaRow {
+        base_hlc: base_stamp.hlc_ts,
+        base_peer_id,
+        flags,
+        deltas: Some(buf),
+    })
+}
+
+fn merge_stamp_slot(slot: &mut Option<FieldStamp>, candidate: FieldStamp) -> bool {
+    if slot.is_none_or(|existing| candidate.stamp > existing.stamp) {
+        *slot = Some(candidate);
+        true
+    } else {
+        false
+    }
+}
+
+fn upsert_lww_map<V>(
+    map: &mut BTreeMap<String, V>,
+    key: String,
+    incoming: LwwStamp,
+    stamp_of: impl FnOnce(&V) -> LwwStamp,
+    make_val: impl FnOnce() -> V,
+) -> bool {
+    if map
+        .get(&key)
+        .map(stamp_of)
+        .is_none_or(|prev| incoming > prev)
+    {
+        map.insert(key, make_val());
+        true
+    } else {
+        false
+    }
+}
+
 fn summarize_stamps(
     max_field: Option<LwwStamp>,
     tombstone: Option<TombstoneWinner>,
@@ -772,13 +1056,16 @@ fn summarize_stamps(
     }
 }
 
-fn encode_delta_stamp(
+fn encode_delta_stamp<E>(
     buf: &mut Vec<u8>,
     base_hlc: Hlc,
     fs: FieldStamp,
     label: &str,
-    intern_peer: &mut impl FnMut(NodeId) -> Result<i64, CoreError>,
-) -> Result<(), CoreError> {
+    intern_peer: &mut impl FnMut(NodeId) -> Result<PeerId, E>,
+) -> Result<(), E>
+where
+    E: From<CoreError>,
+{
     let delta_ms = base_hlc
         .physical_ms()
         .checked_sub(fs.stamp.hlc_ts.physical_ms())
@@ -786,8 +1073,9 @@ fn encode_delta_stamp(
             CoreError::InvalidEncoding(format!("{label} HLC physical_ms exceeds base_hlc"))
         })?;
     let peer_id = intern_peer(fs.stamp.node_id)?;
-    let peer_u64 = u64::try_from(peer_id)
-        .map_err(|_| CoreError::InvalidEncoding(format!("negative {label} peer_id {peer_id}")))?;
+    let peer_u64 = u64::try_from(peer_id.0).map_err(|_| {
+        CoreError::InvalidEncoding(format!("negative {label} peer_id {}", peer_id.0))
+    })?;
     put_varint(buf, delta_ms);
     put_varint(buf, u64::from(fs.stamp.hlc_ts.counter()));
     put_varint(buf, peer_u64);
@@ -795,19 +1083,24 @@ fn encode_delta_stamp(
     Ok(())
 }
 
-fn decode_delta_stamp(
+fn decode_delta_stamp<E>(
     reader: &mut BinaryReader<'_>,
     base_hlc: Hlc,
     label: &str,
-    resolve_peer: &mut impl FnMut(i64) -> Result<NodeId, CoreError>,
-) -> Result<FieldStamp, CoreError> {
+    resolve_peer: &mut impl FnMut(PeerId) -> Result<NodeId, E>,
+) -> Result<FieldStamp, E>
+where
+    E: From<CoreError>,
+{
     let delta_ms = read_varint(reader)?;
     let counter_u64 = read_varint(reader)?;
     let counter = u16::try_from(counter_u64).map_err(|_| {
         CoreError::InvalidEncoding(format!("{label} HLC counter out of range: {counter_u64}"))
     })?;
-    let peer_id = i64::try_from(read_varint(reader)?)
-        .map_err(|_| CoreError::InvalidEncoding(format!("{label} peer_id exceeds i64::MAX")))?;
+    let peer_id =
+        PeerId(i64::try_from(read_varint(reader)?).map_err(|_| {
+            CoreError::InvalidEncoding(format!("{label} peer_id exceeds i64::MAX"))
+        })?);
     let is_stable = read_bool_byte(reader)?;
     let phys_ms = base_hlc
         .physical_ms()

@@ -520,6 +520,13 @@ impl CollectionSchema {
         let name = reader.read_str()?;
         let replicated = reader.read_u8()? != 0;
         let field_count = reader.read_u32()? as usize;
+        // Every serialized FieldDef requires at least 6 bytes: 4B name len + 1B tag + 1B nullable.
+        if field_count
+            .checked_mul(6)
+            .is_none_or(|needed| needed > reader.remaining())
+        {
+            return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()).into());
+        }
         let mut fields = Vec::with_capacity(field_count);
         for _ in 0..field_count {
             let field_name = reader.read_str()?;
@@ -540,10 +547,23 @@ impl CollectionSchema {
             fields.push(FieldDef::new(field_name, field_type, nullable));
         }
         let idx_count = reader.read_u32()? as usize;
+        // Every serialized IndexDef requires at least 8 bytes: 4B name len + 4B field count.
+        if idx_count
+            .checked_mul(8)
+            .is_none_or(|needed| needed > reader.remaining())
+        {
+            return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()).into());
+        }
         let mut indexes = Vec::with_capacity(idx_count);
         for _ in 0..idx_count {
             let idx_name = reader.read_str()?;
             let f_len = reader.read_u32()? as usize;
+            if f_len
+                .checked_mul(4)
+                .is_none_or(|needed| needed > reader.remaining())
+            {
+                return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()).into());
+            }
             let mut idx_fields = Vec::with_capacity(f_len);
             for _ in 0..f_len {
                 idx_fields.push(reader.read_str()?);

@@ -67,6 +67,23 @@ impl<'a> BinaryReader<'a> {
         self.pos == self.data.len()
     }
 
+    /// Returns the number of unread bytes remaining in the slice.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::codec::BinaryReader;
+    ///
+    /// let mut r = BinaryReader::new(&[1, 2, 3]);
+    /// assert_eq!(r.remaining(), 3);
+    /// assert_eq!(r.read_u8().unwrap(), 1);
+    /// assert_eq!(r.remaining(), 2);
+    /// ```
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
     /// Reads exactly `len` bytes from the cursor.
     ///
     /// # Errors
@@ -233,6 +250,12 @@ pub fn encode_parents(parents: &[Cid]) -> Result<Vec<u8>, CoreError> {
 pub fn decode_parents(bytes: &[u8]) -> Result<Vec<Cid>, CoreError> {
     let mut reader = BinaryReader::new(bytes);
     let count = reader.read_u32()? as usize;
+    if count
+        .checked_mul(32)
+        .is_none_or(|needed| needed > reader.remaining())
+    {
+        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+    }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         out.push(Cid(reader.read_array::<32>()?));

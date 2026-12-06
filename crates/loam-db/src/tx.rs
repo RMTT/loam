@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use loam_core::{Clock, Value};
@@ -8,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 
 use crate::document::generate_uuid_v7;
 use crate::error::LoamError;
-use crate::hooks::{HookSavepointSnapshot, HookState};
+use crate::hooks::HookState;
 use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed};
 use crate::schema::{CollectionSchema, DOC_ID_COLUMN};
 
@@ -100,21 +101,20 @@ impl<'a> LoamTx<'a> {
     {
         let depth = self.savepoint_depth + 1;
         let sp_name = format!("_loam_sp_{depth}");
-        let snapshot = {
-            let guard = self
+        self.conn
+            .execute_batch(&format!("SAVEPOINT \"{sp_name}\";"))?;
+        {
+            let mut guard = self
                 .hook_state
                 .lock()
                 .map_err(|_| LoamError::Internal("hook_state poisoned".to_string()))?;
-            guard.snapshot_for_savepoint()
-        };
-        self.conn
-            .execute_batch(&format!("SAVEPOINT \"{sp_name}\";"))?;
+            guard.enter_savepoint();
+        }
 
         let sp_guard = SavepointGuard {
             conn: self.conn,
             hook_state: self.hook_state,
             sp_name: &sp_name,
-            snapshot: Some(snapshot),
         };
 
         let mut nested = LoamTx {
@@ -141,7 +141,7 @@ impl<'a> LoamTx<'a> {
     impl_inherent_write!();
 
     pub(crate) fn exec_sql(&mut self, sql: &str, params: impl Params) -> Result<usize, LoamError> {
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
         if stmt.column_count() > 0 {
             return Err(LoamError::InvalidQuery(
                 "sql_exec does not accept result-returning statements (e.g. SELECT or RETURNING); use sql_query for reads or omit RETURNING"
@@ -157,15 +157,11 @@ impl<'a> LoamTx<'a> {
         fields: &BTreeMap<String, Value>,
     ) -> Result<String, LoamError> {
         let target_id = generate_uuid_v7(self.clock.now_ms());
-        let prepared = self.prepare_doc_bindings(collection, &target_id, fields)?;
-        let sql = format!(
-            "INSERT INTO \"{}\" ({}) VALUES ({})",
-            prepared.schema.name,
-            prepared.col_names.join(", "),
-            prepared.placeholders.join(", "),
-        );
+        let (schema, param_refs) = self.prepare_doc_params(collection, &target_id, fields)?;
+        let sql = build_insert_sql(schema, false);
         self.run_statement(|conn| {
-            conn.execute(&sql, rusqlite::params_from_iter(prepared.param_refs))
+            let mut stmt = conn.prepare_cached(&sql)?;
+            stmt.execute(rusqlite::params_from_iter(param_refs))
         })?;
         Ok(target_id)
     }
@@ -181,33 +177,21 @@ impl<'a> LoamTx<'a> {
                 "put on '{collection}' requires a non-empty id; use create to generate a UUIDv7"
             )));
         }
-        let prepared = self.prepare_doc_bindings(collection, doc_id, fields)?;
-        let updates: Vec<String> = prepared
-            .schema
-            .fields
-            .iter()
-            .map(|f| format!("\"{name}\" = excluded.\"{name}\"", name = f.name))
-            .collect();
-        let sql = format!(
-            "INSERT INTO \"{}\" ({cols}) VALUES ({vals}) \
-             ON CONFLICT(\"{DOC_ID_COLUMN}\") DO UPDATE SET {updates}",
-            prepared.schema.name,
-            cols = prepared.col_names.join(", "),
-            vals = prepared.placeholders.join(", "),
-            updates = updates.join(", "),
-        );
+        let (schema, param_refs) = self.prepare_doc_params(collection, doc_id, fields)?;
+        let sql = build_insert_sql(schema, true);
         self.run_statement(|conn| {
-            conn.execute(&sql, rusqlite::params_from_iter(prepared.param_refs))
+            let mut stmt = conn.prepare_cached(&sql)?;
+            stmt.execute(rusqlite::params_from_iter(param_refs))
         })?;
         Ok(())
     }
 
-    fn prepare_doc_bindings<'s, 'b>(
+    fn prepare_doc_params<'s, 'b>(
         &'s self,
         collection: &str,
         doc_id: &'b str,
         fields: &'b BTreeMap<String, Value>,
-    ) -> Result<PreparedDocBindings<'s, 'b>, LoamError> {
+    ) -> Result<(&'s CollectionSchema, Vec<ToSqlOutput<'b>>), LoamError> {
         let schema = self.schemas.get(collection).ok_or_else(|| {
             LoamError::UnknownSchemaItem(format!("unknown Collection '{collection}'"))
         })?;
@@ -219,26 +203,15 @@ impl<'a> LoamTx<'a> {
             }
         }
 
-        let mut col_names = vec![format!("\"{DOC_ID_COLUMN}\"")];
-        let mut placeholders = vec!["?1".to_string()];
         let mut param_refs: Vec<ToSqlOutput<'b>> = Vec::with_capacity(1 + schema.fields.len());
         param_refs.push(ToSqlOutput::Borrowed(ValueRef::Text(doc_id.as_bytes())));
-
-        for (idx, field_def) in schema.fields.iter().enumerate() {
-            col_names.push(format!("\"{}\"", field_def.name));
-            placeholders.push(format!("?{}", idx + 2));
+        for field_def in &schema.fields {
             let val_ref = fields
                 .get(&field_def.name)
                 .map_or(ToSqlOutput::Borrowed(ValueRef::Null), value_to_ref);
             param_refs.push(val_ref);
         }
-
-        Ok(PreparedDocBindings {
-            schema,
-            col_names,
-            placeholders,
-            param_refs,
-        })
+        Ok((schema, param_refs))
     }
 
     pub(crate) fn patch_doc(
@@ -253,13 +226,14 @@ impl<'a> LoamTx<'a> {
         if fields.is_empty() {
             let exists_sql =
                 format!("SELECT 1 FROM \"{collection}\" WHERE \"{DOC_ID_COLUMN}\" = ?1 LIMIT 1");
-            let exists: Option<i64> = self
-                .conn
-                .query_row(&exists_sql, params![doc_id], |r| r.get(0))
-                .optional()?;
+            let mut stmt = self.conn.prepare_cached(&exists_sql)?;
+            let exists: Option<i64> = stmt.query_row(params![doc_id], |r| r.get(0)).optional()?;
             return Ok(exists.is_some());
         }
-        let mut assignments = Vec::with_capacity(fields.len());
+        let mut sql = String::with_capacity(64 + fields.len() * 20);
+        sql.push_str("UPDATE \"");
+        sql.push_str(&schema.name);
+        sql.push_str("\" SET ");
         let mut param_refs: Vec<ToSqlOutput<'_>> = Vec::with_capacity(1 + fields.len());
         param_refs.push(ToSqlOutput::Borrowed(ValueRef::Text(doc_id.as_bytes())));
         for (idx, (field_name, val)) in fields.iter().enumerate() {
@@ -268,26 +242,34 @@ impl<'a> LoamTx<'a> {
                     "unknown field '{collection}.{field_name}'"
                 )));
             }
-            assignments.push(format!("\"{field_name}\" = ?{}", idx + 2));
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let _ = write!(sql, "\"{field_name}\" = ?{}", idx + 2);
             param_refs.push(value_to_ref(val));
         }
-        let sql = format!(
-            "UPDATE \"{collection}\" SET {} WHERE \"{DOC_ID_COLUMN}\" = ?1",
-            assignments.join(", "),
-        );
-        let updated =
-            self.run_statement(|conn| conn.execute(&sql, rusqlite::params_from_iter(param_refs)))?;
+        let _ = write!(sql, " WHERE \"{DOC_ID_COLUMN}\" = ?1");
+        let updated = self.run_statement(|conn| {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            stmt.execute(rusqlite::params_from_iter(param_refs))
+        })?;
         Ok(updated > 0)
     }
 
     pub(crate) fn delete_doc(&mut self, collection: &str, doc_id: &str) -> Result<bool, LoamError> {
-        if !self.schemas.contains_key(collection) {
+        let Some(schema) = self.schemas.get(collection) else {
             return Err(LoamError::UnknownSchemaItem(format!(
                 "unknown Collection '{collection}'"
             )));
-        }
-        let sql = format!("DELETE FROM \"{collection}\" WHERE \"{DOC_ID_COLUMN}\" = ?1");
-        let deleted = self.run_statement(|conn| conn.execute(&sql, params![doc_id]))?;
+        };
+        let sql = format!(
+            "DELETE FROM \"{}\" WHERE \"{DOC_ID_COLUMN}\" = ?1",
+            schema.name
+        );
+        let deleted = self.run_statement(|conn| {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            stmt.execute(params![doc_id])
+        })?;
         Ok(deleted > 0)
     }
 }
@@ -296,7 +278,7 @@ impl sealed::ReaderSealed for LoamTx<'_> {
     fn read_ctx(&self) -> sealed::DocReadCtx<'_> {
         sealed::DocReadCtx {
             conn: self.conn,
-            schemas: self.schemas,
+            schemas: sealed::SchemaSource::Borrowed(self.schemas),
             query_only_depth: Some(self.query_only_depth),
         }
     }
@@ -319,26 +301,27 @@ struct SavepointGuard<'a> {
     conn: &'a Connection,
     hook_state: &'a Arc<Mutex<HookState>>,
     sp_name: &'a str,
-    snapshot: Option<HookSavepointSnapshot>,
 }
 
 impl SavepointGuard<'_> {
-    fn release(mut self) -> Result<(), LoamError> {
-        let conn = self.conn;
-        let sp_name = self.sp_name;
-        self.snapshot = None;
+    fn release(self) -> Result<(), LoamError> {
+        self.conn
+            .execute_batch(&format!("RELEASE SAVEPOINT \"{sp}\";", sp = self.sp_name))?;
+        let mut guard = self
+            .hook_state
+            .lock()
+            .map_err(|_| LoamError::Internal("hook_state poisoned".to_string()))?;
+        guard.release_savepoint();
+        drop(guard);
         std::mem::forget(self);
-        conn.execute_batch(&format!("RELEASE SAVEPOINT \"{sp_name}\";"))?;
         Ok(())
     }
 }
 
 impl Drop for SavepointGuard<'_> {
     fn drop(&mut self) {
-        if let Some(snapshot) = self.snapshot.take()
-            && let Ok(mut guard) = self.hook_state.lock()
-        {
-            guard.restore_savepoint(snapshot);
+        if let Ok(mut guard) = self.hook_state.lock() {
+            guard.rollback_savepoint();
         }
         let _ = self.conn.execute_batch(&format!(
             "ROLLBACK TO SAVEPOINT \"{sp}\"; RELEASE SAVEPOINT \"{sp}\";",
@@ -347,14 +330,34 @@ impl Drop for SavepointGuard<'_> {
     }
 }
 
-struct PreparedDocBindings<'a, 'b> {
-    schema: &'a CollectionSchema,
-    col_names: Vec<String>,
-    placeholders: Vec<String>,
-    param_refs: Vec<ToSqlOutput<'b>>,
+fn build_insert_sql(schema: &CollectionSchema, upsert: bool) -> String {
+    let field_count = schema.fields.len();
+    let extra = if upsert { field_count * 36 + 48 } else { 0 };
+    let mut sql = String::with_capacity(64 + field_count * 24 + extra);
+    let _ = write!(sql, "INSERT INTO \"{}\" (\"{DOC_ID_COLUMN}\"", schema.name);
+    for field in &schema.fields {
+        sql.push_str(", \"");
+        sql.push_str(&field.name);
+        sql.push('"');
+    }
+    sql.push_str(") VALUES (?1");
+    for idx in 0..field_count {
+        let _ = write!(sql, ", ?{}", idx + 2);
+    }
+    sql.push(')');
+    if upsert {
+        let _ = write!(sql, " ON CONFLICT(\"{DOC_ID_COLUMN}\") DO UPDATE SET ");
+        for (idx, field) in schema.fields.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            let _ = write!(sql, "\"{name}\" = excluded.\"{name}\"", name = field.name);
+        }
+    }
+    sql
 }
 
-fn value_to_ref(val: &Value) -> ToSqlOutput<'_> {
+pub(crate) fn value_to_ref(val: &Value) -> ToSqlOutput<'_> {
     ToSqlOutput::Borrowed(match val {
         Value::Null => ValueRef::Null,
         Value::Bool(b) => ValueRef::Integer(i64::from(*b)),

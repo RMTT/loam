@@ -50,7 +50,8 @@ pub use loam_core::{
 pub use loam_db::{
     CollectionSchema, DEFAULT_WAL_AUTOCHECKPOINT, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget,
     Document, FieldDef, IndexDef, LoamConfig, LoamDb, LoamError, LoamReader, LoamTx, Query,
-    QueryParams, Reader, WalSynchronous, Writer, generate_uuid_v7,
+    QueryParams, Reader, WalCheckpointMode, WalCheckpointStatus, WalSynchronous, Writer,
+    generate_uuid_v7,
 };
 pub use loam_macros::collection;
 pub use rusqlite::{self, named_params, params};

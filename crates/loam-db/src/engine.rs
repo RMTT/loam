@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -20,10 +20,11 @@ use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed
 use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
-    CollectionId, RollbackCache, StorageCaches, check_storage_format_version, init_internal_tables,
-    insert_history_block, load_frontier, load_history_blocks, load_max_history_hlc,
-    load_registered_collections_with_ids, save_frontier, update_inline_meta_row,
-    upsert_collection_schema,
+    CollectionCatalog, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY, StorageCaches,
+    check_storage_format_version, init_internal_tables, insert_history_block, load_frontier,
+    load_history_blocks, load_max_history_hlc, load_registered_schemas,
+    promote_extra_fields_on_upgrade, save_frontier, update_inline_meta_row,
+    upsert_collection_schema, with_immediate_tx,
 };
 use crate::tx::LoamTx;
 
@@ -57,6 +58,61 @@ impl WalSynchronous {
             Self::Full => "FULL",
         }
     }
+}
+
+/// SQLite WAL checkpoint mode passed to [`LoamDb::wal_checkpoint`].
+///
+/// # Examples
+///
+/// ```
+/// use loam_db::WalCheckpointMode;
+///
+/// assert_eq!(WalCheckpointMode::default(), WalCheckpointMode::Full);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalCheckpointMode {
+    /// `PRAGMA wal_checkpoint(PASSIVE)` — checkpoints frames without waiting for readers/writers.
+    Passive,
+    /// `PRAGMA wal_checkpoint(FULL)` — waits for readers and checkpoints all current frames.
+    #[default]
+    Full,
+    /// `PRAGMA wal_checkpoint(RESTART)` — checkpoints all frames and resets WAL write position.
+    Restart,
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` — checkpoints all frames and truncates `-wal` to 0 bytes.
+    Truncate,
+}
+
+impl WalCheckpointMode {
+    const fn pragma_sql(self) -> &'static str {
+        match self {
+            Self::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
+            Self::Full => "PRAGMA wal_checkpoint(FULL)",
+            Self::Restart => "PRAGMA wal_checkpoint(RESTART)",
+            Self::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
+        }
+    }
+}
+
+/// Outcome returned by [`LoamDb::wal_checkpoint`].
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::NodeId;
+/// use loam_db::{LoamDb, WalCheckpointMode};
+///
+/// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+/// let status = db.wal_checkpoint(WalCheckpointMode::Passive).unwrap();
+/// assert!(!status.busy);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpointStatus {
+    /// `true` if checkpointing was blocked from completing by an active reader or writer.
+    pub busy: bool,
+    /// Total frames present in the WAL file (`-1` when not in WAL mode, e.g. in-memory database).
+    pub log_frames: i32,
+    /// Frames checkpointed back to the main database file (`-1` when not in WAL mode).
+    pub checkpointed_frames: i32,
 }
 
 /// Default `PRAGMA wal_autocheckpoint` page threshold (~16 MiB at 4 KiB pages) so bursts coalesce
@@ -167,9 +223,9 @@ pub struct LoamDb {
     config: LoamConfig,
     hlc: Hlc,
     hook_state: Arc<Mutex<HookState>>,
-    schemas: Arc<HashMap<String, CollectionSchema>>,
-    collection_ids: HashMap<String, CollectionId>,
+    catalog: CollectionCatalog,
     caches: RollbackCache<StorageCaches>,
+    zstd_compressor: zstd::bulk::Compressor<'static>,
     frontier: BTreeSet<Cid>,
     mst: RollbackCache<Mst>,
     query_only_depth: Cell<usize>,
@@ -220,6 +276,7 @@ impl LoamDb {
         db_path: Option<PathBuf>,
         config: LoamConfig,
     ) -> Result<Self, LoamError> {
+        conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         conn.pragma_update(None, "busy_timeout", 5000)?;
         check_storage_format_version(&conn)?;
 
@@ -236,16 +293,18 @@ impl LoamDb {
         let hook_state = Arc::new(Mutex::new(HookState::default()));
         install_hooks(&conn, &hook_state);
 
-        let (loaded_schemas, collection_ids) = load_registered_collections_with_ids(&conn)?;
-        let schemas = Arc::new(loaded_schemas);
+        let catalog = CollectionCatalog::load(&conn)?;
         {
             let mut guard = hook_state
                 .lock()
                 .map_err(|_| LoamError::Internal("hook_state poisoned".to_string()))?;
-            guard.schemas = Arc::clone(&schemas);
+            guard.schemas = Arc::clone(catalog.schemas());
         }
 
         let caches = StorageCaches::load(&conn)?;
+        let zstd_compressor = zstd::bulk::Compressor::new(OPS_ZSTD_LEVEL).map_err(|e| {
+            LoamError::Internal(format!("failed to initialize zstd compressor: {e}"))
+        })?;
         let hlc = load_max_history_hlc(&conn)?;
         let frontier = load_frontier(&conn)?;
 
@@ -255,9 +314,9 @@ impl LoamDb {
             config,
             hlc,
             hook_state,
-            schemas,
-            collection_ids,
+            catalog,
             caches: RollbackCache::new(caches),
+            zstd_compressor,
             frontier,
             mst: RollbackCache::new(mst),
             query_only_depth: Cell::new(0),
@@ -292,15 +351,16 @@ impl LoamDb {
     /// schema, or [`LoamError::Sqlite`] if DDL execution or catalog persistence fails.
     pub fn register_collection(&mut self, schema: &CollectionSchema) -> Result<(), LoamError> {
         schema.validate()?;
-        let (target_schema, ddl_statements) = if let Some(existing) = self.schemas.get(&schema.name)
-        {
+        let existing_schema = self.catalog.schemas().get(&schema.name).cloned();
+        let (target_schema, ddl_statements) = if let Some(existing) = &existing_schema {
             let Some(upgrade) = existing.plan_additive_upgrade(schema)? else {
                 return Ok(());
             };
             (upgrade.merged, upgrade.ddl)
         } else {
             if let Some(conflict) = self
-                .schemas
+                .catalog
+                .schemas()
                 .keys()
                 .find(|k| k.eq_ignore_ascii_case(&schema.name))
             {
@@ -315,7 +375,7 @@ impl LoamDb {
         // SQLite index names are database-wide and ASCII case-insensitive; prevent silent
         // cross-collection collisions before running DDL.
         for idx in &target_schema.indexes {
-            for (other_col, other_schema) in self.schemas.iter() {
+            for (other_col, other_schema) in self.catalog.schemas().iter() {
                 if other_col == &target_schema.name {
                     continue;
                 }
@@ -333,29 +393,28 @@ impl LoamDb {
         }
 
         let schema_blob = target_schema.to_bytes()?;
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let apply_res = (|| -> Result<CollectionId, LoamError> {
+        let conn = &self.conn;
+        let caches_ref = &mut self.caches;
+        let apply_res = with_immediate_tx(conn, |conn| {
+            let caches = caches_ref.ensure_loaded(|| StorageCaches::load(conn))?;
             for ddl in &ddl_statements {
-                self.conn.execute_batch(ddl)?;
+                conn.execute_batch(ddl)?;
             }
-            let col_id = upsert_collection_schema(&self.conn, &target_schema.name, &schema_blob)?;
-            self.conn.execute_batch("COMMIT;")?;
-            Ok(col_id)
-        })();
+            if let Some(existing) = &existing_schema {
+                promote_extra_fields_on_upgrade(conn, caches, existing, &target_schema)?;
+            }
+            upsert_collection_schema(conn, &target_schema.name, &schema_blob)
+        });
         let col_id = match apply_res {
             Ok(id) => id,
             Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
+                self.caches
+                    .reload_best_effort(|| StorageCaches::load(&self.conn));
                 return Err(err);
             }
         };
 
-        self.collection_ids
-            .insert(target_schema.name.clone(), col_id);
-        let mut next_schemas = (*self.schemas).clone();
-        next_schemas.insert(target_schema.name.clone(), target_schema);
-        let shared = Arc::new(next_schemas);
-        self.schemas = Arc::clone(&shared);
+        let shared = self.catalog.upsert(target_schema, col_id);
         let mut guard = self
             .hook_state
             .lock()
@@ -399,7 +458,7 @@ impl LoamDb {
             };
             let mut tx_handle = LoamTx::new(
                 tx_guard.conn,
-                &self.schemas,
+                self.catalog.schemas(),
                 &*self.config.clock,
                 &self.hook_state,
                 &self.query_only_depth,
@@ -466,11 +525,13 @@ impl LoamDb {
         entries: &[(loam_core::Id, InlineMetaRow)],
     ) -> Result<(), LoamError> {
         for (key, meta) in entries {
-            let collection = key.collection();
-            let schema = self.schemas.get(collection).ok_or_else(|| {
-                LoamError::UnknownSchemaItem(format!("unregistered Collection '{collection}'"))
-            })?;
-            update_inline_meta_row(&self.conn, &schema.name, key.as_str(), meta)?;
+            let (_, entry) = self.catalog.get_entry(key.collection())?;
+            update_inline_meta_row(
+                &self.conn,
+                &entry.update_inline_meta_sql,
+                key.as_str(),
+                meta,
+            )?;
         }
         Ok(())
     }
@@ -494,19 +555,20 @@ impl LoamDb {
         for (key, op) in &block.mutations {
             let collection = key.collection();
             let doc_id = key.as_str();
-            let schema = self.schemas.get(collection).ok_or_else(|| {
-                LoamError::UnknownSchemaItem(format!("unregistered Collection '{collection}'"))
-            })?;
-            let collection_id = *self.collection_ids.get(collection).ok_or_else(|| {
-                LoamError::UnknownSchemaItem(format!("missing collection_id for '{collection}'"))
-            })?;
+            let (schema, entry) = self.catalog.get_entry(collection)?;
+            let collection_id = entry.id;
 
             match op {
                 DocOp::Upsert(changed_fields) => {
                     let inline_meta = if let Some(old_inline) = coalesced.updated_meta.get(key) {
-                        let mut stamps = caches.decode_inline_stamps(conn, old_inline, schema)?;
-                        stamps.apply_field_stamps(changed_fields.keys().cloned(), stamp, false);
-                        caches.encode_inline_stamps(conn, &stamps, schema)?
+                        caches.advance_live_inline_meta(
+                            conn,
+                            old_inline,
+                            schema,
+                            entry,
+                            changed_fields.keys().map(String::as_str),
+                            stamp,
+                        )?
                     } else if let Some(blob) =
                         caches.load_dormant_blob(conn, collection_id, doc_id)?
                     {
@@ -518,13 +580,18 @@ impl LoamDb {
                     } else {
                         InlineMetaRow::fresh_live(
                             block.hlc_ts,
-                            local_peer_id.0,
+                            local_peer_id,
                             schema.fields.len(),
                             false,
                         )?
                     };
 
-                    update_inline_meta_row(conn, &schema.name, doc_id, &inline_meta)?;
+                    update_inline_meta_row(
+                        conn,
+                        &entry.update_inline_meta_sql,
+                        doc_id,
+                        &inline_meta,
+                    )?;
                 }
                 DocOp::DeleteDoc => {
                     let deleted = coalesced.deleted_docs.get(key).ok_or_else(|| {
@@ -549,7 +616,7 @@ impl LoamDb {
             }
         }
 
-        insert_history_block(conn, &block, local_peer_id)?;
+        insert_history_block(conn, &mut self.zstd_compressor, &block, local_peer_id)?;
 
         insert_mst_key_in_tx(conn, mst, MstKey::new(block.hlc_ts, block.cid))?;
 
@@ -670,6 +737,63 @@ impl LoamDb {
         load_history_blocks(&self.conn)
     }
 
+    /// Checkpoints the SQLite Write-Ahead Log using `mode` (`PRAGMA wal_checkpoint(...)`).
+    ///
+    /// On an in-memory database (where WAL mode is inactive), SQLite returns `log_frames = -1`
+    /// and `checkpointed_frames = -1` with `busy = false`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::NodeId;
+    /// use loam_db::{LoamDb, WalCheckpointMode};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let mut db = LoamDb::open(dir.path().join("ckpt.db"), NodeId([1u8; 32])).unwrap();
+    /// let status = db.wal_checkpoint(WalCheckpointMode::Truncate).unwrap();
+    /// assert!(!status.busy);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::Sqlite`] if SQLite cannot execute the checkpoint pragma.
+    pub fn wal_checkpoint(
+        &mut self,
+        mode: WalCheckpointMode,
+    ) -> Result<WalCheckpointStatus, LoamError> {
+        let (busy, log_frames, checkpointed_frames): (i32, i32, i32) =
+            self.conn.query_row(mode.pragma_sql(), [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        Ok(WalCheckpointStatus {
+            busy: busy != 0,
+            log_frames,
+            checkpointed_frames,
+        })
+    }
+
+    /// Rebuilds and compacts the SQLite database file in place (`VACUUM;`), reclaiming free pages
+    /// without emitting **EventBlock**s or invalidating in-memory caches.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::NodeId;
+    /// use loam_db::LoamDb;
+    ///
+    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// db.vacuum().unwrap();
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::Sqlite`] if SQLite cannot complete `VACUUM` (e.g. an active concurrent
+    /// transaction holds a lock or disk space is insufficient).
+    pub fn vacuum(&mut self) -> Result<(), LoamError> {
+        self.conn.execute_batch("VACUUM;")?;
+        Ok(())
+    }
+
     /// Opens an independent read-only SQLite WAL [`LoamReader`] (`PRAGMA query_only = ON`).
     ///
     /// # Errors
@@ -685,9 +809,10 @@ impl LoamDb {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        reader.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         reader.pragma_update(None, "query_only", true)?;
         reader.pragma_update(None, "busy_timeout", 5000)?;
-        let (schemas, _) = load_registered_collections_with_ids(&reader)?;
+        let schemas = load_registered_schemas(&reader)?;
         Ok(LoamReader::new(reader, schemas))
     }
 }
@@ -696,7 +821,7 @@ impl sealed::ReaderSealed for LoamDb {
     fn read_ctx(&self) -> sealed::DocReadCtx<'_> {
         sealed::DocReadCtx {
             conn: &self.conn,
-            schemas: &self.schemas,
+            schemas: sealed::SchemaSource::Borrowed(self.catalog.schemas()),
             query_only_depth: Some(&self.query_only_depth),
         }
     }
