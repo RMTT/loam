@@ -4,6 +4,7 @@ use loam_core::codec::{BinaryReader, decode_value, encode_value, put_len, put_st
 use loam_core::{CoreError, Hlc, LwwStamp, NodeId, Value};
 use serde::{Deserialize, Serialize};
 
+use crate::bitpack::{decode_bitset, encode_bitset, put_varint, read_bool_byte, read_varint};
 use crate::schema::CollectionSchema;
 
 const DELTAS_FORMAT_V1: u8 = 1;
@@ -40,7 +41,7 @@ pub struct FieldWinner {
 /// };
 /// assert!(!stamp.is_stable);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FieldStamp {
     /// Winning `(hlc_ts, node_id)` Last-Write-Wins stamp.
     pub stamp: LwwStamp,
@@ -228,25 +229,11 @@ impl DocStamps {
             .map(|w| w.stamp)
             .chain(self.extra_fields.values().map(|w| w.stamp))
             .max();
-        let tomb = self.tombstone.map(|t| t.stamp);
-        let max_overall = match (max_field, tomb) {
-            (Some(c), Some(t)) => c.max(t),
-            (Some(c), None) => c,
-            (None, Some(t)) => t,
-            (None, None) => LwwStamp::new(Hlc::ZERO, NodeId([0u8; 32])),
-        };
-        let all_fields_stable = self.fields.values().all(|w| w.is_stable);
-        let all_extra_stable = self.extra_fields.values().all(|w| w.is_stable);
-        let tomb_stable = self.tombstone.is_none_or(|t| t.is_stable);
+        let all_fields_stable = self.fields.values().all(|w| w.is_stable)
+            && self.extra_fields.values().all(|w| w.is_stable);
         let has_any =
             !self.fields.is_empty() || !self.extra_fields.is_empty() || self.tombstone.is_some();
-
-        DocMetaSummary {
-            is_live: max_field.is_some_and(|c| tomb.is_none_or(|t| c > t)),
-            updated_hlc: max_overall.hlc_ts,
-            updated_by: max_overall.node_id,
-            is_stable: has_any && all_fields_stable && all_extra_stable && tomb_stable,
-        }
+        summarize_stamps(max_field, self.tombstone, all_fields_stable, has_any, true)
     }
 
     /// Encodes live stamps into compact [`InlineMetaRow`] columns for `schema`.
@@ -301,17 +288,18 @@ impl DocStamps {
         let base_is_stable = base_is_stable_opt.unwrap_or(summary.is_stable);
 
         // Collect stamp-grouped overrides and unstamped holes within `0..base_field_count`.
-        let mut groups: BTreeMap<(Hlc, NodeId, bool), Vec<usize>> = BTreeMap::new();
+        let base_fs = FieldStamp {
+            stamp: base_stamp,
+            is_stable: base_is_stable,
+        };
+        let mut groups: BTreeMap<FieldStamp, Vec<usize>> = BTreeMap::new();
         let mut unstamped_indices: Vec<usize> = Vec::new();
         for (idx, field_def) in schema.fields.iter().take(base_field_count).enumerate() {
             match self.fields.get(&field_def.name) {
                 None => unstamped_indices.push(idx),
-                Some(fs) => {
-                    if fs.stamp != base_stamp || fs.is_stable != base_is_stable {
-                        groups
-                            .entry((fs.stamp.hlc_ts, fs.stamp.node_id, fs.is_stable))
-                            .or_default()
-                            .push(idx);
+                Some(&fs) => {
+                    if fs != base_fs {
+                        groups.entry(fs).or_default().push(idx);
                     }
                 }
             }
@@ -353,12 +341,11 @@ impl DocStamps {
         buf.push(header_flags);
 
         put_varint(&mut buf, groups.len() as u64);
-        for ((hlc, node_id, is_stable), indices) in groups {
+        for (group_stamp, indices) in groups {
             encode_delta_stamp(
                 &mut buf,
                 base_stamp.hlc_ts,
-                LwwStamp::new(hlc, node_id),
-                is_stable,
+                group_stamp,
                 "field",
                 intern_peer,
             )?;
@@ -373,8 +360,10 @@ impl DocStamps {
             encode_delta_stamp(
                 &mut buf,
                 base_stamp.hlc_ts,
-                tomb.stamp,
-                tomb.is_stable,
+                FieldStamp {
+                    stamp: tomb.stamp,
+                    is_stable: tomb.is_stable,
+                },
                 "tombstone",
                 intern_peer,
             )?;
@@ -387,8 +376,10 @@ impl DocStamps {
                 encode_delta_stamp(
                     &mut buf,
                     base_stamp.hlc_ts,
-                    winner.stamp,
-                    winner.is_stable,
+                    FieldStamp {
+                        stamp: winner.stamp,
+                        is_stable: winner.is_stable,
+                    },
                     "extra field",
                     intern_peer,
                 )?;
@@ -473,9 +464,7 @@ impl DocStamps {
             CoreError::InvalidEncoding("delta group_count exceeds usize::MAX".to_string())
         })?;
         for _ in 0..group_count {
-            let (stamp, is_stable) =
-                decode_delta_stamp(&mut reader, row.base_hlc, "field", resolve_peer)?;
-            let group_stamp = FieldStamp { stamp, is_stable };
+            let group_stamp = decode_delta_stamp(&mut reader, row.base_hlc, "field", resolve_peer)?;
             let indices = decode_bitset(&mut reader, base_field_count)?;
             for idx in indices {
                 per_idx[idx] = Some(group_stamp);
@@ -490,9 +479,11 @@ impl DocStamps {
         }
 
         let tombstone = if (header_flags & FLAG_HAS_TOMBSTONE) != 0 {
-            let (stamp, is_stable) =
-                decode_delta_stamp(&mut reader, row.base_hlc, "tombstone", resolve_peer)?;
-            Some(TombstoneWinner { stamp, is_stable })
+            let fs = decode_delta_stamp(&mut reader, row.base_hlc, "tombstone", resolve_peer)?;
+            Some(TombstoneWinner {
+                stamp: fs.stamp,
+                is_stable: fs.is_stable,
+            })
         } else {
             None
         };
@@ -504,15 +495,15 @@ impl DocStamps {
             })?;
             for _ in 0..extra_count {
                 let name = reader.read_str()?;
-                let (stamp, is_stable) =
+                let fs =
                     decode_delta_stamp(&mut reader, row.base_hlc, "extra field", resolve_peer)?;
                 let value = decode_value(&mut reader)?;
                 extra_fields.insert(
                     name,
                     FieldWinner {
-                        stamp,
+                        stamp: fs.stamp,
                         value,
-                        is_stable,
+                        is_stable: fs.is_stable,
                     },
                 );
             }
@@ -662,43 +653,22 @@ impl DocState {
     #[must_use]
     pub fn evaluate(&self, schema: &CollectionSchema) -> DocMetaSummary {
         let max_field = self.fields.values().map(|w| w.stamp).max();
-        let tomb = self.tombstone.map(|t| t.stamp);
-
-        let max_overall = match (max_field, tomb) {
-            (Some(c), Some(t)) => c.max(t),
-            (Some(c), None) => c,
-            (None, Some(t)) => t,
-            (None, None) => LwwStamp::new(Hlc::ZERO, NodeId([0u8; 32])),
-        };
-
-        let beats_tombstone = match (max_field, tomb) {
-            (Some(c), Some(t)) => c > t,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-
-        let has_required_not_null = beats_tombstone
-            && schema.fields.iter().all(|field_def| {
-                if field_def.nullable {
-                    true
-                } else {
-                    self.fields
-                        .get(&field_def.name)
-                        .is_some_and(|winner| !winner.value.is_null())
-                }
-            });
-
+        let has_required_not_null = schema.fields.iter().all(|field_def| {
+            field_def.nullable
+                || self
+                    .fields
+                    .get(&field_def.name)
+                    .is_some_and(|winner| !winner.value.is_null())
+        });
         let all_fields_stable = self.fields.values().all(|w| w.is_stable);
-        let tomb_stable = self.tombstone.is_none_or(|t| t.is_stable);
-
-        DocMetaSummary {
-            is_live: has_required_not_null,
-            updated_hlc: max_overall.hlc_ts,
-            updated_by: max_overall.node_id,
-            is_stable: all_fields_stable
-                && tomb_stable
-                && (!self.fields.is_empty() || self.tombstone.is_some()),
-        }
+        let has_any = !self.fields.is_empty() || self.tombstone.is_some();
+        summarize_stamps(
+            max_field,
+            self.tombstone,
+            all_fields_stable,
+            has_any,
+            has_required_not_null,
+        )
     }
 
     /// Encodes `DocState` into compact binary bytes for `_loam_dormant_state.state_blob`.
@@ -767,27 +737,51 @@ impl DocState {
     }
 }
 
+fn summarize_stamps(
+    max_field: Option<LwwStamp>,
+    tombstone: Option<TombstoneWinner>,
+    all_fields_stable: bool,
+    has_any: bool,
+    has_required_not_null: bool,
+) -> DocMetaSummary {
+    let tomb = tombstone.map(|t| t.stamp);
+    let max_overall = match (max_field, tomb) {
+        (Some(c), Some(t)) => c.max(t),
+        (Some(c), None) => c,
+        (None, Some(t)) => t,
+        (None, None) => LwwStamp::new(Hlc::ZERO, NodeId([0u8; 32])),
+    };
+    let beats_tombstone = max_field.is_some_and(|c| tomb.is_none_or(|t| c > t));
+    let tomb_stable = tombstone.is_none_or(|t| t.is_stable);
+
+    DocMetaSummary {
+        is_live: beats_tombstone && has_required_not_null,
+        updated_hlc: max_overall.hlc_ts,
+        updated_by: max_overall.node_id,
+        is_stable: has_any && all_fields_stable && tomb_stable,
+    }
+}
+
 fn encode_delta_stamp(
     buf: &mut Vec<u8>,
     base_hlc: Hlc,
-    stamp: LwwStamp,
-    is_stable: bool,
+    fs: FieldStamp,
     label: &str,
     intern_peer: &mut impl FnMut(NodeId) -> Result<i64, CoreError>,
 ) -> Result<(), CoreError> {
     let delta_ms = base_hlc
         .physical_ms()
-        .checked_sub(stamp.hlc_ts.physical_ms())
+        .checked_sub(fs.stamp.hlc_ts.physical_ms())
         .ok_or_else(|| {
             CoreError::InvalidEncoding(format!("{label} HLC physical_ms exceeds base_hlc"))
         })?;
-    let peer_id = intern_peer(stamp.node_id)?;
+    let peer_id = intern_peer(fs.stamp.node_id)?;
     let peer_u64 = u64::try_from(peer_id)
         .map_err(|_| CoreError::InvalidEncoding(format!("negative {label} peer_id {peer_id}")))?;
     put_varint(buf, delta_ms);
-    put_varint(buf, u64::from(stamp.hlc_ts.counter()));
+    put_varint(buf, u64::from(fs.stamp.hlc_ts.counter()));
     put_varint(buf, peer_u64);
-    buf.push(u8::from(is_stable));
+    buf.push(u8::from(fs.is_stable));
     Ok(())
 }
 
@@ -796,7 +790,7 @@ fn decode_delta_stamp(
     base_hlc: Hlc,
     label: &str,
     resolve_peer: &mut impl FnMut(i64) -> Result<NodeId, CoreError>,
-) -> Result<(LwwStamp, bool), CoreError> {
+) -> Result<FieldStamp, CoreError> {
     let delta_ms = read_varint(reader)?;
     let counter_u64 = read_varint(reader)?;
     let counter = u16::try_from(counter_u64).map_err(|_| {
@@ -812,10 +806,10 @@ fn decode_delta_stamp(
             CoreError::InvalidEncoding(format!("{label} delta_ms underflows base_hlc"))
         })?;
     let node_id = resolve_peer(peer_id)?;
-    Ok((
-        LwwStamp::new(Hlc::new(phys_ms, counter), node_id),
+    Ok(FieldStamp {
+        stamp: LwwStamp::new(Hlc::new(phys_ms, counter), node_id),
         is_stable,
-    ))
+    })
 }
 
 fn encode_stamp_and_stability(buf: &mut Vec<u8>, stamp: LwwStamp, is_stable: bool) {
@@ -831,92 +825,4 @@ fn decode_stamp_and_stability(
     let node_id = NodeId(reader.read_array::<32>()?);
     let is_stable = reader.read_u8()? != 0;
     Ok((LwwStamp::new(hlc_ts, node_id), is_stable))
-}
-
-fn put_varint(buf: &mut Vec<u8>, mut val: u64) {
-    loop {
-        let byte = (val & 0x7f) as u8;
-        val >>= 7;
-        if val == 0 {
-            buf.push(byte);
-            break;
-        }
-        buf.push(byte | 0x80);
-    }
-}
-
-fn read_varint(reader: &mut BinaryReader<'_>) -> Result<u64, CoreError> {
-    let mut out = 0u64;
-    let mut shift = 0u32;
-    for _ in 0..10 {
-        let byte = reader.read_u8()?;
-        let low = u64::from(byte & 0x7f);
-        if shift == 63 && low > 1 {
-            return Err(CoreError::InvalidEncoding(
-                "varint overflows u64".to_string(),
-            ));
-        }
-        out |= low << shift;
-        if (byte & 0x80) == 0 {
-            return Ok(out);
-        }
-        shift += 7;
-    }
-    Err(CoreError::InvalidEncoding(
-        "varint exceeds 10 bytes".to_string(),
-    ))
-}
-
-fn read_bool_byte(reader: &mut BinaryReader<'_>) -> Result<bool, CoreError> {
-    match reader.read_u8()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        other => Err(CoreError::InvalidEncoding(format!(
-            "invalid boolean byte {other}"
-        ))),
-    }
-}
-
-fn encode_bitset(buf: &mut Vec<u8>, indices: &[usize]) {
-    let Some(&max_idx) = indices.iter().max() else {
-        put_varint(buf, 0);
-        return;
-    };
-    let byte_len = (max_idx / 8) + 1;
-    let mut mask = vec![0u8; byte_len];
-    for &idx in indices {
-        mask[idx / 8] |= 1u8 << (idx % 8);
-    }
-    put_varint(buf, byte_len as u64);
-    buf.extend_from_slice(&mask);
-}
-
-fn decode_bitset(
-    reader: &mut BinaryReader<'_>,
-    base_field_count: usize,
-) -> Result<Vec<usize>, CoreError> {
-    let byte_len = usize::try_from(read_varint(reader)?)
-        .map_err(|_| CoreError::InvalidEncoding("bitset length exceeds usize::MAX".to_string()))?;
-    let max_bytes = base_field_count.div_ceil(8);
-    if byte_len > max_bytes {
-        return Err(CoreError::InvalidEncoding(format!(
-            "bitset byte length {byte_len} exceeds max {max_bytes} for {base_field_count} fields"
-        )));
-    }
-    let bytes = reader.read_exact(byte_len)?;
-    let mut out = Vec::new();
-    for (byte_idx, &b) in bytes.iter().enumerate() {
-        for bit in 0..8 {
-            if (b & (1u8 << bit)) != 0 {
-                let idx = byte_idx * 8 + bit;
-                if idx >= base_field_count {
-                    return Err(CoreError::InvalidEncoding(format!(
-                        "bitset index {idx} out of bounds for base_field_count {base_field_count}"
-                    )));
-                }
-                out.push(idx);
-            }
-        }
-    }
-    Ok(out)
 }

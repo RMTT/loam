@@ -8,7 +8,10 @@ use rusqlite::types::ValueRef;
 
 use crate::doc_state::InlineMetaRow;
 use crate::error::LoamError;
-use crate::schema::{CollectionSchema, REPLICATED_DOMAIN_COL_OFFSET, is_internal_table_name};
+use crate::schema::{
+    CollectionSchema, LOAM_DELTAS_COLUMN, LOAM_FLAGS_COLUMN, LOAM_HLC_COLUMN, LOAM_PEER_COLUMN,
+    REPLICATED_DOMAIN_COL_OFFSET, is_internal_table_name,
+};
 
 #[derive(Debug, Clone)]
 struct ExtractedDoc {
@@ -348,9 +351,9 @@ where
     let id = value_ref_to_id(read_col(0)?)?;
     let meta = InlineMetaRow {
         base_hlc: value_ref_to_hlc(read_col(1)?)?,
-        base_peer_id: value_ref_to_i64(read_col(2)?, "_loam_peer")?,
-        flags: value_ref_to_i64(read_col(3)?, "_loam_flags")?,
-        deltas: value_ref_to_opt_blob(read_col(4)?, "_loam_deltas")?,
+        base_peer_id: value_ref_to_i64(read_col(2)?, LOAM_PEER_COLUMN)?,
+        flags: value_ref_to_i64(read_col(3)?, LOAM_FLAGS_COLUMN)?,
+        deltas: value_ref_to_opt_blob(read_col(4)?, LOAM_DELTAS_COLUMN)?,
     };
 
     let mut fields = BTreeMap::new();
@@ -377,7 +380,7 @@ fn value_ref_to_hlc(v: ValueRef<'_>) -> Result<Hlc, LoamError> {
     match v {
         ValueRef::Blob(bytes) => Ok(Hlc::from_slice(bytes)?),
         other => Err(LoamError::Core(CoreError::InvalidEncoding(format!(
-            "_loam_hlc must be 10-byte BLOB, got {other:?}"
+            "{LOAM_HLC_COLUMN} must be 10-byte BLOB, got {other:?}"
         )))),
     }
 }

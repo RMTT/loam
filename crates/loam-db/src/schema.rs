@@ -132,7 +132,9 @@ pub(crate) const REPLICATED_DOMAIN_COL_OFFSET: usize = 5;
 pub struct CollectionSchema {
     /// Name of the **Collection** (and its projected **Present Table**).
     pub name: String,
-    /// Ordered domain **Document** fields (projected to columns `1..=N` after [`DOC_ID_COLUMN`]).
+    /// Ordered domain **Document** fields (projected starting at column `5` after [`DOC_ID_COLUMN`]
+    /// and inline `_loam_*` CRDT metadata on replicated **Present Table**s, or column `1` on
+    /// local-only `replicated = false` tables).
     pub fields: Vec<FieldDef>,
     /// Non-unique secondary B-tree indexes.
     pub indexes: Vec<IndexDef>,

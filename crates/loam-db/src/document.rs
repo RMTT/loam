@@ -235,12 +235,9 @@ impl DocReadCtx<'_> {
             })
             .optional()?
         {
-            return Ok(Some(DocMetaSummary {
-                is_live: true,
-                updated_hlc: Hlc::from_slice(&hlc_vec)?,
-                updated_by: NodeId::from_slice(&by_vec)?,
-                is_stable: is_stable != 0,
-            }));
+            return Ok(Some(decode_meta_summary(
+                true, &hlc_vec, &by_vec, is_stable,
+            )?));
         }
 
         let dormant_row: Option<(Vec<u8>, Vec<u8>, i64)> = self
@@ -255,16 +252,26 @@ impl DocReadCtx<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((hlc_vec, by_vec, is_stable)) = dormant_row else {
-            return Ok(None);
-        };
-        Ok(Some(DocMetaSummary {
-            is_live: false,
-            updated_hlc: Hlc::from_slice(&hlc_vec)?,
-            updated_by: NodeId::from_slice(&by_vec)?,
-            is_stable: is_stable != 0,
-        }))
+        dormant_row
+            .map(|(hlc_vec, by_vec, is_stable)| {
+                decode_meta_summary(false, &hlc_vec, &by_vec, is_stable)
+            })
+            .transpose()
     }
+}
+
+fn decode_meta_summary(
+    is_live: bool,
+    hlc_vec: &[u8],
+    by_vec: &[u8],
+    is_stable: i64,
+) -> Result<DocMetaSummary, LoamError> {
+    Ok(DocMetaSummary {
+        is_live,
+        updated_hlc: Hlc::from_slice(hlc_vec)?,
+        updated_by: NodeId::from_slice(by_vec)?,
+        is_stable: is_stable != 0,
+    })
 }
 
 pub(crate) fn require_collection_from_map<'a>(

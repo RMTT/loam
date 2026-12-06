@@ -3,6 +3,7 @@
 pub use loam_core::{FieldType, Fields, Id, Value};
 pub use rusqlite;
 
+pub(crate) mod bitpack;
 /// Per-**Document** Last-Write-Wins CRDT inline stamp metadata (`_loam_*`) and dormant state (`_loam_dormant_state`).
 pub mod doc_state;
 /// Typed [`Document`] trait, [`Doc`] wrapper, and UUIDv7 document-ID helpers.
@@ -22,6 +23,7 @@ pub mod reader;
 /// Declarative **Collection** schema registration and **Present Table** DDL projection.
 pub mod schema;
 pub(crate) mod sql;
+pub(crate) mod storage;
 /// Transactional [`LoamTx`] handle supporting key-addressed CRUD, savepoints, and raw SQL.
 pub mod tx;
 

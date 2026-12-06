@@ -1107,3 +1107,114 @@ fn review_regressions_sql_loam_meta_guard_savepoints_and_doc_stamps_validation()
     .expect("clamped wal_autocheckpoint opens cleanly");
     assert_eq!(clamped.config().wal_autocheckpoint, u32::MAX);
 }
+
+#[test]
+fn review_regressions_clause_aware_sql_guard_and_end_to_end_additive_unstamped() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([0x55; 32])).expect("open");
+    let schema_v1 = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false));
+    db.register_collection(&schema_v1).expect("register v1");
+
+    let id1 = db
+        .create_raw(
+            "items",
+            &loam_core::Fields::new()
+                .set("title", "pre-upgrade")
+                .set("score", 10i64),
+        )
+        .expect("create v1");
+
+    // 1. Positional INSERT/REPLACE without column list, multi-column UPDATE SET, and ON CONFLICT SET targeting `_loam_*` must fail pre-execution.
+    assert!(
+        db.sql_exec(
+            "INSERT INTO items VALUES ('p1', X'00000000000000000000', 0, 0, NULL, 'bad', 1)",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        db.sql_exec(
+            "UPDATE items SET (title, _loam_deltas) = ('x', NULL) WHERE _id = ?1",
+            [id1.as_str()],
+        )
+        .is_err()
+    );
+    assert!(
+        db.sql_exec(
+            "INSERT INTO items (_id, title, score) VALUES (?1, 'dup', 2) \
+             ON CONFLICT(_id) DO UPDATE SET _loam_hlc = X'00000000000000000000'",
+            [id1.as_str()],
+        )
+        .is_err()
+    );
+
+    // 2. Named bind param `:_loam_hlc` and read-only `_loam_flags` in WHERE predicate MUST be allowed.
+    db.sql_exec(
+        "UPDATE items SET title = :_loam_hlc WHERE _id = :id",
+        loam_db::rusqlite::named_params! { ":_loam_hlc": "renamed-via-param", ":id": id1.as_str() },
+    )
+    .expect("named param :_loam_hlc must be allowed");
+    assert_eq!(
+        db.get(&id1)
+            .expect("get")
+            .expect("exists")
+            .data
+            .get("title"),
+        Some(&Value::Text("renamed-via-param".to_owned()))
+    );
+
+    let id_del = db
+        .create_raw(
+            "items",
+            &loam_core::Fields::new()
+                .set("title", "delete-via-where")
+                .set("score", 20i64),
+        )
+        .expect("create del");
+    db.sql_exec(
+        "DELETE FROM items WHERE _id = ?1 AND (_loam_flags & 1) = 0",
+        [id_del.as_str()],
+    )
+    .expect("read-only _loam_flags in WHERE predicate must be allowed");
+    assert!(db.get(&id_del).expect("get del").is_none());
+
+    // 3. End-to-end LoamDb additive schema upgrade preserves unstamped `None` for newly added column.
+    let schema_v2 = schema_v1.field(FieldDef::new("tag", FieldType::Text, true));
+    db.register_collection(&schema_v2).expect("upgrade v2");
+
+    // Patch existing `score` on pre-upgrade row `id1` — `tag` was never written and must stay unstamped.
+    db.patch(&id1, loam_core::Fields::new().set("score", 42i64))
+        .expect("patch pre-upgrade row");
+    let flags: i64 = db
+        .sql_query_one(
+            "SELECT _loam_flags FROM items WHERE _id = ?1",
+            [id1.as_str()],
+            |r| r.get(0),
+        )
+        .expect("select flags")
+        .expect("row");
+    let (base_field_count, _) = InlineMetaRow::unpack_flags(flags).expect("unpack flags");
+    assert_eq!(
+        base_field_count, 2,
+        "patching pre-upgrade row must leave newly added 3rd column (`tag`) unstamped"
+    );
+
+    // Deleting `id1` moves it to `_loam_dormant_state` with stamps ONLY for `title` and `score` (not `tag`).
+    db.delete(&id1).expect("delete pre-upgrade row");
+    let dormant_blob: Vec<u8> = db
+        .sql_query_one(
+            "SELECT state_blob FROM _loam_dormant_state WHERE doc_id = ?1",
+            [id1.as_str()],
+            |r| r.get(0),
+        )
+        .expect("select dormant")
+        .expect("dormant row");
+    let dormant = DocState::from_bytes(&dormant_blob).expect("decode dormant");
+    assert!(dormant.fields.contains_key("title"));
+    assert!(dormant.fields.contains_key("score"));
+    assert!(
+        !dormant.fields.contains_key("tag"),
+        "newly added column `tag` must remain unstamped in dormant state too"
+    );
+}

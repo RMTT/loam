@@ -59,9 +59,9 @@ impl Drop for QueryOnlyGuard<'_> {
 }
 
 /// Validates SQL before passing it to `sql_exec`, rejecting transaction-control,
-/// multi-statement / leading-semicolon strings (e.g. `"; UPDATE ..."`), and direct writes
-/// referencing Loam's internal inline CRDT columns (`_loam_hlc`, `_loam_peer`, `_loam_flags`,
-/// `_loam_deltas`).
+/// multi-statement / leading-semicolon strings (e.g. `"; UPDATE ..."`), positional
+/// `INSERT`/`REPLACE` without an explicit column list, and write targets referencing Loam's
+/// internal inline CRDT columns (`_loam_hlc`, `_loam_peer`, `_loam_flags`, `_loam_deltas`).
 pub(crate) fn validate_exec_sql(sql: &str) -> Result<(), LoamError> {
     if is_transaction_control_sql(sql) {
         return Err(LoamError::Aborted(
@@ -74,78 +74,317 @@ pub(crate) fn validate_exec_sql(sql: &str) -> Result<(), LoamError> {
             "multiple SQL statements or leading semicolons are not allowed in sql_exec".to_string(),
         ));
     }
-    if let Some(col) = find_protected_loam_meta_ident(sql) {
-        return Err(LoamError::InvalidQuery(format!(
-            "cannot reference internal Loam CRDT column '{col}' in sql_exec"
-        )));
-    }
+    validate_no_protected_loam_write_targets(sql)?;
     Ok(())
 }
 
-/// Scans `sql` outside single-quoted string literals and comments for any identifier matching
-/// Loam's four inline CRDT metadata columns (`_loam_hlc`, `_loam_peer`, `_loam_flags`,
-/// `_loam_deltas`).
-fn find_protected_loam_meta_ident(sql: &str) -> Option<&'static str> {
+#[derive(Debug, PartialEq, Eq)]
+enum SqlToken {
+    /// Unquoted keyword or identifier (stored in original case) or unquoted text of a quoted ident.
+    Ident { text: String, quoted: bool },
+    /// Single punctuation character (`(`, `)`, `,`, `=`, `.`, `;`).
+    Punct(u8),
+    /// String literal, numeric literal, bind parameter (`:p`, `@p`, `$p`, `?`), or other operator.
+    Other,
+}
+
+impl SqlToken {
+    fn is_keyword(&self, kw: &str) -> bool {
+        matches!(self, Self::Ident { text, quoted: false } if text.eq_ignore_ascii_case(kw))
+    }
+
+    fn as_ident(&self) -> Option<&str> {
+        match self {
+            Self::Ident { text, .. } => Some(text.as_str()),
+            _ => None,
+        }
+    }
+}
+
+fn protected_loam_meta_col(ident: &str) -> Option<&'static str> {
     const PROTECTED: &[&str] = &[
         crate::schema::LOAM_HLC_COLUMN,
         crate::schema::LOAM_PEER_COLUMN,
         crate::schema::LOAM_FLAGS_COLUMN,
         crate::schema::LOAM_DELTAS_COLUMN,
     ];
+    PROTECTED
+        .iter()
+        .copied()
+        .find(|p| ident.eq_ignore_ascii_case(p))
+}
+
+fn unquote_sql_ident(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 {
+        return raw.to_string();
+    }
+    match bytes[0] {
+        b'[' => raw[1..raw.len().saturating_sub(1)].to_string(),
+        q @ (b'"' | b'`') => {
+            let inner = &raw[1..raw.len().saturating_sub(1)];
+            let doubled = [q, q];
+            let single = [q];
+            inner.replace(
+                std::str::from_utf8(&doubled).unwrap_or("\""),
+                std::str::from_utf8(&single).unwrap_or("\""),
+            )
+        }
+        _ => raw.to_string(),
+    }
+}
+
+fn tokenize_sql_for_write_guard(sql: &str) -> Vec<SqlToken> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
+    let mut tokens = Vec::new();
     let mut i = 0;
+
     while i < len {
-        // Skip single-quoted string literals and SQL comments.
-        if (bytes[i] == b'\''
-            || (bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-')
-            || (bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*'))
-            && let Some(next) = skip_sql_literal_or_comment(bytes, i)
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comments are ignored completely.
+        if (bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-')
+            || (bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*')
         {
+            i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
+            continue;
+        }
+        // Single-quoted string literals and hex blobs X'...' are non-identifier values.
+        if bytes[i] == b'\'' {
+            i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
+            tokens.push(SqlToken::Other);
+            continue;
+        }
+        if matches!(bytes[i], b'x' | b'X') && i + 1 < len && bytes[i + 1] == b'\'' {
+            i = skip_sql_literal_or_comment(bytes, i + 1).unwrap_or(len);
+            tokens.push(SqlToken::Other);
+            continue;
+        }
+        // Quoted SQL identifiers: "...", `...`, [...] (reusing skip_sql_literal_or_comment).
+        if matches!(bytes[i], b'"' | b'`' | b'[') {
+            let next = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
+            tokens.push(SqlToken::Ident {
+                text: unquote_sql_ident(&sql[i..next]),
+                quoted: true,
+            });
             i = next;
             continue;
         }
-        // Quoted SQL identifiers: "...", `...`, [...].
-        if matches!(bytes[i], b'"' | b'`' | b'[') {
-            let close = if bytes[i] == b'[' { b']' } else { bytes[i] };
-            let start = i + 1;
-            let mut pos = start;
-            let mut ident = String::new();
-            while pos < len {
-                if bytes[pos] == close {
-                    pos += 1;
-                    if close != b']' && pos < len && bytes[pos] == close {
-                        ident.push(close as char);
-                        pos += 1;
-                        continue;
-                    }
-                    break;
-                }
-                ident.push(bytes[pos] as char);
-                pos += 1;
+        // Named/positional bind parameters (:name, @name, $name, ?1) must never match column names.
+        if matches!(bytes[i], b':' | b'@' | b'$' | b'?') {
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b':' | b'$'))
+            {
+                i += 1;
             }
-            if let Some(&matched) = PROTECTED.iter().find(|p| ident.eq_ignore_ascii_case(p)) {
-                return Some(matched);
-            }
-            i = pos;
+            tokens.push(SqlToken::Other);
             continue;
         }
-        // Unquoted SQL identifiers.
+        // Unquoted keywords / identifiers.
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
             i += 1;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            let ident = &sql[start..i];
-            if let Some(&matched) = PROTECTED.iter().find(|p| ident.eq_ignore_ascii_case(p)) {
-                return Some(matched);
-            }
+            tokens.push(SqlToken::Ident {
+                text: sql[start..i].to_string(),
+                quoted: false,
+            });
             continue;
+        }
+        if matches!(bytes[i], b'(' | b')' | b',' | b'=' | b'.' | b';') {
+            tokens.push(SqlToken::Punct(bytes[i]));
+            i += 1;
+            continue;
+        }
+        tokens.push(SqlToken::Other);
+        i += 1;
+    }
+    tokens
+}
+
+/// Validates that `sql` does not assign Loam's four inline CRDT metadata columns (`_loam_hlc`,
+/// `_loam_peer`, `_loam_flags`, `_loam_deltas`) in `UPDATE SET`, `INSERT`/`REPLACE` column lists,
+/// `ON CONFLICT ... DO UPDATE SET`, or positional `INSERT/REPLACE ... VALUES (...)` without an
+/// explicit column list, while allowing read-only references in `WHERE` predicates and bind params.
+fn validate_no_protected_loam_write_targets(sql: &str) -> Result<(), LoamError> {
+    let tokens = tokenize_sql_for_write_guard(sql);
+    let mut i = 0;
+
+    // Skip optional leading `WITH [RECURSIVE] cte AS (...) [, ...]` preamble.
+    if tokens.first().is_some_and(|t| t.is_keyword("WITH")) {
+        let mut depth = 0usize;
+        i += 1;
+        while i < tokens.len() {
+            match tokens[i] {
+                SqlToken::Punct(b'(') => depth += 1,
+                SqlToken::Punct(b')') => depth = depth.saturating_sub(1),
+                _ if depth == 0
+                    && (tokens[i].is_keyword("INSERT")
+                        || tokens[i].is_keyword("REPLACE")
+                        || tokens[i].is_keyword("UPDATE")
+                        || tokens[i].is_keyword("DELETE")) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    let Some(verb) = tokens.get(i) else {
+        return Ok(());
+    };
+
+    if verb.is_keyword("INSERT") || verb.is_keyword("REPLACE") {
+        // Advance past `INSERT [OR <action>] INTO` or `REPLACE INTO`.
+        i += 1;
+        if tokens.get(i).is_some_and(|t| t.is_keyword("OR")) {
+            i += 2;
+        }
+        if tokens.get(i).is_some_and(|t| t.is_keyword("INTO")) {
+            i += 1;
+        }
+        // Skip target `[schema.]table [AS alias]`.
+        if tokens.get(i).and_then(SqlToken::as_ident).is_some() {
+            i += 1;
+            if tokens.get(i) == Some(&SqlToken::Punct(b'.')) {
+                i += 2;
+            }
+        }
+        if tokens.get(i).is_some_and(|t| t.is_keyword("AS")) {
+            i += 2;
+        }
+
+        // Check explicit column list vs positional INSERT/REPLACE.
+        if tokens.get(i) == Some(&SqlToken::Punct(b'(')) {
+            i += 1;
+            let mut depth = 1usize;
+            while i < tokens.len() && depth > 0 {
+                match &tokens[i] {
+                    SqlToken::Punct(b'(') => depth += 1,
+                    SqlToken::Punct(b')') => depth -= 1,
+                    SqlToken::Ident { text, .. } if depth == 1 => {
+                        if let Some(col) = protected_loam_meta_col(text) {
+                            return Err(LoamError::InvalidQuery(format!(
+                                "cannot target internal Loam CRDT column '{col}' in INSERT/REPLACE"
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        } else if tokens.get(i).is_some_and(|t| {
+            t.is_keyword("VALUES") || t.is_keyword("SELECT") || t.is_keyword("WITH")
+        }) {
+            return Err(LoamError::InvalidQuery(
+                "positional INSERT/REPLACE without an explicit column list is forbidden in sql_exec"
+                    .to_string(),
+            ));
+        }
+
+        // Also inspect any `ON CONFLICT ... DO UPDATE SET ...` clauses at top level.
+        let mut depth = 0usize;
+        while i < tokens.len() {
+            match tokens[i] {
+                SqlToken::Punct(b'(') => depth += 1,
+                SqlToken::Punct(b')') => depth = depth.saturating_sub(1),
+                _ if depth == 0 && tokens[i].is_keyword("SET") => {
+                    i = check_set_clause_targets(&tokens, i + 1)?;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    } else if verb.is_keyword("UPDATE") {
+        let mut depth = 0usize;
+        i += 1;
+        while i < tokens.len() {
+            match tokens[i] {
+                SqlToken::Punct(b'(') => depth += 1,
+                SqlToken::Punct(b')') => depth = depth.saturating_sub(1),
+                _ if depth == 0 && tokens[i].is_keyword("SET") => {
+                    let _ = check_set_clause_targets(&tokens, i + 1)?;
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates LHS assignment column names starting right after `SET` until the end of the `SET`
+/// clause (`WHERE`, `FROM`, `RETURNING`, `ORDER`, `LIMIT`, `;`, or EOF), returning the index of
+/// the terminating token.
+fn check_set_clause_targets(tokens: &[SqlToken], mut i: usize) -> Result<usize, LoamError> {
+    let mut expect_target = true;
+    let mut depth = 0usize;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if depth == 0
+            && (tok.is_keyword("WHERE")
+                || tok.is_keyword("FROM")
+                || tok.is_keyword("RETURNING")
+                || tok.is_keyword("ORDER")
+                || tok.is_keyword("LIMIT")
+                || *tok == SqlToken::Punct(b';'))
+        {
+            break;
+        }
+        if expect_target {
+            if *tok == SqlToken::Punct(b'(') {
+                // Multi-column assignment: `(col1, col2) = (expr1, expr2)`
+                i += 1;
+                let mut lhs_depth = 1usize;
+                while i < tokens.len() && lhs_depth > 0 {
+                    match &tokens[i] {
+                        SqlToken::Punct(b'(') => lhs_depth += 1,
+                        SqlToken::Punct(b')') => lhs_depth -= 1,
+                        SqlToken::Ident { text, .. } if lhs_depth == 1 => {
+                            if let Some(col) = protected_loam_meta_col(text) {
+                                return Err(LoamError::InvalidQuery(format!(
+                                    "cannot assign internal Loam CRDT column '{col}' in UPDATE SET"
+                                )));
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                expect_target = false;
+                continue;
+            }
+            if let Some(name) = tok.as_ident() {
+                if let Some(col) = protected_loam_meta_col(name) {
+                    return Err(LoamError::InvalidQuery(format!(
+                        "cannot assign internal Loam CRDT column '{col}' in UPDATE SET"
+                    )));
+                }
+                expect_target = false;
+            }
+        } else {
+            match tok {
+                SqlToken::Punct(b'(') => depth += 1,
+                SqlToken::Punct(b')') => depth = depth.saturating_sub(1),
+                SqlToken::Punct(b',') if depth == 0 => expect_target = true,
+                _ => {}
+            }
         }
         i += 1;
     }
-    None
+    Ok(i)
 }
 
 /// Prepares a single SQL statement and verifies it is strictly read-only (rejecting mutating,
