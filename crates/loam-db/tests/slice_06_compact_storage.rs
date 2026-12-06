@@ -1304,3 +1304,158 @@ fn review_regressions_clause_aware_sql_guard_and_end_to_end_additive_unstamped()
         "newly added column `tag` must remain unstamped in dormant state too"
     );
 }
+
+#[test]
+fn sql_exec_rejects_loam_meta_mutation_after_is_distinct_from() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([0x71; 32])).expect("open");
+    let schema = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false));
+    db.register_collection(&schema).expect("register");
+
+    let id = db
+        .create_raw(
+            "items",
+            &loam_core::Fields::new()
+                .set("title", "distinct-test")
+                .set("score", 5i64),
+        )
+        .expect("create");
+
+    // `IS [NOT] DISTINCT FROM` in an UPDATE SET RHS must NOT terminate SET clause scanning at `FROM`.
+    for bad_sql in [
+        "UPDATE items SET score = 1 IS DISTINCT FROM 2, _loam_deltas = NULL WHERE _id = ?1",
+        "UPDATE items SET score = 1 IS NOT DISTINCT FROM 2, _loam_flags = 1 WHERE _id = ?1",
+        "UPDATE items SET score = 1 IS /* comment */ DISTINCT FROM 2, _loam_peer = 99 WHERE 0 AND _id = ?1",
+    ] {
+        let err = db.sql_exec(bad_sql, [id.as_str()]).expect_err(&format!(
+            "must reject _loam_* write after IS DISTINCT FROM: {bad_sql}"
+        ));
+        assert!(
+            matches!(err, loam_db::LoamError::InvalidQuery(_)),
+            "expected InvalidQuery for {bad_sql}, got {err:?}"
+        );
+    }
+
+    // Legitimate `IS [NOT] DISTINCT FROM` UPDATE without touching `_loam_*` columns still succeeds.
+    db.sql_exec(
+        "UPDATE items SET score = (score IS DISTINCT FROM 5) + 10 WHERE _id = ?1",
+        [id.as_str()],
+    )
+    .expect("valid IS DISTINCT FROM expression in UPDATE SET must succeed");
+    let doc = db.get(&id).expect("get").expect("present");
+    assert_eq!(doc.data.get("score"), Some(&Value::Integer(10)));
+}
+
+#[test]
+fn incomplete_not_null_doc_state_evaluates_dormant_and_round_trips_dormant_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("incomplete_dormant.db");
+    let writer_node = NodeId([0x72; 32]);
+    let mut db = loam_db::LoamDb::open(&db_path, writer_node).expect("open");
+    let schema = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false))
+        .field(FieldDef::new("note", FieldType::Text, true));
+    db.register_collection(&schema).expect("register");
+
+    // Partial remote-like DocState containing only `title` (missing NOT NULL `score`).
+    let stamp1 = LwwStamp::new(Hlc::new(10_000, 0), writer_node);
+    let mut partial = DocState::default();
+    let mut fields1 = BTreeMap::new();
+    fields1.insert("title".to_string(), Value::Text("partial-only".to_string()));
+    partial.apply_upsert(&fields1, stamp1, false);
+
+    let summary = partial.evaluate(&schema);
+    assert!(
+        !summary.is_live,
+        "missing NOT NULL `score` must keep Document dormant (is_live = false)"
+    );
+    assert!(
+        partial.tombstone.is_none(),
+        "incomplete NOT NULL Document is not tombstoned"
+    );
+    assert_eq!(summary.updated_hlc, stamp1.hlc_ts);
+    assert_eq!(summary.updated_by, writer_node);
+
+    // Round-trip the serialized incomplete DocState through `_loam_dormant_state` and verify `db.meta`.
+    let col_id: i64 = db
+        .sql_query_one(
+            "SELECT collection_id FROM _loam_collections WHERE collection = 'items'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("col_id query")
+        .expect("col_id");
+    let doc_id = "incomplete-doc-1";
+    let state_bytes = partial.to_bytes().expect("encode partial DocState");
+    {
+        let raw = loam_db::rusqlite::Connection::open(&db_path).expect("raw open");
+        raw.execute(
+            "INSERT OR IGNORE INTO _loam_peers (node_id) VALUES (?1)",
+            [writer_node.0.as_slice()],
+        )
+        .expect("insert peer");
+        let peer_id: i64 = raw
+            .query_row(
+                "SELECT peer_id FROM _loam_peers WHERE node_id = ?1",
+                [writer_node.0.as_slice()],
+                |r| r.get(0),
+            )
+            .expect("peer_id");
+        raw.execute(
+            "INSERT INTO _loam_dormant_state
+             (collection_id, doc_id, updated_hlc, updated_peer_id, is_stable, state_blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            loam_db::rusqlite::params![
+                col_id,
+                doc_id,
+                summary.updated_hlc.to_bytes().as_slice(),
+                peer_id,
+                i64::from(summary.is_stable),
+                state_bytes.as_slice(),
+            ],
+        )
+        .expect("insert dormant incomplete state");
+    }
+
+    // Reopen so `has_dormant` reflects the stored incomplete row, and verify `meta()` + `DocState` decode.
+    drop(db);
+    let reopened = loam_db::LoamDb::open(&db_path, writer_node).expect("reopen");
+    let id = loam_core::Id::raw("items", doc_id);
+    assert!(
+        reopened.get(&id).expect("get").is_none(),
+        "incomplete NOT NULL Document must not appear in Present Table"
+    );
+    let meta = reopened
+        .meta(&id)
+        .expect("meta")
+        .expect("dormant meta present");
+    assert!(!meta.is_live);
+    assert!(!meta.is_stable);
+    assert_eq!(meta.updated_hlc, stamp1.hlc_ts);
+    assert_eq!(meta.updated_by, writer_node);
+
+    let stored_blob: Vec<u8> = reopened
+        .sql_query_one(
+            "SELECT state_blob FROM _loam_dormant_state WHERE collection_id = ?1 AND doc_id = ?2",
+            loam_db::rusqlite::params![col_id, doc_id],
+            |r| r.get(0),
+        )
+        .expect("query state_blob")
+        .expect("state_blob");
+    let mut decoded = DocState::from_bytes(&stored_blob).expect("decode dormant partial state");
+    assert_eq!(decoded, partial);
+
+    // Completing the missing NOT NULL `score` flips `evaluate` to `is_live = true`.
+    let stamp2 = LwwStamp::new(Hlc::new(11_000, 0), writer_node);
+    let mut fields2 = BTreeMap::new();
+    fields2.insert("score".to_string(), Value::Integer(99));
+    decoded.apply_upsert(&fields2, stamp2, false);
+    let live_summary = decoded.evaluate(&schema);
+    assert!(
+        live_summary.is_live,
+        "supplying missing NOT NULL `score` must make Document live"
+    );
+    assert_eq!(live_summary.updated_hlc, stamp2.hlc_ts);
+}

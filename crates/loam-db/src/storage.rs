@@ -67,8 +67,8 @@ impl StorageCaches {
 /// Rollback-safe in-memory cache of `_loam_peers(peer_id, node_id)`.
 #[derive(Debug, Default)]
 pub(crate) struct PeerCache {
-    node_to_id: HashMap<NodeId, i64>,
-    id_to_node: HashMap<i64, NodeId>,
+    node_to_id: HashMap<NodeId, PeerId>,
+    id_to_node: HashMap<PeerId, NodeId>,
 }
 
 impl PeerCache {
@@ -79,7 +79,8 @@ impl PeerCache {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?;
         for row in rows {
-            let (peer_id, node_bytes) = row?;
+            let (raw_peer_id, node_bytes) = row?;
+            let peer_id = PeerId(raw_peer_id);
             let node_id = NodeId::from_slice(&node_bytes)?;
             cache.node_to_id.insert(node_id, peer_id);
             cache.id_to_node.insert(peer_id, node_id);
@@ -87,7 +88,11 @@ impl PeerCache {
         Ok(cache)
     }
 
-    pub(crate) fn intern(&mut self, conn: &Connection, node_id: NodeId) -> Result<i64, CoreError> {
+    pub(crate) fn intern(
+        &mut self,
+        conn: &Connection,
+        node_id: NodeId,
+    ) -> Result<PeerId, CoreError> {
         if let Some(&id) = self.node_to_id.get(&node_id) {
             return Ok(id);
         }
@@ -100,15 +105,21 @@ impl PeerCache {
         let mut select_stmt = conn
             .prepare_cached("SELECT peer_id FROM _loam_peers WHERE node_id = ?1")
             .map_err(|e| CoreError::InvalidEncoding(format!("sqlite peer select: {e}")))?;
-        let peer_id: i64 = select_stmt
-            .query_row(params![node_id.0.as_slice()], |r| r.get(0))
-            .map_err(|e| CoreError::InvalidEncoding(format!("sqlite peer select exec: {e}")))?;
+        let peer_id = PeerId(
+            select_stmt
+                .query_row(params![node_id.0.as_slice()], |r| r.get(0))
+                .map_err(|e| CoreError::InvalidEncoding(format!("sqlite peer select exec: {e}")))?,
+        );
         self.node_to_id.insert(node_id, peer_id);
         self.id_to_node.insert(peer_id, node_id);
         Ok(peer_id)
     }
 
-    pub(crate) fn resolve(&mut self, conn: &Connection, peer_id: i64) -> Result<NodeId, CoreError> {
+    pub(crate) fn resolve(
+        &mut self,
+        conn: &Connection,
+        peer_id: PeerId,
+    ) -> Result<NodeId, CoreError> {
         if let Some(&node_id) = self.id_to_node.get(&peer_id) {
             return Ok(node_id);
         }
@@ -116,9 +127,9 @@ impl PeerCache {
             .prepare_cached("SELECT node_id FROM _loam_peers WHERE peer_id = ?1")
             .map_err(|e| CoreError::InvalidEncoding(format!("sqlite peer resolve: {e}")))?;
         let node_bytes: Vec<u8> = select_stmt
-            .query_row(params![peer_id], |r| r.get(0))
+            .query_row(params![peer_id.0], |r| r.get(0))
             .map_err(|e| {
-                CoreError::InvalidEncoding(format!("unknown interned peer_id {peer_id}: {e}"))
+                CoreError::InvalidEncoding(format!("unknown interned peer_id {}: {e}", peer_id.0))
             })?;
         let node_id = NodeId::from_slice(&node_bytes)?;
         self.node_to_id.insert(node_id, peer_id);
@@ -495,6 +506,35 @@ pub(crate) fn load_history_blocks(conn: &Connection) -> Result<Vec<EventBlock>, 
         )?);
     }
     Ok(blocks)
+}
+
+pub(crate) fn load_max_history_hlc(conn: &Connection) -> Result<Hlc, LoamError> {
+    let max_hlc_blob: Option<Vec<u8>> =
+        conn.query_row("SELECT MAX(hlc_ts) FROM _loam_history_log", [], |r| {
+            r.get(0)
+        })?;
+    match max_hlc_blob {
+        Some(bytes) => Ok(Hlc::from_slice(&bytes)?),
+        None => Ok(Hlc::ZERO),
+    }
+}
+
+pub(crate) fn upsert_collection_schema(
+    conn: &Connection,
+    collection: &str,
+    schema_blob: &[u8],
+) -> Result<CollectionId, LoamError> {
+    conn.execute(
+        "INSERT INTO _loam_collections (collection, schema_blob) VALUES (?1, ?2)
+         ON CONFLICT(collection) DO UPDATE SET schema_blob = excluded.schema_blob",
+        params![collection, schema_blob],
+    )?;
+    let col_id: i64 = conn.query_row(
+        "SELECT collection_id FROM _loam_collections WHERE collection = ?1",
+        params![collection],
+        |r| r.get(0),
+    )?;
+    Ok(CollectionId(col_id))
 }
 
 pub(crate) fn load_registered_collections_with_ids(

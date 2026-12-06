@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use loam_core::{
     Cid, Clock, DocOp, EventBlock, Hlc, LwwStamp, Mst, MstKey, MstRangeEntry, NodeId, SystemClock,
 };
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags};
 
 use crate::doc_state::{DocStamps, DocState, InlineMetaRow};
 use crate::document::Document;
@@ -22,8 +22,8 @@ use crate::schema::CollectionSchema;
 use crate::storage::{
     CollectionId, PeerId, StorageCaches, check_storage_format_version, delete_dormant_row,
     init_internal_tables, insert_history_block, load_dormant_blob, load_frontier, load_has_dormant,
-    load_history_blocks, load_registered_collections_with_ids, save_frontier,
-    update_inline_meta_row, upsert_dormant_row,
+    load_history_blocks, load_max_history_hlc, load_registered_collections_with_ids, save_frontier,
+    update_inline_meta_row, upsert_collection_schema, upsert_dormant_row,
 };
 use crate::tx::LoamTx;
 
@@ -247,16 +247,7 @@ impl LoamDb {
         }
 
         let caches = StorageCaches::load(&conn)?;
-
-        let max_hlc_blob: Option<Vec<u8>> =
-            conn.query_row("SELECT MAX(hlc_ts) FROM _loam_history_log", [], |r| {
-                r.get(0)
-            })?;
-        let hlc = match max_hlc_blob {
-            Some(bytes) => Hlc::from_slice(&bytes)?,
-            None => Hlc::ZERO,
-        };
-
+        let hlc = load_max_history_hlc(&conn)?;
         let frontier = load_frontier(&conn)?;
 
         Ok(Self {
@@ -345,20 +336,11 @@ impl LoamDb {
 
         let schema_blob = target_schema.to_bytes()?;
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let apply_res = (|| -> Result<i64, LoamError> {
+        let apply_res = (|| -> Result<CollectionId, LoamError> {
             for ddl in &ddl_statements {
                 self.conn.execute_batch(ddl)?;
             }
-            self.conn.execute(
-                "INSERT INTO _loam_collections (collection, schema_blob) VALUES (?1, ?2)
-                 ON CONFLICT(collection) DO UPDATE SET schema_blob = excluded.schema_blob",
-                params![target_schema.name, schema_blob],
-            )?;
-            let col_id: i64 = self.conn.query_row(
-                "SELECT collection_id FROM _loam_collections WHERE collection = ?1",
-                params![target_schema.name],
-                |r| r.get(0),
-            )?;
+            let col_id = upsert_collection_schema(&self.conn, &target_schema.name, &schema_blob)?;
             self.conn.execute_batch("COMMIT;")?;
             Ok(col_id)
         })();
@@ -371,7 +353,7 @@ impl LoamDb {
         };
 
         self.collection_ids
-            .insert(target_schema.name.clone(), CollectionId(col_id));
+            .insert(target_schema.name.clone(), col_id);
         let mut next_schemas = (*self.schemas).clone();
         next_schemas.insert(target_schema.name.clone(), target_schema);
         let shared = Arc::new(next_schemas);
@@ -523,7 +505,7 @@ impl LoamDb {
         let parents: Vec<Cid> = self.frontier.iter().copied().collect();
         let block = EventBlock::new(parents, coalesced.mutations, hlc, self.config.node_id)?;
         let stamp = LwwStamp::new(block.hlc_ts, block.node_id);
-        let local_peer_id = PeerId(self.caches.peers.intern(&self.conn, block.node_id)?);
+        let local_peer_id = self.caches.peers.intern(&self.conn, block.node_id)?;
 
         for (key, op) in &block.mutations {
             let collection = key.collection();
@@ -540,11 +522,11 @@ impl LoamDb {
                     let inline_meta = if let Some(old_inline) = coalesced.updated_meta.get(key) {
                         let mut stamps =
                             DocStamps::from_inline_meta(old_inline, schema, &mut |pid| {
-                                self.caches.peers.resolve(&self.conn, pid)
+                                self.caches.peers.resolve(&self.conn, PeerId(pid))
                             })?;
                         stamps.apply_field_stamps(changed_fields.keys().cloned(), stamp, false);
                         stamps.to_inline_meta(schema, &mut |nid| {
-                            self.caches.peers.intern(&self.conn, nid)
+                            self.caches.peers.intern(&self.conn, nid).map(|p| p.0)
                         })?
                     } else {
                         let dormant_blob = if self.caches.has_dormant {
@@ -559,7 +541,7 @@ impl LoamDb {
                             delete_dormant_row(&self.conn, collection_id, doc_id)?;
                             self.caches.has_dormant = load_has_dormant(&self.conn)?;
                             live_stamps.to_inline_meta(schema, &mut |nid| {
-                                self.caches.peers.intern(&self.conn, nid)
+                                self.caches.peers.intern(&self.conn, nid).map(|p| p.0)
                             })?
                         } else {
                             InlineMetaRow::fresh_live(
@@ -581,14 +563,14 @@ impl LoamDb {
                     })?;
                     let old_stamps =
                         DocStamps::from_inline_meta(&deleted.meta, schema, &mut |pid| {
-                            self.caches.peers.resolve(&self.conn, pid)
+                            self.caches.peers.resolve(&self.conn, PeerId(pid))
                         })?;
                     let mut dormant =
                         DocState::from_live_stamps_and_values(&old_stamps, &deleted.baseline);
                     dormant.apply_delete(stamp, false);
                     let summary = dormant.evaluate(schema);
                     let updated_peer_id =
-                        PeerId(self.caches.peers.intern(&self.conn, summary.updated_by)?);
+                        self.caches.peers.intern(&self.conn, summary.updated_by)?;
                     let state_bytes = dormant.to_bytes()?;
                     upsert_dormant_row(
                         &self.conn,

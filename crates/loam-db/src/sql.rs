@@ -69,12 +69,8 @@ pub(crate) fn validate_exec_sql(
     sql: &str,
     schemas: &HashMap<String, CollectionSchema>,
 ) -> Result<(), LoamError> {
-    let tokens = tokenize_sql_for_write_guard(sql);
-    if tokens
-        .iter()
-        .find(|t| **t != SqlToken::Punct(b';'))
-        .is_some_and(is_tx_control_token)
-    {
+    let tokens = tokenize_sql(sql);
+    if first_non_semicolon_token(&tokens).is_some_and(is_tx_control_token) {
         return Err(LoamError::Aborted(
             "raw transaction/savepoint SQL is forbidden in sql_exec; use LoamDb::tx or LoamTx::savepoint"
                 .to_string(),
@@ -89,6 +85,10 @@ pub(crate) fn validate_exec_sql(
     Ok(())
 }
 
+fn first_non_semicolon_token(tokens: &[SqlToken]) -> Option<&SqlToken> {
+    tokens.iter().find(|t| **t != SqlToken::Punct(b';'))
+}
+
 fn is_tx_control_token(tok: &SqlToken) -> bool {
     tok.is_keyword("BEGIN")
         || tok.is_keyword("COMMIT")
@@ -96,6 +96,10 @@ fn is_tx_control_token(tok: &SqlToken) -> bool {
         || tok.is_keyword("ROLLBACK")
         || tok.is_keyword("SAVEPOINT")
         || tok.is_keyword("RELEASE")
+}
+
+fn is_connection_state_token(tok: &SqlToken) -> bool {
+    tok.is_keyword("PRAGMA") || tok.is_keyword("ATTACH") || tok.is_keyword("DETACH")
 }
 
 fn tokens_have_extra_or_leading_semicolon(tokens: &[SqlToken]) -> bool {
@@ -161,7 +165,7 @@ fn unquote_sql_ident(raw: &str) -> String {
     }
 }
 
-fn tokenize_sql_for_write_guard(sql: &str) -> Vec<SqlToken> {
+fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut tokens = Vec::new();
@@ -380,10 +384,12 @@ fn check_set_clause_targets(tokens: &[SqlToken], mut i: usize) -> Result<usize, 
 
     while i < tokens.len() {
         let tok = &tokens[i];
+        let is_distinct_from =
+            tok.is_keyword("FROM") && i > 0 && tokens[i - 1].is_keyword("DISTINCT");
         if depth == 0
             && (tok.is_keyword("WHERE")
                 || tok.is_keyword("ON")
-                || tok.is_keyword("FROM")
+                || (tok.is_keyword("FROM") && !is_distinct_from)
                 || tok.is_keyword("RETURNING")
                 || tok.is_keyword("ORDER")
                 || tok.is_keyword("LIMIT")
@@ -424,18 +430,20 @@ pub(crate) fn prepare_readonly_stmt<'c>(
     conn: &'c Connection,
     sql: &str,
 ) -> Result<Statement<'c>, LoamError> {
-    if is_transaction_control_sql(sql) {
+    let tokens = tokenize_sql(sql);
+    let leading = first_non_semicolon_token(&tokens);
+    if leading.is_some_and(is_tx_control_token) {
         return Err(LoamError::ReadOnly(
             "transaction-control SQL is forbidden in read-only queries".to_string(),
         ));
     }
-    if has_extra_or_leading_semicolon(sql) {
+    if tokens_have_extra_or_leading_semicolon(&tokens) {
         return Err(LoamError::InvalidQuery(
             "multiple SQL statements or leading semicolons are not allowed in a single query call"
                 .to_string(),
         ));
     }
-    if is_connection_state_sql(sql) {
+    if leading.is_some_and(is_connection_state_token) {
         return Err(LoamError::ReadOnly(
             "PRAGMA / ATTACH / DETACH statements are forbidden in read-only queries; use SELECT ... FROM pragma_*(...) for read-only metadata"
                 .to_string(),
@@ -498,82 +506,4 @@ pub(crate) fn skip_sql_literal_or_comment(bytes: &[u8], i: usize) -> Option<usiz
         }
         _ => None,
     }
-}
-
-/// Returns `true` if `sql` contains any non-whitespace/non-comment token after a `;` (catching
-/// both multi-statement strings like `"SELECT 1; DELETE ..."` and leading-semicolon strings like
-/// `"; SELECT 1"`), while allowing a single trailing `;` and ignoring semicolons inside literals,
-/// quoted identifiers, and comments.
-pub(crate) fn has_extra_or_leading_semicolon(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut seen_semicolon = false;
-
-    while i < len {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => {
-                i += 1;
-            }
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
-            }
-            b';' => {
-                seen_semicolon = true;
-                i += 1;
-            }
-            _ => {
-                if seen_semicolon {
-                    return true;
-                }
-                i = skip_sql_literal_or_comment(bytes, i).unwrap_or(i + 1);
-            }
-        }
-    }
-    false
-}
-
-fn leading_sql_keyword(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' | b';' => {
-                i += 1;
-            }
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
-            }
-            _ => break,
-        }
-    }
-    sql[i..]
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
-}
-
-/// Returns `true` if `sql` starts with a SQLite transaction or savepoint control keyword
-/// (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), ignoring leading whitespace,
-/// semicolons, and SQL comments.
-pub(crate) fn is_transaction_control_sql(sql: &str) -> bool {
-    matches!(
-        leading_sql_keyword(sql).as_str(),
-        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
-    )
-}
-
-fn is_connection_state_sql(sql: &str) -> bool {
-    matches!(
-        leading_sql_keyword(sql).as_str(),
-        "PRAGMA" | "ATTACH" | "DETACH"
-    )
 }
