@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::CoreError;
+use crate::map::{LoamMap, MapDelta, MapOp, check_map_depth};
 use crate::model::{Cid, DocOp, Id, Value};
 
 /// Appends a big-endian `u32` to `buf`.
@@ -175,8 +176,13 @@ impl<'a> BinaryReader<'a> {
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::InvalidEncoding`] if a string or byte slice exceeds `u32::MAX` bytes.
+/// Returns [`CoreError::InvalidEncoding`] if a string/byte slice exceeds `u32::MAX` bytes or a
+/// nested [`LoamMap`] exceeds maximum nesting depth.
 pub fn encode_value(buf: &mut Vec<u8>, value: &Value) -> Result<(), CoreError> {
+    encode_value_depth(buf, value, 0)
+}
+
+fn encode_value_depth(buf: &mut Vec<u8>, value: &Value, depth: usize) -> Result<(), CoreError> {
     match value {
         Value::Null => buf.push(0),
         Value::Bool(v) => {
@@ -199,6 +205,15 @@ pub fn encode_value(buf: &mut Vec<u8>, value: &Value) -> Result<(), CoreError> {
             buf.push(5);
             put_bytes(buf, b)?;
         }
+        Value::Map(map) => {
+            check_map_depth(depth, "LoamMap")?;
+            buf.push(6);
+            put_len(buf, map.len())?;
+            for (key, val) in map.iter() {
+                put_str(buf, key)?;
+                encode_value_depth(buf, val, depth + 1)?;
+            }
+        }
     }
     Ok(())
 }
@@ -207,8 +222,13 @@ pub fn encode_value(buf: &mut Vec<u8>, value: &Value) -> Result<(), CoreError> {
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::InvalidEncoding`] if the tag or payload is malformed.
+/// Returns [`CoreError::InvalidEncoding`] if the tag or payload is malformed or exceeds nesting
+/// depth limits.
 pub fn decode_value(reader: &mut BinaryReader<'_>) -> Result<Value, CoreError> {
+    decode_value_depth(reader, 0)
+}
+
+fn decode_value_depth(reader: &mut BinaryReader<'_>, depth: usize) -> Result<Value, CoreError> {
     match reader.read_u8()? {
         0 => Ok(Value::Null),
         1 => match reader.read_u8()? {
@@ -222,10 +242,98 @@ pub fn decode_value(reader: &mut BinaryReader<'_>) -> Result<Value, CoreError> {
         3 => Ok(Value::Real(f64::from_bits(reader.read_u64()?))),
         4 => Ok(Value::Text(reader.read_str()?)),
         5 => Ok(Value::Bytes(reader.read_vec()?)),
+        6 => {
+            check_map_depth(depth, "LoamMap")?;
+            let count = reader.read_u32()? as usize;
+            let mut entries = BTreeMap::new();
+            for _ in 0..count {
+                let key = reader.read_str()?;
+                let val = decode_value_depth(reader, depth + 1)?;
+                entries.insert(key, val);
+            }
+            Ok(Value::Map(LoamMap::from(entries)))
+        }
         tag => Err(CoreError::InvalidEncoding(format!(
             "unknown Value tag {tag}"
         ))),
     }
+}
+
+/// Encodes a recursive [`MapDelta`] into canonical deterministic bytes.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if any length exceeds `u32::MAX` or nesting depth
+/// exceeds the maximum.
+pub fn encode_map_delta(buf: &mut Vec<u8>, delta: &MapDelta) -> Result<(), CoreError> {
+    encode_map_delta_depth(buf, delta, 0)
+}
+
+fn encode_map_delta_depth(
+    buf: &mut Vec<u8>,
+    delta: &MapDelta,
+    depth: usize,
+) -> Result<(), CoreError> {
+    check_map_depth(depth, "MapDelta")?;
+    buf.push(u8::from(delta.ensure_map));
+    put_len(buf, delta.ops.len())?;
+    for (key, op) in &delta.ops {
+        put_str(buf, key)?;
+        match op {
+            MapOp::Remove => buf.push(0),
+            MapOp::Set(val) => {
+                buf.push(1);
+                encode_value_depth(buf, val, depth + 1)?;
+            }
+            MapOp::Patch(child) => {
+                buf.push(2);
+                encode_map_delta_depth(buf, child, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a recursive [`MapDelta`] from a [`BinaryReader`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if malformed or exceeding nesting depth limits.
+pub fn decode_map_delta(reader: &mut BinaryReader<'_>) -> Result<MapDelta, CoreError> {
+    decode_map_delta_depth(reader, 0)
+}
+
+fn decode_map_delta_depth(
+    reader: &mut BinaryReader<'_>,
+    depth: usize,
+) -> Result<MapDelta, CoreError> {
+    check_map_depth(depth, "MapDelta")?;
+    let ensure_map = match reader.read_u8()? {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(CoreError::InvalidEncoding(format!(
+                "invalid MapDelta ensure_map flag {other}"
+            )));
+        }
+    };
+    let count = reader.read_u32()? as usize;
+    let mut ops = BTreeMap::new();
+    for _ in 0..count {
+        let key = reader.read_str()?;
+        let op = match reader.read_u8()? {
+            0 => MapOp::Remove,
+            1 => MapOp::Set(decode_value_depth(reader, depth + 1)?),
+            2 => MapOp::Patch(decode_map_delta_depth(reader, depth + 1)?),
+            tag => {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "unknown MapOp tag {tag}"
+                )));
+            }
+        };
+        ops.insert(key, op);
+    }
+    Ok(MapDelta { ops, ensure_map })
 }
 
 /// Encodes sorted `parents` CIDs into canonical deterministic bytes.
@@ -268,6 +376,26 @@ pub fn decode_parents(bytes: &[u8]) -> Result<Vec<Cid>, CoreError> {
     Ok(out)
 }
 
+fn encode_fields(buf: &mut Vec<u8>, fields: &BTreeMap<String, Value>) -> Result<(), CoreError> {
+    put_len(buf, fields.len())?;
+    for (field_name, val) in fields {
+        put_str(buf, field_name)?;
+        encode_value(buf, val)?;
+    }
+    Ok(())
+}
+
+fn decode_fields(reader: &mut BinaryReader<'_>) -> Result<BTreeMap<String, Value>, CoreError> {
+    let field_count = reader.read_u32()? as usize;
+    let mut fields = BTreeMap::new();
+    for _ in 0..field_count {
+        let field_name = reader.read_str()?;
+        let val = decode_value(reader)?;
+        fields.insert(field_name, val);
+    }
+    Ok(fields)
+}
+
 /// Encodes a canonical **Document** mutation map into deterministic binary bytes.
 ///
 /// # Errors
@@ -283,10 +411,20 @@ pub fn encode_mutations(mutations: &BTreeMap<Id, DocOp>) -> Result<Vec<u8>, Core
             DocOp::DeleteDoc => buf.push(0),
             DocOp::Upsert(fields) => {
                 buf.push(1);
-                put_len(&mut buf, fields.len())?;
-                for (field_name, val) in fields {
+                encode_fields(&mut buf, fields)?;
+            }
+            DocOp::Patch { fields, maps } => {
+                buf.push(2);
+                encode_fields(&mut buf, fields)?;
+                put_len(&mut buf, maps.len())?;
+                for (field_name, delta) in maps {
+                    if fields.contains_key(field_name) {
+                        return Err(CoreError::InvalidEncoding(format!(
+                            "DocOp::Patch field '{field_name}' cannot appear in both fields and maps"
+                        )));
+                    }
                     put_str(&mut buf, field_name)?;
-                    encode_value(&mut buf, val)?;
+                    encode_map_delta(&mut buf, delta)?;
                 }
             }
         }
@@ -308,15 +446,22 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> 
         let id = reader.read_str()?;
         let op = match reader.read_u8()? {
             0 => DocOp::DeleteDoc,
-            1 => {
-                let field_count = reader.read_u32()? as usize;
-                let mut fields = BTreeMap::new();
-                for _ in 0..field_count {
+            1 => DocOp::Upsert(decode_fields(&mut reader)?),
+            2 => {
+                let fields = decode_fields(&mut reader)?;
+                let map_count = reader.read_u32()? as usize;
+                let mut maps = BTreeMap::new();
+                for _ in 0..map_count {
                     let field_name = reader.read_str()?;
-                    let val = decode_value(&mut reader)?;
-                    fields.insert(field_name, val);
+                    if fields.contains_key(&field_name) {
+                        return Err(CoreError::InvalidEncoding(format!(
+                            "DocOp::Patch field '{field_name}' appears in both fields and maps"
+                        )));
+                    }
+                    let delta = decode_map_delta(&mut reader)?;
+                    maps.insert(field_name, delta);
                 }
-                DocOp::Upsert(fields)
+                DocOp::Patch { fields, maps }
             }
             tag => {
                 return Err(CoreError::InvalidEncoding(format!(

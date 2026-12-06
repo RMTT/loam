@@ -1,10 +1,11 @@
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use loam_core::{
-    Cid, Clock, DocOp, EventBlock, Hlc, LwwStamp, Mst, MstKey, MstRangeEntry, NodeId, SystemClock,
+    Cid, Clock, DocOp, EventBlock, Hlc, Id, LwwStamp, Mst, MstKey, MstRangeEntry, NodeId,
+    SystemClock,
 };
 use rusqlite::{Connection, OpenFlags};
 
@@ -547,9 +548,24 @@ impl LoamDb {
         let conn = &self.conn;
         let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
         let doc_meta = self.doc_meta.ensure_loaded(|| DocMetaStore::load(conn))?;
+
+        let mut mutations = coalesced.mutations;
+        let mut revived_dormant: HashMap<Id, DocState> = HashMap::new();
+        for (key, op) in &mut mutations {
+            if coalesced.updated_meta.contains_key(key) || matches!(op, DocOp::DeleteDoc) {
+                continue;
+            }
+            let (_, entry) = self.catalog.get_entry(key.collection())?;
+            if let Some(blob) = doc_meta.load_dormant_blob(conn, entry.id, key.as_str())? {
+                let dormant = DocState::from_bytes(&blob)?;
+                dormant.rewrite_revival_op(op);
+                revived_dormant.insert(key.clone(), dormant);
+            }
+        }
+
         let hlc = self.hlc.tick(self.config.clock.now_ms())?;
         let parents: Vec<Cid> = self.frontier.iter().copied().collect();
-        let block = EventBlock::new(parents, coalesced.mutations, hlc, self.config.node_id)?;
+        let block = EventBlock::new(parents, mutations, hlc, self.config.node_id)?;
         let stamp = LwwStamp::new(block.hlc_ts, block.node_id);
         let local_peer_id = doc_meta.intern_peer(conn, block.node_id)?;
 
@@ -560,21 +576,12 @@ impl LoamDb {
             let collection_id = entry.id;
 
             match op {
-                DocOp::Upsert(changed_fields) => {
+                DocOp::Upsert(_) | DocOp::Patch { .. } => {
                     let inline_meta = if let Some(old_inline) = coalesced.updated_meta.get(key) {
-                        doc_meta.advance_live_inline_meta(
-                            conn,
-                            old_inline,
-                            schema,
-                            entry,
-                            changed_fields.keys().map(String::as_str),
-                            stamp,
-                        )?
-                    } else if let Some(blob) =
-                        doc_meta.load_dormant_blob(conn, collection_id, doc_id)?
-                    {
-                        let mut dormant = DocState::from_bytes(&blob)?;
-                        dormant.apply_upsert(changed_fields, stamp, false);
+                        doc_meta
+                            .advance_live_inline_meta(conn, old_inline, schema, entry, op, stamp)?
+                    } else if let Some(mut dormant) = revived_dormant.remove(key) {
+                        dormant.apply_doc_op(op, stamp, false);
                         let live_stamps = dormant.to_live_stamps(schema);
                         doc_meta.delete_dormant_row(conn, collection_id, doc_id)?;
                         doc_meta.encode_inline_stamps(conn, &live_stamps, schema)?
@@ -586,7 +593,6 @@ impl LoamDb {
                             false,
                         )?
                     };
-
                     update_inline_meta_row(
                         conn,
                         &entry.update_inline_meta_sql,

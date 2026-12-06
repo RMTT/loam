@@ -494,6 +494,7 @@ impl CollectionSchema {
                 FieldType::Real => 2,
                 FieldType::Text => 3,
                 FieldType::Bytes => 4,
+                FieldType::Map => 5,
             };
             buf.push(tag);
             buf.push(u8::from(field.nullable));
@@ -536,6 +537,7 @@ impl CollectionSchema {
                 2 => FieldType::Real,
                 3 => FieldType::Text,
                 4 => FieldType::Bytes,
+                5 => FieldType::Map,
                 other => {
                     return Err(CoreError::InvalidEncoding(format!(
                         "unknown FieldType tag {other}"

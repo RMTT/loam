@@ -4,18 +4,19 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use loam_core::codec::{decode_parents, encode_parents};
-use loam_core::{Cid, CoreError, EventBlock, Hlc, LwwStamp, NodeId};
+use loam_core::{Cid, CoreError, DocOp, EventBlock, Hlc, LwwStamp, NodeId};
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::doc_state::{DocMetaSummary, DocStamps, FieldStamp, InlineMetaRow, PeerId, PeerLookup};
 use crate::error::LoamError;
+use crate::hooks::LiveUpdateCapture;
 use crate::mst_store::init_mst_tables;
 use crate::schema::{
     CollectionSchema, DOC_ID_COLUMN, LOAM_DELTAS_COLUMN, LOAM_FLAGS_COLUMN, LOAM_HLC_COLUMN,
     LOAM_PEER_COLUMN,
 };
-use crate::tx::value_to_ref;
+use crate::tx::value_to_sql;
 
 pub(crate) const STORAGE_FORMAT_VERSION: u32 = 1;
 pub(crate) const STMT_CACHE_CAPACITY: usize = 128;
@@ -225,23 +226,24 @@ impl DocMetaStore {
         stamps.to_inline_meta(schema, &mut |nid| self.peers.intern(conn, nid))
     }
 
-    pub(crate) fn advance_live_inline_meta<'a>(
+    pub(crate) fn advance_live_inline_meta(
         &mut self,
         conn: &Connection,
-        old_inline: &InlineMetaRow,
+        capture: &LiveUpdateCapture,
         schema: &CollectionSchema,
         entry: &CatalogEntry,
-        changed_fields: impl IntoIterator<Item = &'a str>,
+        op: &DocOp,
         stamp: LwwStamp,
     ) -> Result<InlineMetaRow, LoamError> {
         let mut lookup = SqlitePeerLookup {
             conn,
             peers: &mut self.peers,
         };
-        old_inline.advance_live_fields(
+        capture.meta.advance_live_mutations(
             schema,
             &entry.field_indices,
-            changed_fields,
+            op,
+            &capture.pre_tx_maps,
             FieldStamp {
                 stamp,
                 is_stable: false,
@@ -566,7 +568,7 @@ pub(crate) fn promote_extra_fields_on_upgrade(
         });
         for (idx, (col_name, val)) in promoted_values.iter().enumerate() {
             set_clauses.push(format!("\"{col_name}\" = ?{}", idx + 5));
-            param_refs.push(value_to_ref(val));
+            param_refs.push(value_to_sql(val)?);
         }
         let id_placeholder = 5 + promoted_values.len();
         param_refs.push(ToSqlOutput::Borrowed(ValueRef::Text(doc_id.as_bytes())));

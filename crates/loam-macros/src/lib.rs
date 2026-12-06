@@ -363,13 +363,14 @@ fn impl_document(
 }
 
 #[derive(Clone, Copy)]
-enum ScalarKind<'a> {
+enum FieldKind<'a> {
     String,
     I64,
     I32,
     Bool,
     F64,
     Bytes,
+    Map,
     TypedId(&'a Type),
 }
 
@@ -397,18 +398,19 @@ fn unwrap_option_type(ty: &Type) -> Option<&Type> {
     single_type_arg(&last.arguments)
 }
 
-fn parse_scalar_kind(ty: &Type) -> Option<ScalarKind<'_>> {
+fn parse_field_kind(ty: &Type) -> Option<FieldKind<'_>> {
     let Type::Path(tp) = ty else {
         return None;
     };
     let last = tp.path.segments.last()?;
     match last.ident.to_string().as_str() {
-        "String" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::String),
-        "i64" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::I64),
-        "i32" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::I32),
-        "bool" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::Bool),
-        "f64" if matches!(last.arguments, PathArguments::None) => Some(ScalarKind::F64),
-        "Id" => single_type_arg(&last.arguments).map(ScalarKind::TypedId),
+        "String" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::String),
+        "i64" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::I64),
+        "i32" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::I32),
+        "bool" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::Bool),
+        "f64" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::F64),
+        "LoamMap" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::Map),
+        "Id" => single_type_arg(&last.arguments).map(FieldKind::TypedId),
         "Vec" => {
             if let Some(Type::Path(inner_tp)) = single_type_arg(&last.arguments)
                 && inner_tp
@@ -417,7 +419,7 @@ fn parse_scalar_kind(ty: &Type) -> Option<ScalarKind<'_>> {
                     .last()
                     .is_some_and(|s| s.ident == "u8" && matches!(s.arguments, PathArguments::None))
             {
-                return Some(ScalarKind::Bytes);
+                return Some(FieldKind::Bytes);
             }
             None
         }
@@ -440,30 +442,32 @@ fn classify_field_type(
         Some(inner) => (inner, true),
         None => (ty, false),
     };
-    let Some(kind) = parse_scalar_kind(inner_ty) else {
+    let Some(kind) = parse_field_kind(inner_ty) else {
         return Err(syn::Error::new_spanned(
             ty,
-            "unsupported field type in #[collection] (supported: String, i64, i32, bool, f64, Vec<u8>, Id<T>, Option<T>)",
+            "unsupported field type in #[collection] (supported: String, i64, i32, bool, f64, Vec<u8>, LoamMap, Id<T>, Option<T>)",
         ));
     };
 
     let field_ty = match &kind {
-        ScalarKind::String | ScalarKind::TypedId(_) => quote!(#rt::FieldType::Text),
-        ScalarKind::I64 | ScalarKind::I32 => quote!(#rt::FieldType::Integer),
-        ScalarKind::Bool => quote!(#rt::FieldType::Bool),
-        ScalarKind::F64 => quote!(#rt::FieldType::Real),
-        ScalarKind::Bytes => quote!(#rt::FieldType::Bytes),
+        FieldKind::String | FieldKind::TypedId(_) => quote!(#rt::FieldType::Text),
+        FieldKind::I64 | FieldKind::I32 => quote!(#rt::FieldType::Integer),
+        FieldKind::Bool => quote!(#rt::FieldType::Bool),
+        FieldKind::F64 => quote!(#rt::FieldType::Real),
+        FieldKind::Bytes => quote!(#rt::FieldType::Bytes),
+        FieldKind::Map => quote!(#rt::FieldType::Map),
     };
 
     let val_ident = Ident::new("__loam_val", Span::call_site());
     let wrap_val = match &kind {
-        ScalarKind::String => quote!(#rt::Value::Text(#val_ident.clone())),
-        ScalarKind::I64 => quote!(#rt::Value::Integer(*#val_ident)),
-        ScalarKind::I32 => quote!(#rt::Value::Integer(::std::convert::From::from(*#val_ident))),
-        ScalarKind::Bool => quote!(#rt::Value::Bool(*#val_ident)),
-        ScalarKind::F64 => quote!(#rt::Value::Real(*#val_ident)),
-        ScalarKind::Bytes => quote!(#rt::Value::Bytes(#val_ident.clone())),
-        ScalarKind::TypedId(_) => quote!(#rt::Value::Text(#val_ident.as_str().to_owned())),
+        FieldKind::String => quote!(#rt::Value::Text(#val_ident.clone())),
+        FieldKind::I64 => quote!(#rt::Value::Integer(*#val_ident)),
+        FieldKind::I32 => quote!(#rt::Value::Integer(::std::convert::From::from(*#val_ident))),
+        FieldKind::Bool => quote!(#rt::Value::Bool(*#val_ident)),
+        FieldKind::F64 => quote!(#rt::Value::Real(*#val_ident)),
+        FieldKind::Bytes => quote!(#rt::Value::Bytes(#val_ident.clone())),
+        FieldKind::Map => quote!(#rt::Value::Map(#val_ident.clone())),
+        FieldKind::TypedId(_) => quote!(#rt::Value::Text(#val_ident.as_str().to_owned())),
     };
 
     let to_val = if is_option {
@@ -480,15 +484,32 @@ fn classify_field_type(
         }}
     };
 
+    let parse_map_json = quote! {
+        |__loam_json: ::std::string::String| {
+            #rt::LoamMap::from_json(&__loam_json).map_err(|e| {
+                #rt::rusqlite::Error::FromSqlConversionFailure(
+                    #col_idx,
+                    #rt::rusqlite::types::Type::Text,
+                    ::std::boxed::Box::new(e),
+                )
+            })
+        }
+    };
     let from_row = match (&kind, is_option) {
-        (ScalarKind::Bool, false) => quote!(row.get::<_, i64>(#col_idx)? != 0),
-        (ScalarKind::Bool, true) => {
+        (FieldKind::Bool, false) => quote!(row.get::<_, i64>(#col_idx)? != 0),
+        (FieldKind::Bool, true) => {
             quote!(row.get::<_, ::std::option::Option<i64>>(#col_idx)?.map(|v| v != 0))
         }
-        (ScalarKind::TypedId(target_ty), false) => {
+        (FieldKind::Map, false) => {
+            quote!((#parse_map_json)(row.get::<_, ::std::string::String>(#col_idx)?)?)
+        }
+        (FieldKind::Map, true) => {
+            quote!(row.get::<_, ::std::option::Option<::std::string::String>>(#col_idx)?.map(#parse_map_json).transpose()?)
+        }
+        (FieldKind::TypedId(target_ty), false) => {
             quote!(<#target_ty as #rt::Document>::id(row.get::<_, ::std::string::String>(#col_idx)?))
         }
-        (ScalarKind::TypedId(target_ty), true) => {
+        (FieldKind::TypedId(target_ty), true) => {
             quote!(row.get::<_, ::std::option::Option<::std::string::String>>(#col_idx)?.map(<#target_ty as #rt::Document>::id))
         }
         _ => quote!(row.get(#col_idx)?),

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use loam_core::{CoreError, DocOp, FieldType, Hlc, Id, Value};
+use loam_core::{CoreError, DocOp, FieldType, Hlc, Id, LoamMap, Value};
 use rusqlite::Connection;
 use rusqlite::hooks::PreUpdateCase;
 use rusqlite::types::ValueRef;
@@ -48,13 +48,22 @@ pub(crate) struct DeletedDocCapture {
     pub(crate) baseline: BTreeMap<String, Value>,
 }
 
+/// Pre-transaction inline CRDT metadata and any pre-tx `LoamMap` baselines for an updated
+/// **Document**, captured from `sqlite3_preupdate_old`.
+#[derive(Debug)]
+pub(crate) struct LiveUpdateCapture {
+    pub(crate) meta: InlineMetaRow,
+    pub(crate) pre_tx_maps: BTreeMap<String, LoamMap>,
+}
+
 /// Coalesced transaction payload drained from [`HookState`] prior to sealing.
 #[derive(Debug, Default)]
 pub(crate) struct CoalescedTx {
     pub(crate) mutations: BTreeMap<Id, DocOp>,
-    /// Pre-transaction inline CRDT metadata captured from `sqlite3_preupdate_old` for updated
-    /// **Document**s, eliminating live-row `SELECT`s during `seal_local_mutations`.
-    pub(crate) updated_meta: HashMap<Id, InlineMetaRow>,
+    /// Pre-transaction inline CRDT metadata (and pre-tx `LoamMap` baselines for patched maps)
+    /// captured from `sqlite3_preupdate_old`, eliminating live-row `SELECT`s during
+    /// `seal_local_mutations`.
+    pub(crate) updated_meta: HashMap<Id, LiveUpdateCapture>,
     /// Pre-delete metadata + domain field baselines for `DeleteDoc` entries (including `_id`
     /// renames), bundled together so `_loam_dormant_state` writes need zero extra SQL reads.
     pub(crate) deleted_docs: HashMap<Id, DeletedDocCapture>,
@@ -354,15 +363,12 @@ impl HookState {
                     orig_touched,
                     current_touched,
                 } => {
-                    let mut diff = BTreeMap::new();
-                    for (field_name, new_val) in current_touched {
-                        if orig_touched.get(&field_name) != Some(&new_val) {
-                            diff.insert(field_name, new_val);
-                        }
-                    }
-                    if !diff.is_empty() {
-                        out.updated_meta.insert(key.clone(), meta);
-                        out.mutations.insert(key, DocOp::Upsert(diff));
+                    if let Some((op, pre_tx_maps)) =
+                        build_diff_doc_op(&orig_touched, current_touched)
+                    {
+                        out.updated_meta
+                            .insert(key.clone(), LiveUpdateCapture { meta, pre_tx_maps });
+                        out.mutations.insert(key, op);
                     }
                 }
                 TrackedDoc::Full {
@@ -386,15 +392,10 @@ impl HookState {
                     current: Some(new_fields),
                     needs_meta_restore,
                 } => {
-                    let mut diff = BTreeMap::new();
-                    for (field_name, new_val) in new_fields {
-                        if orig_fields.get(&field_name) != Some(&new_val) {
-                            diff.insert(field_name, new_val);
-                        }
-                    }
-                    if !diff.is_empty() {
-                        out.updated_meta.insert(key.clone(), meta);
-                        out.mutations.insert(key, DocOp::Upsert(diff));
+                    if let Some((op, pre_tx_maps)) = build_diff_doc_op(&orig_fields, new_fields) {
+                        out.updated_meta
+                            .insert(key.clone(), LiveUpdateCapture { meta, pre_tx_maps });
+                        out.mutations.insert(key, op);
                     } else if needs_meta_restore {
                         out.restore_noop_meta.push((key, meta));
                     }
@@ -638,9 +639,11 @@ fn value_refs_unchanged(
         (ValueRef::Real(a), ValueRef::Real(b), FieldType::Real) => {
             Ok(Value::Real(a) == Value::Real(b))
         }
-        (ValueRef::Text(a), ValueRef::Text(b), FieldType::Text) if a == b => std::str::from_utf8(a)
-            .map(|_| true)
-            .map_err(|e| format!("invalid UTF-8: {e}")),
+        (ValueRef::Text(a), ValueRef::Text(b), FieldType::Text | FieldType::Map) if a == b => {
+            std::str::from_utf8(a)
+                .map(|_| true)
+                .map_err(|e| format!("invalid UTF-8: {e}"))
+        }
         (ValueRef::Blob(a), ValueRef::Blob(b), FieldType::Bytes) => Ok(a == b),
         _ => Ok(false),
     }
@@ -696,9 +699,43 @@ pub(crate) fn value_ref_to_value(v: ValueRef<'_>, expected: FieldType) -> Result
         (ValueRef::Text(t), FieldType::Text) => std::str::from_utf8(t)
             .map(|s| Value::Text(s.to_owned()))
             .map_err(|e| format!("invalid UTF-8: {e}")),
+        (ValueRef::Text(t), FieldType::Map) => std::str::from_utf8(t)
+            .map_err(|e| format!("invalid UTF-8: {e}"))
+            .and_then(|s| LoamMap::from_json(s).map_err(|e| e.to_string()))
+            .map(Value::Map),
         (ValueRef::Blob(b), FieldType::Bytes) => Ok(Value::Bytes(b.to_vec())),
         (actual, exp) => Err(format!(
             "storage class {actual:?} incompatible with {exp:?}"
         )),
+    }
+}
+
+fn build_diff_doc_op(
+    orig: &BTreeMap<String, Value>,
+    current: BTreeMap<String, Value>,
+) -> Option<(DocOp, BTreeMap<String, LoamMap>)> {
+    let mut fields = BTreeMap::new();
+    let mut maps = BTreeMap::new();
+    let mut pre_tx_maps = BTreeMap::new();
+    for (field_name, new_val) in current {
+        match (orig.get(&field_name), new_val) {
+            (Some(old_val), new_v) if old_val == &new_v => {}
+            (Some(Value::Map(old_map)), Value::Map(new_map)) => {
+                if let Some(delta) = LoamMap::diff(old_map, &new_map) {
+                    pre_tx_maps.insert(field_name.clone(), old_map.clone());
+                    maps.insert(field_name, delta);
+                }
+            }
+            (_, new_v) => {
+                fields.insert(field_name, new_v);
+            }
+        }
+    }
+    if fields.is_empty() && maps.is_empty() {
+        None
+    } else if maps.is_empty() {
+        Some((DocOp::Upsert(fields), pre_tx_maps))
+    } else {
+        Some((DocOp::Patch { fields, maps }, pre_tx_maps))
     }
 }

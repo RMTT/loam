@@ -206,9 +206,10 @@ impl<'a> LoamTx<'a> {
         let mut param_refs: Vec<ToSqlOutput<'b>> = Vec::with_capacity(1 + schema.fields.len());
         param_refs.push(ToSqlOutput::Borrowed(ValueRef::Text(doc_id.as_bytes())));
         for field_def in &schema.fields {
-            let val_ref = fields
-                .get(&field_def.name)
-                .map_or(ToSqlOutput::Borrowed(ValueRef::Null), value_to_ref);
+            let val_ref = match fields.get(&field_def.name) {
+                Some(val) => value_to_sql(val)?,
+                None => ToSqlOutput::Borrowed(ValueRef::Null),
+            };
             param_refs.push(val_ref);
         }
         Ok((schema, param_refs))
@@ -246,7 +247,7 @@ impl<'a> LoamTx<'a> {
                 sql.push_str(", ");
             }
             let _ = write!(sql, "\"{field_name}\" = ?{}", idx + 2);
-            param_refs.push(value_to_ref(val));
+            param_refs.push(value_to_sql(val)?);
         }
         let _ = write!(sql, " WHERE \"{DOC_ID_COLUMN}\" = ?1");
         let updated = self.run_statement(|conn| {
@@ -357,13 +358,14 @@ fn build_insert_sql(schema: &CollectionSchema, upsert: bool) -> String {
     sql
 }
 
-pub(crate) fn value_to_ref(val: &Value) -> ToSqlOutput<'_> {
-    ToSqlOutput::Borrowed(match val {
-        Value::Null => ValueRef::Null,
-        Value::Bool(b) => ValueRef::Integer(i64::from(*b)),
-        Value::Integer(n) => ValueRef::Integer(*n),
-        Value::Real(f) => ValueRef::Real(*f),
-        Value::Text(s) => ValueRef::Text(s.as_bytes()),
-        Value::Bytes(b) => ValueRef::Blob(b.as_slice()),
+pub(crate) fn value_to_sql(val: &Value) -> Result<ToSqlOutput<'_>, LoamError> {
+    Ok(match val {
+        Value::Null => ToSqlOutput::Borrowed(ValueRef::Null),
+        Value::Bool(b) => ToSqlOutput::Borrowed(ValueRef::Integer(i64::from(*b))),
+        Value::Integer(n) => ToSqlOutput::Borrowed(ValueRef::Integer(*n)),
+        Value::Real(f) => ToSqlOutput::Borrowed(ValueRef::Real(*f)),
+        Value::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
+        Value::Bytes(b) => ToSqlOutput::Borrowed(ValueRef::Blob(b.as_slice())),
+        Value::Map(m) => ToSqlOutput::Owned(rusqlite::types::Value::Text(m.to_json()?)),
     })
 }

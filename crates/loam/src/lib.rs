@@ -44,8 +44,8 @@
 //! ```
 
 pub use loam_core::{
-    Cid, Clock, CoreError, DocOp, EMPTY_ROOT_HASH, EventBlock, FieldType, Fields, Hlc, Id,
-    LwwStamp, ManualClock, MstKey, MstRangeEntry, NodeId, SystemClock, Value,
+    Cid, Clock, CoreError, DocOp, EMPTY_ROOT_HASH, EventBlock, FieldType, Fields, Hlc, Id, LoamMap,
+    LwwStamp, ManualClock, MapDelta, MapOp, MstKey, MstRangeEntry, NodeId, SystemClock, Value,
 };
 pub use loam_db::{
     CollectionSchema, DEFAULT_WAL_AUTOCHECKPOINT, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget,

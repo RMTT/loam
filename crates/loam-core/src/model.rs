@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::clock::{Hlc, NodeId};
 use crate::codec::{decode_mutations, decode_parents, encode_mutations, encode_parents};
 use crate::error::CoreError;
+use crate::map::{LoamMap, MapDelta};
 
 /// 32-byte SHA-256 content identifier for an [`EventBlock`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -49,7 +50,7 @@ impl fmt::Display for Cid {
     }
 }
 
-/// Supported scalar field types on a Loam **Document** (projected to **Present Table** columns).
+/// Supported field types on a Loam **Document** (projected to **Present Table** columns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FieldType {
     /// Boolean value (projected to SQLite `INTEGER` `0` or `1`).
@@ -62,6 +63,8 @@ pub enum FieldType {
     Text,
     /// Arbitrary byte buffer (`BLOB`).
     Bytes,
+    /// Recursive CRDT map (projected to SQLite JSON `TEXT`).
+    Map,
 }
 
 impl FieldType {
@@ -71,7 +74,7 @@ impl FieldType {
         match self {
             Self::Bool | Self::Integer => "INTEGER",
             Self::Real => "REAL",
-            Self::Text => "TEXT",
+            Self::Text | Self::Map => "TEXT",
             Self::Bytes => "BLOB",
         }
     }
@@ -92,6 +95,8 @@ pub enum Value {
     Text(String),
     /// Raw binary bytes.
     Bytes(Vec<u8>),
+    /// Recursive [`LoamMap`] holding scalar values and nested [`LoamMap`]s.
+    Map(LoamMap),
 }
 
 impl Value {
@@ -125,6 +130,7 @@ impl PartialEq for Value {
             }
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Bytes(a), Self::Bytes(b)) => a == b,
+            (Self::Map(a), Self::Map(b)) => a == b,
             _ => false,
         }
     }
@@ -177,6 +183,12 @@ impl From<Vec<u8>> for Value {
 impl From<&[u8]> for Value {
     fn from(v: &[u8]) -> Self {
         Self::Bytes(v.to_vec())
+    }
+}
+
+impl From<LoamMap> for Value {
+    fn from(v: LoamMap) -> Self {
+        Self::Map(v)
     }
 }
 
@@ -455,6 +467,13 @@ impl<'de, T> Deserialize<'de> for Id<T> {
 pub enum DocOp {
     /// Upsert of one or more field values on the target **Document**.
     Upsert(BTreeMap<String, Value>),
+    /// Combined field upserts and minimal recursive [`MapDelta`] operations on `LoamMap` fields.
+    Patch {
+        /// Scalar (or whole-field `Null`/initial) field assignments.
+        fields: BTreeMap<String, Value>,
+        /// Per-key recursive CRDT deltas on [`FieldType::Map`] fields.
+        maps: BTreeMap<String, MapDelta>,
+    },
     /// Full **Document** deletion tombstone.
     DeleteDoc,
 }
