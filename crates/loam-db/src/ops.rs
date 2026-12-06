@@ -365,15 +365,18 @@ pub trait Writer: Reader + sealed::WriterSealed {
     /// C `sqlite3_preupdate_hook`, returning the number of affected rows.
     ///
     /// Raw transaction-control statements (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`,
-    /// `RELEASE`), multi-statement / leading-semicolon strings, and result-returning statements
-    /// (e.g. `SELECT` or `RETURNING`) are rejected so C-hook capture stays consistent with
-    /// SQLite; use [`crate::LoamDb::tx`] and [`crate::LoamTx::savepoint`] for transactions.
+    /// `RELEASE`), multi-statement / leading-semicolon strings, result-returning statements
+    /// (e.g. `SELECT` or `RETURNING`), positional `INSERT`/`REPLACE` without an explicit column
+    /// list on replicated **Present Table**s, and write targets referencing Loam's internal
+    /// `_loam_*` CRDT columns are rejected so C-hook capture stays consistent with SQLite; use
+    /// [`crate::LoamDb::tx`] and [`crate::LoamTx::savepoint`] for transactions.
     ///
     /// # Errors
     ///
     /// Returns [`LoamError::Aborted`] on raw transaction-control SQL, [`LoamError::InvalidQuery`]
-    /// on multi-statement, leading-semicolon, or result-returning SQL, or [`LoamError::Sqlite`]
-    /// if SQLite execution fails.
+    /// on multi-statement, leading-semicolon, result-returning, positional replicated
+    /// `INSERT`/`REPLACE`, or `_loam_*`-mutating SQL, or [`LoamError::Sqlite`] if SQLite
+    /// execution fails.
     fn sql_exec<P: Params>(&mut self, sql: &str, params: P) -> Result<usize, LoamError> {
         validate_exec_sql(sql, self.read_ctx().schemas)?;
         self.with_write_tx(|tx| tx.exec_sql(sql, params))
@@ -574,15 +577,18 @@ macro_rules! impl_inherent_write {
         /// SQLite's C `sqlite3_preupdate_hook`, returning the number of affected rows.
         ///
         /// Raw transaction-control statements (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`,
-        /// `RELEASE`), multi-statement / leading-semicolon strings, and result-returning
-        /// statements (e.g. `SELECT` or `RETURNING`) are rejected; use [`crate::LoamDb::tx`] and
+        /// `RELEASE`), multi-statement / leading-semicolon strings, result-returning statements
+        /// (e.g. `SELECT` or `RETURNING`), positional `INSERT`/`REPLACE` without an explicit
+        /// column list on replicated **Present Table**s, and write targets referencing Loam's
+        /// internal `_loam_*` CRDT columns are rejected; use [`crate::LoamDb::tx`] and
         /// [`crate::LoamTx::savepoint`] for transactions.
         ///
         /// # Errors
         ///
         /// Returns [`crate::LoamError::Aborted`] on raw transaction-control SQL,
-        /// [`crate::LoamError::InvalidQuery`] on multi-statement, leading-semicolon, or
-        /// result-returning SQL, or [`crate::LoamError::Sqlite`] if SQLite execution fails.
+        /// [`crate::LoamError::InvalidQuery`] on multi-statement, leading-semicolon,
+        /// result-returning, positional replicated `INSERT`/`REPLACE`, or `_loam_*`-mutating SQL,
+        /// or [`crate::LoamError::Sqlite`] if SQLite execution fails.
         pub fn sql_exec<P: rusqlite::Params>(
             &mut self,
             sql: &str,

@@ -18,7 +18,51 @@ const OPS_BLOB_TAG_RAW: u8 = 0x00;
 const OPS_BLOB_TAG_ZSTD: u8 = 0x01;
 const OPS_ZSTD_LEVEL: i32 = 3;
 
-pub(crate) type LoadedCollections = (HashMap<String, CollectionSchema>, HashMap<String, i64>);
+/// Internal typed primary key for `_loam_collections.collection_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CollectionId(pub(crate) i64);
+
+/// Internal typed primary key for `_loam_peers.peer_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PeerId(pub(crate) i64);
+
+pub(crate) type LoadedCollections = (
+    HashMap<String, CollectionSchema>,
+    HashMap<String, CollectionId>,
+);
+
+/// Rollback-safe bundle of in-memory storage caches (`PeerCache` + `has_dormant`) kept in sync
+/// with SQLite across commits and rollbacks.
+#[derive(Debug, Default)]
+pub(crate) struct StorageCaches {
+    pub(crate) peers: PeerCache,
+    pub(crate) has_dormant: bool,
+    needs_reload: bool,
+}
+
+impl StorageCaches {
+    pub(crate) fn load(conn: &Connection) -> Result<Self, LoamError> {
+        Ok(Self {
+            peers: PeerCache::load(conn)?,
+            has_dormant: load_has_dormant(conn)?,
+            needs_reload: false,
+        })
+    }
+
+    pub(crate) fn reload_best_effort(&mut self, conn: &Connection) {
+        match Self::load(conn) {
+            Ok(reloaded) => *self = reloaded,
+            Err(_) => self.needs_reload = true,
+        }
+    }
+
+    pub(crate) fn ensure_loaded(&mut self, conn: &Connection) -> Result<(), LoamError> {
+        if self.needs_reload {
+            *self = Self::load(conn)?;
+        }
+        Ok(())
+    }
+}
 
 /// Rollback-safe in-memory cache of `_loam_peers(peer_id, node_id)`.
 #[derive(Debug, Default)]
@@ -279,7 +323,7 @@ pub(crate) fn load_has_dormant(conn: &Connection) -> Result<bool, LoamError> {
 
 pub(crate) fn load_dormant_blob(
     conn: &Connection,
-    collection_id: i64,
+    collection_id: CollectionId,
     doc_id: &str,
 ) -> Result<Option<Vec<u8>>, LoamError> {
     let mut stmt = conn.prepare_cached(
@@ -287,29 +331,29 @@ pub(crate) fn load_dormant_blob(
          WHERE collection_id = ?1 AND doc_id = ?2",
     )?;
     Ok(stmt
-        .query_row(params![collection_id, doc_id], |r| r.get(0))
+        .query_row(params![collection_id.0, doc_id], |r| r.get(0))
         .optional()?)
 }
 
 pub(crate) fn delete_dormant_row(
     conn: &Connection,
-    collection_id: i64,
+    collection_id: CollectionId,
     doc_id: &str,
 ) -> Result<(), LoamError> {
     let mut stmt = conn.prepare_cached(
         "DELETE FROM _loam_dormant_state
          WHERE collection_id = ?1 AND doc_id = ?2",
     )?;
-    stmt.execute(params![collection_id, doc_id])?;
+    stmt.execute(params![collection_id.0, doc_id])?;
     Ok(())
 }
 
 pub(crate) fn upsert_dormant_row(
     conn: &Connection,
-    collection_id: i64,
+    collection_id: CollectionId,
     doc_id: &str,
     summary: DocMetaSummary,
-    updated_peer_id: i64,
+    updated_peer_id: PeerId,
     state_bytes: &[u8],
 ) -> Result<(), LoamError> {
     let mut stmt = conn.prepare_cached(
@@ -323,14 +367,54 @@ pub(crate) fn upsert_dormant_row(
             state_blob = excluded.state_blob",
     )?;
     stmt.execute(params![
-        collection_id,
+        collection_id.0,
         doc_id,
         summary.updated_hlc.to_bytes().as_slice(),
-        updated_peer_id,
+        updated_peer_id.0,
         i64::from(summary.is_stable),
         state_bytes,
     ])?;
     Ok(())
+}
+
+fn decode_meta_summary_row(
+    is_live: bool,
+    hlc_vec: &[u8],
+    by_vec: &[u8],
+    is_stable: i64,
+) -> Result<DocMetaSummary, LoamError> {
+    Ok(DocMetaSummary {
+        is_live,
+        updated_hlc: Hlc::from_slice(hlc_vec)?,
+        updated_by: NodeId::from_slice(by_vec)?,
+        is_stable: is_stable != 0,
+    })
+}
+
+pub(crate) fn load_live_meta(
+    conn: &Connection,
+    table_name: &str,
+    doc_id: &str,
+) -> Result<Option<DocMetaSummary>, LoamError> {
+    let live_sql = format!(
+        "SELECT t.\"{hlc}\", p.node_id, (t.\"{flags}\" & 1)
+         FROM \"{table_name}\" t
+         JOIN _loam_peers p ON p.peer_id = t.\"{peer}\"
+         WHERE t.\"{id_col}\" = ?1",
+        hlc = LOAM_HLC_COLUMN,
+        flags = LOAM_FLAGS_COLUMN,
+        peer = LOAM_PEER_COLUMN,
+        id_col = DOC_ID_COLUMN,
+    );
+    let row: Option<(Vec<u8>, Vec<u8>, i64)> = conn
+        .query_row(&live_sql, params![doc_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    row.map(|(hlc_vec, by_vec, is_stable)| {
+        decode_meta_summary_row(true, &hlc_vec, &by_vec, is_stable)
+    })
+    .transpose()
 }
 
 pub(crate) fn load_dormant_meta(
@@ -350,12 +434,7 @@ pub(crate) fn load_dormant_meta(
         )
         .optional()?;
     row.map(|(hlc_vec, by_vec, is_stable)| {
-        Ok(DocMetaSummary {
-            is_live: false,
-            updated_hlc: Hlc::from_slice(&hlc_vec)?,
-            updated_by: NodeId::from_slice(&by_vec)?,
-            is_stable: is_stable != 0,
-        })
+        decode_meta_summary_row(false, &hlc_vec, &by_vec, is_stable)
     })
     .transpose()
 }
@@ -363,7 +442,7 @@ pub(crate) fn load_dormant_meta(
 pub(crate) fn insert_history_block(
     conn: &Connection,
     block: &EventBlock,
-    peer_id: i64,
+    peer_id: PeerId,
 ) -> Result<(), LoamError> {
     let parents_blob = block.encode_parents_blob()?;
     let raw_ops_blob = block.encode_ops_blob()?;
@@ -378,7 +457,7 @@ pub(crate) fn insert_history_block(
         parents_blob,
         stored_ops_blob,
         block.hlc_ts.to_bytes().as_slice(),
-        peer_id,
+        peer_id.0,
     ])?;
     Ok(())
 }
@@ -430,7 +509,7 @@ pub(crate) fn load_registered_collections_with_ids(
     for row in rows {
         let (col_id, blob) = row?;
         let schema = CollectionSchema::from_bytes(&blob)?;
-        ids.insert(schema.name.clone(), col_id);
+        ids.insert(schema.name.clone(), CollectionId(col_id));
         schemas.insert(schema.name.clone(), schema);
     }
     Ok((schemas, ids))

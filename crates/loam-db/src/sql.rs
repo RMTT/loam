@@ -69,19 +69,40 @@ pub(crate) fn validate_exec_sql(
     sql: &str,
     schemas: &HashMap<String, CollectionSchema>,
 ) -> Result<(), LoamError> {
-    if is_transaction_control_sql(sql) {
+    let tokens = tokenize_sql_for_write_guard(sql);
+    if tokens
+        .iter()
+        .find(|t| **t != SqlToken::Punct(b';'))
+        .is_some_and(is_tx_control_token)
+    {
         return Err(LoamError::Aborted(
             "raw transaction/savepoint SQL is forbidden in sql_exec; use LoamDb::tx or LoamTx::savepoint"
                 .to_string(),
         ));
     }
-    if has_extra_or_leading_semicolon(sql) {
+    if tokens_have_extra_or_leading_semicolon(&tokens) {
         return Err(LoamError::InvalidQuery(
             "multiple SQL statements or leading semicolons are not allowed in sql_exec".to_string(),
         ));
     }
-    validate_no_protected_loam_write_targets(sql, schemas)?;
+    validate_no_protected_loam_write_targets(&tokens, schemas)?;
     Ok(())
+}
+
+fn is_tx_control_token(tok: &SqlToken) -> bool {
+    tok.is_keyword("BEGIN")
+        || tok.is_keyword("COMMIT")
+        || tok.is_keyword("END")
+        || tok.is_keyword("ROLLBACK")
+        || tok.is_keyword("SAVEPOINT")
+        || tok.is_keyword("RELEASE")
+}
+
+fn tokens_have_extra_or_leading_semicolon(tokens: &[SqlToken]) -> bool {
+    if let Some(first_semi) = tokens.iter().position(|t| *t == SqlToken::Punct(b';')) {
+        return first_semi == 0 || first_semi + 1 < tokens.len();
+    }
+    false
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -221,10 +242,9 @@ fn tokenize_sql_for_write_guard(sql: &str) -> Vec<SqlToken> {
 /// positional `INSERT`/`REPLACE` on `replicated = false` tables and read-only references in
 /// `WHERE` predicates and bind parameters.
 fn validate_no_protected_loam_write_targets(
-    sql: &str,
+    tokens: &[SqlToken],
     schemas: &HashMap<String, CollectionSchema>,
 ) -> Result<(), LoamError> {
-    let tokens = tokenize_sql_for_write_guard(sql);
     let mut i = 0;
 
     // Skip optional leading `WITH [RECURSIVE] cte AS (...) [, ...]` preamble.
@@ -278,7 +298,7 @@ fn validate_no_protected_loam_write_targets(
 
         // Check explicit column list vs positional INSERT/REPLACE on replicated tables.
         if tokens.get(i) == Some(&SqlToken::Punct(b'(')) {
-            i = check_paren_column_list(&tokens, i, "INSERT/REPLACE")?;
+            i = check_paren_column_list(tokens, i, "INSERT/REPLACE")?;
         } else if tokens.get(i).is_some_and(|t| {
             t.is_keyword("VALUES") || t.is_keyword("SELECT") || t.is_keyword("WITH")
         }) && target_table.is_some_and(|tbl| is_replicated_collection(tbl, schemas))
@@ -290,9 +310,9 @@ fn validate_no_protected_loam_write_targets(
         }
 
         // Inspect all top-level `ON CONFLICT ... DO UPDATE SET ...` clauses (including chained upserts).
-        check_all_set_clauses(&tokens, i)?;
+        check_all_set_clauses(tokens, i)?;
     } else if verb.is_keyword("UPDATE") {
-        check_all_set_clauses(&tokens, i + 1)?;
+        check_all_set_clauses(tokens, i + 1)?;
     }
 
     Ok(())

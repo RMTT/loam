@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 
-use loam_core::{Fields, Hlc, Id, NodeId, Value};
+use loam_core::{Fields, Id, Value};
 use rusqlite::{OptionalExtension, params};
 use uuid::{NoContext, Timestamp, Uuid};
 
@@ -213,36 +213,9 @@ impl DocReadCtx<'_> {
         if !schema.replicated {
             return Ok(None);
         }
-        let live_sql = format!(
-            "SELECT t.\"{hlc}\", p.node_id, (t.\"{flags}\" & 1)
-             FROM \"{table}\" t
-             JOIN _loam_peers p ON p.peer_id = t.\"{peer}\"
-             WHERE t.\"{id_col}\" = ?1",
-            hlc = crate::schema::LOAM_HLC_COLUMN,
-            flags = crate::schema::LOAM_FLAGS_COLUMN,
-            peer = crate::schema::LOAM_PEER_COLUMN,
-            table = schema.name,
-            id_col = DOC_ID_COLUMN,
-        );
-        if let Some((hlc_vec, by_vec, is_stable)) = self
-            .conn
-            .query_row(&live_sql, params![id], |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .optional()?
-        {
-            return Ok(Some(DocMetaSummary {
-                is_live: true,
-                updated_hlc: Hlc::from_slice(&hlc_vec)?,
-                updated_by: NodeId::from_slice(&by_vec)?,
-                is_stable: is_stable != 0,
-            }));
+        if let Some(live) = crate::storage::load_live_meta(self.conn, &schema.name, id)? {
+            return Ok(Some(live));
         }
-
         crate::storage::load_dormant_meta(self.conn, &schema.name, id)
     }
 }

@@ -20,10 +20,10 @@ use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed
 use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
-    PeerCache, check_storage_format_version, delete_dormant_row, init_internal_tables,
-    insert_history_block, load_dormant_blob, load_frontier, load_has_dormant, load_history_blocks,
-    load_registered_collections_with_ids, save_frontier, update_inline_meta_row,
-    upsert_dormant_row,
+    CollectionId, PeerId, StorageCaches, check_storage_format_version, delete_dormant_row,
+    init_internal_tables, insert_history_block, load_dormant_blob, load_frontier, load_has_dormant,
+    load_history_blocks, load_registered_collections_with_ids, save_frontier,
+    update_inline_meta_row, upsert_dormant_row,
 };
 use crate::tx::LoamTx;
 
@@ -168,10 +168,8 @@ pub struct LoamDb {
     hlc: Hlc,
     hook_state: Arc<Mutex<HookState>>,
     schemas: Arc<HashMap<String, CollectionSchema>>,
-    collection_ids: HashMap<String, i64>,
-    peers: PeerCache,
-    has_dormant: bool,
-    caches_need_reload: bool,
+    collection_ids: HashMap<String, CollectionId>,
+    caches: StorageCaches,
     frontier: BTreeSet<Cid>,
     mst: Mst,
     mst_needs_reload: bool,
@@ -248,8 +246,7 @@ impl LoamDb {
             guard.schemas = Arc::clone(&schemas);
         }
 
-        let peers = PeerCache::load(&conn)?;
-        let has_dormant = load_has_dormant(&conn)?;
+        let caches = StorageCaches::load(&conn)?;
 
         let max_hlc_blob: Option<Vec<u8>> =
             conn.query_row("SELECT MAX(hlc_ts) FROM _loam_history_log", [], |r| {
@@ -270,9 +267,7 @@ impl LoamDb {
             hook_state,
             schemas,
             collection_ids,
-            peers,
-            has_dormant,
-            caches_need_reload: false,
+            caches,
             frontier,
             mst,
             mst_needs_reload: false,
@@ -376,7 +371,7 @@ impl LoamDb {
         };
 
         self.collection_ids
-            .insert(target_schema.name.clone(), col_id);
+            .insert(target_schema.name.clone(), CollectionId(col_id));
         let mut next_schemas = (*self.schemas).clone();
         next_schemas.insert(target_schema.name.clone(), target_schema);
         let shared = Arc::new(next_schemas);
@@ -510,16 +505,7 @@ impl LoamDb {
                 self.mst_needs_reload = true;
             }
         }
-        match (PeerCache::load(&self.conn), load_has_dormant(&self.conn)) {
-            (Ok(peers), Ok(has_dormant)) => {
-                self.peers = peers;
-                self.has_dormant = has_dormant;
-                self.caches_need_reload = false;
-            }
-            _ => {
-                self.caches_need_reload = true;
-            }
-        }
+        self.caches.reload_best_effort(&self.conn);
     }
 
     fn ensure_mst_loaded(&mut self) -> Result<(), LoamError> {
@@ -530,23 +516,14 @@ impl LoamDb {
         Ok(())
     }
 
-    fn ensure_caches_loaded(&mut self) -> Result<(), LoamError> {
-        if self.caches_need_reload {
-            self.peers = PeerCache::load(&self.conn)?;
-            self.has_dormant = load_has_dormant(&self.conn)?;
-            self.caches_need_reload = false;
-        }
-        Ok(())
-    }
-
     fn seal_local_mutations(&mut self, coalesced: CoalescedTx) -> Result<BTreeSet<Cid>, LoamError> {
         self.ensure_mst_loaded()?;
-        self.ensure_caches_loaded()?;
+        self.caches.ensure_loaded(&self.conn)?;
         let hlc = self.hlc.tick(self.config.clock.now_ms())?;
         let parents: Vec<Cid> = self.frontier.iter().copied().collect();
         let block = EventBlock::new(parents, coalesced.mutations, hlc, self.config.node_id)?;
         let stamp = LwwStamp::new(block.hlc_ts, block.node_id);
-        let local_peer_id = self.peers.intern(&self.conn, block.node_id)?;
+        let local_peer_id = PeerId(self.caches.peers.intern(&self.conn, block.node_id)?);
 
         for (key, op) in &block.mutations {
             let collection = key.collection();
@@ -563,13 +540,14 @@ impl LoamDb {
                     let inline_meta = if let Some(old_inline) = coalesced.updated_meta.get(key) {
                         let mut stamps =
                             DocStamps::from_inline_meta(old_inline, schema, &mut |pid| {
-                                self.peers.resolve(&self.conn, pid)
+                                self.caches.peers.resolve(&self.conn, pid)
                             })?;
                         stamps.apply_field_stamps(changed_fields.keys().cloned(), stamp, false);
-                        stamps
-                            .to_inline_meta(schema, &mut |nid| self.peers.intern(&self.conn, nid))?
+                        stamps.to_inline_meta(schema, &mut |nid| {
+                            self.caches.peers.intern(&self.conn, nid)
+                        })?
                     } else {
-                        let dormant_blob = if self.has_dormant {
+                        let dormant_blob = if self.caches.has_dormant {
                             load_dormant_blob(&self.conn, collection_id, doc_id)?
                         } else {
                             None
@@ -579,14 +557,14 @@ impl LoamDb {
                             dormant.apply_upsert(changed_fields, stamp, false);
                             let live_stamps = dormant.to_live_stamps(schema);
                             delete_dormant_row(&self.conn, collection_id, doc_id)?;
-                            self.has_dormant = load_has_dormant(&self.conn)?;
+                            self.caches.has_dormant = load_has_dormant(&self.conn)?;
                             live_stamps.to_inline_meta(schema, &mut |nid| {
-                                self.peers.intern(&self.conn, nid)
+                                self.caches.peers.intern(&self.conn, nid)
                             })?
                         } else {
                             InlineMetaRow::fresh_live(
                                 block.hlc_ts,
-                                local_peer_id,
+                                local_peer_id.0,
                                 schema.fields.len(),
                                 false,
                             )?
@@ -603,13 +581,14 @@ impl LoamDb {
                     })?;
                     let old_stamps =
                         DocStamps::from_inline_meta(&deleted.meta, schema, &mut |pid| {
-                            self.peers.resolve(&self.conn, pid)
+                            self.caches.peers.resolve(&self.conn, pid)
                         })?;
                     let mut dormant =
                         DocState::from_live_stamps_and_values(&old_stamps, &deleted.baseline);
                     dormant.apply_delete(stamp, false);
                     let summary = dormant.evaluate(schema);
-                    let updated_peer_id = self.peers.intern(&self.conn, summary.updated_by)?;
+                    let updated_peer_id =
+                        PeerId(self.caches.peers.intern(&self.conn, summary.updated_by)?);
                     let state_bytes = dormant.to_bytes()?;
                     upsert_dormant_row(
                         &self.conn,
@@ -619,7 +598,7 @@ impl LoamDb {
                         updated_peer_id,
                         &state_bytes,
                     )?;
-                    self.has_dormant = true;
+                    self.caches.has_dormant = true;
                 }
             }
         }

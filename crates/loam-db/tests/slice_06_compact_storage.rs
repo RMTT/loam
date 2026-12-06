@@ -642,6 +642,10 @@ fn zstd_history_log_preserves_event_blocks_cids_and_survives_vacuum_reopen() {
             .expect("ops blobs");
         assert_eq!(blobs.len(), 2);
         assert_eq!(blobs[0][0], 1, "batched ops_blob should use zstd tag 0x01");
+        assert_eq!(
+            blobs[1][0], 0,
+            "tiny 1-field patch ops_blob should stay raw (0x00) when zstd does not shrink it"
+        );
 
         let blocks = db.export_blocks().expect("export");
         assert_eq!(blocks.len(), 2);
@@ -952,8 +956,9 @@ fn batched_100k_rows_stays_under_1_6x_amplification_and_survives_vacuum_reopen()
         .unwrap();
     assert_eq!(count, total_rows as i64);
 
-    // Also measure single-row commit overhead on 1,000 individual 1-row transactions.
+    // Also measure single-row commit overhead on 1,000 individual 1-row transactions against a plain 1k baseline.
     let single_path = dir.path().join("loam_single_1k.db");
+    let plain_single_path = dir.path().join("plain_single_1k.db");
     {
         let mut sdb = loam_db::LoamDb::open(&single_path, node_id).expect("open single");
         let schema = CollectionSchema::new("items")
@@ -982,6 +987,45 @@ fn batched_100k_rows_stays_under_1_6x_amplification_and_survives_vacuum_reopen()
             .expect("single create");
         }
     }
+    {
+        let plain = loam_db::rusqlite::Connection::open(&plain_single_path).expect("open plain 1k");
+        plain
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 CREATE TABLE items (
+                     _id TEXT PRIMARY KEY NOT NULL,
+                     title TEXT NOT NULL,
+                     category TEXT NOT NULL,
+                     score INTEGER NOT NULL,
+                     active INTEGER NOT NULL,
+                     note TEXT
+                 ) STRICT;
+                 CREATE INDEX idx_items_category ON items(category);",
+            )
+            .expect("plain 1k ddl");
+        for i in 0..1_000usize {
+            let w1 = WORDS[i % WORDS.len()];
+            let w2 = WORDS[(i * 7 + 3) % WORDS.len()];
+            plain
+                .execute(
+                    "INSERT INTO items (_id, title, category, score, active, note)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    loam_db::rusqlite::params![
+                        loam_db::generate_uuid_v7(1_700_000_000_000 + i as u64),
+                        format!("{w1}-{w2}-{i}"),
+                        CATEGORIES[i % CATEGORIES.len()],
+                        i as i64,
+                        i64::from(i % 4 != 0),
+                        (i % 2 == 0).then(|| format!("note-{i}")),
+                    ],
+                )
+                .expect("plain 1k insert");
+        }
+        plain
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .expect("plain 1k ckpt");
+    }
     let single_bytes: i64 = {
         let raw = loam_db::rusqlite::Connection::open(&single_path).expect("raw single");
         raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
@@ -989,20 +1033,16 @@ fn batched_100k_rows_stays_under_1_6x_amplification_and_survives_vacuum_reopen()
         raw.query_row("SELECT SUM(pgsize) FROM dbstat", [], |r| r.get(0))
             .expect("single dbstat")
     };
-    let single_items_bytes: i64 = {
-        let raw = loam_db::rusqlite::Connection::open(&single_path).expect("raw single items");
-        raw.query_row(
-            "SELECT SUM(pgsize) FROM dbstat WHERE name IN ('items', 'sqlite_autoindex_items_1', 'idx_items_category')",
-            [],
-            |r| r.get(0),
-        )
-        .expect("single items dbstat")
+    let plain_single_bytes: i64 = {
+        let raw = loam_db::rusqlite::Connection::open(&plain_single_path).expect("raw plain 1k");
+        raw.query_row("SELECT SUM(pgsize) FROM dbstat", [], |r| r.get(0))
+            .expect("plain 1k dbstat")
     };
     eprintln!(
-        "1k single-row tx dbstat: total={:.2} KiB, items+idx={:.2} KiB, ratio={:.2}x",
+        "1k single-row tx dbstat: loam={:.2} KiB, plain={:.2} KiB, ratio={:.2}x",
         single_bytes as f64 / 1024.0,
-        single_items_bytes as f64 / 1024.0,
-        single_bytes as f64 / single_items_bytes as f64,
+        plain_single_bytes as f64 / 1024.0,
+        single_bytes as f64 / plain_single_bytes as f64,
     );
 }
 
