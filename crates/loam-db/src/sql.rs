@@ -245,33 +245,75 @@ fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
 /// `INSERT`/`REPLACE ... VALUES (...)` against replicated **Present Table**s, while allowing
 /// positional `INSERT`/`REPLACE` on `replicated = false` tables and read-only references in
 /// `WHERE` predicates and bind parameters.
+fn skip_balanced_parens(tokens: &[SqlToken], start: usize) -> usize {
+    if tokens.get(start) != Some(&SqlToken::Punct(b'(')) {
+        return start;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < tokens.len() {
+        match tokens[i] {
+            SqlToken::Punct(b'(') => depth += 1,
+            SqlToken::Punct(b')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+/// Skips an optional leading SQLite `WITH [RECURSIVE] <cte> [(cols)] AS [NOT] [MATERIALIZED] (...) [, ...]`
+/// preamble and returns the token index of the main statement verb.
+fn skip_with_cte_preamble(tokens: &[SqlToken]) -> usize {
+    if !tokens.first().is_some_and(|t| t.is_keyword("WITH")) {
+        return 0;
+    }
+    let mut i = 1;
+    if tokens.get(i).is_some_and(|t| t.is_keyword("RECURSIVE")) {
+        i += 1;
+    }
+    while i < tokens.len() {
+        // CTE name may be any identifier or non-reserved keyword (including `replace`).
+        if tokens.get(i).and_then(SqlToken::as_ident).is_none() {
+            break;
+        }
+        i += 1;
+        if tokens.get(i) == Some(&SqlToken::Punct(b'(')) {
+            i = skip_balanced_parens(tokens, i);
+        }
+        if !tokens.get(i).is_some_and(|t| t.is_keyword("AS")) {
+            break;
+        }
+        i += 1;
+        if tokens.get(i).is_some_and(|t| t.is_keyword("NOT")) {
+            i += 1;
+        }
+        if tokens.get(i).is_some_and(|t| t.is_keyword("MATERIALIZED")) {
+            i += 1;
+        }
+        if tokens.get(i) != Some(&SqlToken::Punct(b'(')) {
+            break;
+        }
+        i = skip_balanced_parens(tokens, i);
+        if tokens.get(i) == Some(&SqlToken::Punct(b',')) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 fn validate_no_protected_loam_write_targets(
     tokens: &[SqlToken],
     schemas: &HashMap<String, CollectionSchema>,
 ) -> Result<(), LoamError> {
-    let mut i = 0;
-
-    // Skip optional leading `WITH [RECURSIVE] cte AS (...) [, ...]` preamble.
-    if tokens.first().is_some_and(|t| t.is_keyword("WITH")) {
-        let mut depth = 0usize;
-        i += 1;
-        while i < tokens.len() {
-            match tokens[i] {
-                SqlToken::Punct(b'(') => depth += 1,
-                SqlToken::Punct(b')') => depth = depth.saturating_sub(1),
-                _ if depth == 0
-                    && (tokens[i].is_keyword("INSERT")
-                        || tokens[i].is_keyword("REPLACE")
-                        || tokens[i].is_keyword("UPDATE")
-                        || tokens[i].is_keyword("DELETE")) =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-    }
+    let mut i = skip_with_cte_preamble(tokens);
 
     let Some(verb) = tokens.get(i) else {
         return Ok(());

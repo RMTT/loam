@@ -5,7 +5,7 @@ use loam_core::codec::{decode_parents, encode_parents};
 use loam_core::{Cid, CoreError, EventBlock, Hlc, NodeId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::doc_state::{DocMetaSummary, InlineMetaRow};
+use crate::doc_state::{DocMetaSummary, DocStamps, InlineMetaRow};
 use crate::error::LoamError;
 use crate::mst_store::init_mst_tables;
 use crate::schema::{
@@ -31,13 +31,50 @@ pub(crate) type LoadedCollections = (
     HashMap<String, CollectionId>,
 );
 
-/// Rollback-safe bundle of in-memory storage caches (`PeerCache` + `has_dormant`) kept in sync
-/// with SQLite across commits and rollbacks.
+/// Generic rollback-safe wrapper around an in-memory cache that can fail to reload immediately
+/// after a rolled-back SQLite transaction and lazily retries on the next operation.
+#[derive(Debug)]
+pub(crate) struct RollbackCache<T> {
+    inner: T,
+    needs_reload: bool,
+}
+
+impl<T> RollbackCache<T> {
+    pub(crate) const fn new(inner: T) -> Self {
+        Self {
+            inner,
+            needs_reload: false,
+        }
+    }
+
+    pub(crate) fn replace(&mut self, value: T) {
+        self.inner = value;
+        self.needs_reload = false;
+    }
+
+    pub(crate) fn reload_best_effort(&mut self, reload: impl FnOnce() -> Result<T, LoamError>) {
+        match reload() {
+            Ok(reloaded) => self.replace(reloaded),
+            Err(_) => self.needs_reload = true,
+        }
+    }
+
+    pub(crate) fn ensure_loaded(
+        &mut self,
+        reload: impl FnOnce() -> Result<T, LoamError>,
+    ) -> Result<&mut T, LoamError> {
+        if self.needs_reload {
+            self.replace(reload()?);
+        }
+        Ok(&mut self.inner)
+    }
+}
+
+/// Encapsulated in-memory storage caches (`PeerCache` + `has_dormant`) kept in sync with SQLite.
 #[derive(Debug, Default)]
 pub(crate) struct StorageCaches {
-    pub(crate) peers: PeerCache,
-    pub(crate) has_dormant: bool,
-    needs_reload: bool,
+    peers: PeerCache,
+    has_dormant: bool,
 }
 
 impl StorageCaches {
@@ -45,21 +82,78 @@ impl StorageCaches {
         Ok(Self {
             peers: PeerCache::load(conn)?,
             has_dormant: load_has_dormant(conn)?,
-            needs_reload: false,
         })
     }
 
-    pub(crate) fn reload_best_effort(&mut self, conn: &Connection) {
-        match Self::load(conn) {
-            Ok(reloaded) => *self = reloaded,
-            Err(_) => self.needs_reload = true,
-        }
+    pub(crate) fn intern_peer(
+        &mut self,
+        conn: &Connection,
+        node_id: NodeId,
+    ) -> Result<PeerId, LoamError> {
+        Ok(self.peers.intern(conn, node_id)?)
     }
 
-    pub(crate) fn ensure_loaded(&mut self, conn: &Connection) -> Result<(), LoamError> {
-        if self.needs_reload {
-            *self = Self::load(conn)?;
+    pub(crate) fn decode_inline_stamps(
+        &mut self,
+        conn: &Connection,
+        inline: &InlineMetaRow,
+        schema: &CollectionSchema,
+    ) -> Result<DocStamps, LoamError> {
+        Ok(DocStamps::from_inline_meta(inline, schema, &mut |pid| {
+            self.peers.resolve(conn, PeerId(pid))
+        })?)
+    }
+
+    pub(crate) fn encode_inline_stamps(
+        &mut self,
+        conn: &Connection,
+        stamps: &DocStamps,
+        schema: &CollectionSchema,
+    ) -> Result<InlineMetaRow, LoamError> {
+        Ok(stamps.to_inline_meta(schema, &mut |nid| self.peers.intern(conn, nid).map(|p| p.0))?)
+    }
+
+    pub(crate) fn load_dormant_blob(
+        &self,
+        conn: &Connection,
+        collection_id: CollectionId,
+        doc_id: &str,
+    ) -> Result<Option<Vec<u8>>, LoamError> {
+        if !self.has_dormant {
+            return Ok(None);
         }
+        load_dormant_blob(conn, collection_id, doc_id)
+    }
+
+    pub(crate) fn delete_dormant_row(
+        &mut self,
+        conn: &Connection,
+        collection_id: CollectionId,
+        doc_id: &str,
+    ) -> Result<(), LoamError> {
+        delete_dormant_row(conn, collection_id, doc_id)?;
+        self.has_dormant = load_has_dormant(conn)?;
+        Ok(())
+    }
+
+    pub(crate) fn upsert_dormant_row(
+        &mut self,
+        conn: &Connection,
+        collection_id: CollectionId,
+        doc_id: &str,
+        summary: DocMetaSummary,
+        state_bytes: &[u8],
+    ) -> Result<(), LoamError> {
+        let updated_peer_id = self.intern_peer(conn, summary.updated_by)?;
+        upsert_dormant_row(
+            conn,
+            collection_id,
+            doc_id,
+            summary,
+            updated_peer_id,
+            state_bytes,
+        )?;
+        self.has_dormant = true;
         Ok(())
     }
 }

@@ -26,6 +26,27 @@ pub struct FieldWinner {
     pub is_stable: bool,
 }
 
+impl FieldWinner {
+    /// Returns the winning `(stamp, is_stable)` metadata without the field value.
+    #[must_use]
+    pub const fn field_stamp(&self) -> FieldStamp {
+        FieldStamp {
+            stamp: self.stamp,
+            is_stable: self.is_stable,
+        }
+    }
+
+    /// Constructs a [`FieldWinner`] from a [`FieldStamp`] and field [`Value`].
+    #[must_use]
+    pub const fn from_stamp(field_stamp: FieldStamp, value: Value) -> Self {
+        Self {
+            stamp: field_stamp.stamp,
+            value,
+            is_stable: field_stamp.is_stable,
+        }
+    }
+}
+
 /// HLC-only LWW stamp for a single live **Document** field (whose winning value resides in its
 /// **Present Table**).
 ///
@@ -56,6 +77,24 @@ pub struct TombstoneWinner {
     pub stamp: LwwStamp,
     /// Whether the deletion event is **Causally Stable**.
     pub is_stable: bool,
+}
+
+impl From<TombstoneWinner> for FieldStamp {
+    fn from(tomb: TombstoneWinner) -> Self {
+        Self {
+            stamp: tomb.stamp,
+            is_stable: tomb.is_stable,
+        }
+    }
+}
+
+impl From<FieldStamp> for TombstoneWinner {
+    fn from(fs: FieldStamp) -> Self {
+        Self {
+            stamp: fs.stamp,
+            is_stable: fs.is_stable,
+        }
+    }
 }
 
 /// Summary metadata projected by `<collection>_meta` views and [`crate::Reader::meta`].
@@ -360,10 +399,7 @@ impl DocStamps {
             encode_delta_stamp(
                 &mut buf,
                 base_stamp.hlc_ts,
-                FieldStamp {
-                    stamp: tomb.stamp,
-                    is_stable: tomb.is_stable,
-                },
+                FieldStamp::from(tomb),
                 "tombstone",
                 intern_peer,
             )?;
@@ -376,10 +412,7 @@ impl DocStamps {
                 encode_delta_stamp(
                     &mut buf,
                     base_stamp.hlc_ts,
-                    FieldStamp {
-                        stamp: winner.stamp,
-                        is_stable: winner.is_stable,
-                    },
+                    winner.field_stamp(),
                     "extra field",
                     intern_peer,
                 )?;
@@ -480,10 +513,7 @@ impl DocStamps {
 
         let tombstone = if (header_flags & FLAG_HAS_TOMBSTONE) != 0 {
             let fs = decode_delta_stamp(&mut reader, row.base_hlc, "tombstone", resolve_peer)?;
-            Some(TombstoneWinner {
-                stamp: fs.stamp,
-                is_stable: fs.is_stable,
-            })
+            Some(TombstoneWinner::from(fs))
         } else {
             None
         };
@@ -498,14 +528,7 @@ impl DocStamps {
                 let fs =
                     decode_delta_stamp(&mut reader, row.base_hlc, "extra field", resolve_peer)?;
                 let value = decode_value(&mut reader)?;
-                extra_fields.insert(
-                    name,
-                    FieldWinner {
-                        stamp: fs.stamp,
-                        value,
-                        is_stable: fs.is_stable,
-                    },
-                );
+                extra_fields.insert(name, FieldWinner::from_stamp(fs, value));
             }
         }
 
@@ -552,14 +575,7 @@ impl DocState {
         let mut fields = BTreeMap::new();
         for (name, fs) in &stamps.fields {
             if let Some(val) = values.get(name) {
-                fields.insert(
-                    name.clone(),
-                    FieldWinner {
-                        stamp: fs.stamp,
-                        value: val.clone(),
-                        is_stable: fs.is_stable,
-                    },
-                );
+                fields.insert(name.clone(), FieldWinner::from_stamp(*fs, val.clone()));
             }
         }
         for (name, fw) in &stamps.extra_fields {
@@ -579,13 +595,7 @@ impl DocState {
         let mut extra_fields = BTreeMap::new();
         for (name, winner) in &self.fields {
             if schema.find_field(name).is_some() {
-                fields.insert(
-                    name.clone(),
-                    FieldStamp {
-                        stamp: winner.stamp,
-                        is_stable: winner.is_stable,
-                    },
-                );
+                fields.insert(name.clone(), winner.field_stamp());
             } else {
                 extra_fields.insert(name.clone(), winner.clone());
             }

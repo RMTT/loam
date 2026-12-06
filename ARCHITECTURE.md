@@ -183,7 +183,7 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 ## 7. Architecture Decision Records
 
 - [ADR 0001 — Transaction-Scoped Immutable EventBlocks](docs/adr/0001-transaction-scoped-immutable-event-blocks.md)
-- [ADR 0002 — Per-Column LWW Shadow State and Constraint-Free Present Tables](docs/adr/0002-per-column-lww-shadow-state-and-constraint-free-present-tables.md)
+- [ADR 0002 — Per-Field LWW Metadata and Constraint-Free Present Tables](docs/adr/0002-per-column-lww-shadow-state-and-constraint-free-present-tables.md)
 - [ADR 0003 — Snapshot Boundary Anchors and Single Active Delta MST](docs/adr/0003-snapshot-boundary-anchors-and-single-delta-mst.md)
 - [ADR 0004 — Typed CRDT Documents in Collections Projected to SQL Present Tables](docs/adr/0004-typed-crdt-documents-projected-to-present-tables.md)
 - [ADR 0005 — Key-Addressed Id<T = Fields> Primitives, Fields Builder, and Direct db.tx](docs/adr/0005-key-addressed-id-primitives-fields-and-direct-tx.md)

@@ -8,7 +8,7 @@ use loam_core::{
 };
 use rusqlite::{Connection, OpenFlags};
 
-use crate::doc_state::{DocStamps, DocState, InlineMetaRow};
+use crate::doc_state::{DocState, InlineMetaRow};
 use crate::document::Document;
 use crate::error::LoamError;
 use crate::hooks::{CoalescedTx, HookState, install_hooks};
@@ -20,10 +20,10 @@ use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed
 use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
-    CollectionId, PeerId, StorageCaches, check_storage_format_version, delete_dormant_row,
-    init_internal_tables, insert_history_block, load_dormant_blob, load_frontier, load_has_dormant,
-    load_history_blocks, load_max_history_hlc, load_registered_collections_with_ids, save_frontier,
-    update_inline_meta_row, upsert_collection_schema, upsert_dormant_row,
+    CollectionId, RollbackCache, StorageCaches, check_storage_format_version, init_internal_tables,
+    insert_history_block, load_frontier, load_history_blocks, load_max_history_hlc,
+    load_registered_collections_with_ids, save_frontier, update_inline_meta_row,
+    upsert_collection_schema,
 };
 use crate::tx::LoamTx;
 
@@ -169,10 +169,9 @@ pub struct LoamDb {
     hook_state: Arc<Mutex<HookState>>,
     schemas: Arc<HashMap<String, CollectionSchema>>,
     collection_ids: HashMap<String, CollectionId>,
-    caches: StorageCaches,
+    caches: RollbackCache<StorageCaches>,
     frontier: BTreeSet<Cid>,
-    mst: Mst,
-    mst_needs_reload: bool,
+    mst: RollbackCache<Mst>,
     query_only_depth: Cell<usize>,
 }
 
@@ -258,10 +257,9 @@ impl LoamDb {
             hook_state,
             schemas,
             collection_ids,
-            caches,
+            caches: RollbackCache::new(caches),
             frontier,
-            mst,
-            mst_needs_reload: false,
+            mst: RollbackCache::new(mst),
             query_only_depth: Cell::new(0),
         })
     }
@@ -281,8 +279,8 @@ impl LoamDb {
         self.register_collection(&D::schema())
     }
 
-    /// Declaratively registers (or safely upgrades) a **Collection**'s pure-domain **Present
-    /// Table**, indexes, and `<collection>_meta` view.
+    /// Declaratively registers (or safely upgrades) a **Collection**'s **Present Table**, indexes,
+    /// and `<collection>_meta` view.
     ///
     /// Safe additive changes—adding new nullable fields or new non-unique secondary indexes—are
     /// applied atomically inside a SQLite transaction.
@@ -478,34 +476,20 @@ impl LoamDb {
     }
 
     fn recover_after_rollback(&mut self) {
-        match reload_mst(&self.conn) {
-            Ok(reloaded) => {
-                self.mst = reloaded;
-                self.mst_needs_reload = false;
-            }
-            Err(_) => {
-                self.mst_needs_reload = true;
-            }
-        }
-        self.caches.reload_best_effort(&self.conn);
-    }
-
-    fn ensure_mst_loaded(&mut self) -> Result<(), LoamError> {
-        if self.mst_needs_reload {
-            self.mst = reload_mst(&self.conn)?;
-            self.mst_needs_reload = false;
-        }
-        Ok(())
+        let conn = &self.conn;
+        self.mst.reload_best_effort(|| reload_mst(conn));
+        self.caches.reload_best_effort(|| StorageCaches::load(conn));
     }
 
     fn seal_local_mutations(&mut self, coalesced: CoalescedTx) -> Result<BTreeSet<Cid>, LoamError> {
-        self.ensure_mst_loaded()?;
-        self.caches.ensure_loaded(&self.conn)?;
+        let conn = &self.conn;
+        let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
+        let caches = self.caches.ensure_loaded(|| StorageCaches::load(conn))?;
         let hlc = self.hlc.tick(self.config.clock.now_ms())?;
         let parents: Vec<Cid> = self.frontier.iter().copied().collect();
         let block = EventBlock::new(parents, coalesced.mutations, hlc, self.config.node_id)?;
         let stamp = LwwStamp::new(block.hlc_ts, block.node_id);
-        let local_peer_id = self.caches.peers.intern(&self.conn, block.node_id)?;
+        let local_peer_id = caches.intern_peer(conn, block.node_id)?;
 
         for (key, op) in &block.mutations {
             let collection = key.collection();
@@ -520,40 +504,27 @@ impl LoamDb {
             match op {
                 DocOp::Upsert(changed_fields) => {
                     let inline_meta = if let Some(old_inline) = coalesced.updated_meta.get(key) {
-                        let mut stamps =
-                            DocStamps::from_inline_meta(old_inline, schema, &mut |pid| {
-                                self.caches.peers.resolve(&self.conn, PeerId(pid))
-                            })?;
+                        let mut stamps = caches.decode_inline_stamps(conn, old_inline, schema)?;
                         stamps.apply_field_stamps(changed_fields.keys().cloned(), stamp, false);
-                        stamps.to_inline_meta(schema, &mut |nid| {
-                            self.caches.peers.intern(&self.conn, nid).map(|p| p.0)
-                        })?
+                        caches.encode_inline_stamps(conn, &stamps, schema)?
+                    } else if let Some(blob) =
+                        caches.load_dormant_blob(conn, collection_id, doc_id)?
+                    {
+                        let mut dormant = DocState::from_bytes(&blob)?;
+                        dormant.apply_upsert(changed_fields, stamp, false);
+                        let live_stamps = dormant.to_live_stamps(schema);
+                        caches.delete_dormant_row(conn, collection_id, doc_id)?;
+                        caches.encode_inline_stamps(conn, &live_stamps, schema)?
                     } else {
-                        let dormant_blob = if self.caches.has_dormant {
-                            load_dormant_blob(&self.conn, collection_id, doc_id)?
-                        } else {
-                            None
-                        };
-                        if let Some(blob) = dormant_blob {
-                            let mut dormant = DocState::from_bytes(&blob)?;
-                            dormant.apply_upsert(changed_fields, stamp, false);
-                            let live_stamps = dormant.to_live_stamps(schema);
-                            delete_dormant_row(&self.conn, collection_id, doc_id)?;
-                            self.caches.has_dormant = load_has_dormant(&self.conn)?;
-                            live_stamps.to_inline_meta(schema, &mut |nid| {
-                                self.caches.peers.intern(&self.conn, nid).map(|p| p.0)
-                            })?
-                        } else {
-                            InlineMetaRow::fresh_live(
-                                block.hlc_ts,
-                                local_peer_id.0,
-                                schema.fields.len(),
-                                false,
-                            )?
-                        }
+                        InlineMetaRow::fresh_live(
+                            block.hlc_ts,
+                            local_peer_id.0,
+                            schema.fields.len(),
+                            false,
+                        )?
                     };
 
-                    update_inline_meta_row(&self.conn, &schema.name, doc_id, &inline_meta)?;
+                    update_inline_meta_row(conn, &schema.name, doc_id, &inline_meta)?;
                 }
                 DocOp::DeleteDoc => {
                     let deleted = coalesced.deleted_docs.get(key).ok_or_else(|| {
@@ -561,41 +532,30 @@ impl LoamDb {
                             "missing pre-delete capture for '{collection}:{doc_id}'"
                         ))
                     })?;
-                    let old_stamps =
-                        DocStamps::from_inline_meta(&deleted.meta, schema, &mut |pid| {
-                            self.caches.peers.resolve(&self.conn, PeerId(pid))
-                        })?;
+                    let old_stamps = caches.decode_inline_stamps(conn, &deleted.meta, schema)?;
                     let mut dormant =
                         DocState::from_live_stamps_and_values(&old_stamps, &deleted.baseline);
                     dormant.apply_delete(stamp, false);
                     let summary = dormant.evaluate(schema);
-                    let updated_peer_id =
-                        self.caches.peers.intern(&self.conn, summary.updated_by)?;
                     let state_bytes = dormant.to_bytes()?;
-                    upsert_dormant_row(
-                        &self.conn,
+                    caches.upsert_dormant_row(
+                        conn,
                         collection_id,
                         doc_id,
                         summary,
-                        updated_peer_id,
                         &state_bytes,
                     )?;
-                    self.caches.has_dormant = true;
                 }
             }
         }
 
-        insert_history_block(&self.conn, &block, local_peer_id)?;
+        insert_history_block(conn, &block, local_peer_id)?;
 
-        insert_mst_key_in_tx(
-            &self.conn,
-            &mut self.mst,
-            MstKey::new(block.hlc_ts, block.cid),
-        )?;
+        insert_mst_key_in_tx(conn, mst, MstKey::new(block.hlc_ts, block.cid))?;
 
         let mut next_frontier = BTreeSet::new();
         next_frontier.insert(block.cid);
-        save_frontier(&self.conn, &next_frontier)?;
+        save_frontier(conn, &next_frontier)?;
 
         Ok(next_frontier)
     }
@@ -671,9 +631,10 @@ impl LoamDb {
         lower: Option<MstKey>,
         upper: Option<MstKey>,
     ) -> Result<Vec<MstRangeEntry>, LoamError> {
-        self.ensure_mst_loaded()?;
-        let mut store = SqliteMstStore::new(&self.conn);
-        Ok(self.mst.range_with_node_meta(&mut store, lower, upper)?)
+        let conn = &self.conn;
+        let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
+        let mut store = SqliteMstStore::new(conn);
+        Ok(mst.range_with_node_meta(&mut store, lower, upper)?)
     }
 
     /// Reconstructs `_mst_nodes` and `_mst_meta` in $O(n)$ linear time from `_loam_history_log`
@@ -696,8 +657,7 @@ impl LoamDb {
     pub fn rebuild_mst(&mut self) -> Result<[u8; 32], LoamError> {
         let rebuilt = rebuild_mst_tx(&self.conn)?;
         let hash = rebuilt.root_hash();
-        self.mst = rebuilt;
-        self.mst_needs_reload = false;
+        self.mst.replace(rebuilt);
         Ok(hash)
     }
 
@@ -779,5 +739,58 @@ impl Drop for TxAbortGuard<'_> {
             guard.reset_tx();
         }
         let _ = self.conn.execute_batch("ROLLBACK;");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use loam_core::{FieldType, Fields, NodeId};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    use crate::{CollectionSchema, FieldDef, LoamDb};
+
+    #[test]
+    fn seal_local_mutations_executes_zero_selects_for_live_rows() {
+        let mut db = LoamDb::open_in_memory(NodeId([0x44; 32])).expect("open");
+        db.register_collection(
+            &CollectionSchema::new("items")
+                .field(FieldDef::new("title", FieldType::Text, false))
+                .field(FieldDef::new("score", FieldType::Integer, false)),
+        )
+        .expect("register");
+
+        // Warmup write interns the local peer once in `_loam_peers`.
+        let warmup_id = db
+            .create_raw("items", &Fields::new().set("title", "warm").set("score", 1))
+            .expect("warmup create");
+
+        // Install a SQLite authorizer and clear the statement cache so any SELECT prepared
+        // during live insert or live update (including `seal_local_mutations`) is counted.
+        db.conn.flush_prepared_statement_cache();
+        let select_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&select_count);
+        db.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(ctx.action, AuthAction::Select) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }));
+
+        let id2 = db
+            .create_raw("items", &Fields::new().set("title", "live").set("score", 2))
+            .expect("live create");
+        db.patch(&id2, Fields::new().set("score", 3))
+            .expect("live patch");
+        db.patch(&warmup_id, Fields::new().set("title", "warm2"))
+            .expect("live patch warmup");
+
+        assert_eq!(
+            select_count.load(Ordering::SeqCst),
+            0,
+            "live insert and live patch must execute zero SQL SELECT statements (including in seal_local_mutations)"
+        );
     }
 }

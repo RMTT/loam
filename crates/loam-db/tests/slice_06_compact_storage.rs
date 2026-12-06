@@ -1345,6 +1345,39 @@ fn sql_exec_rejects_loam_meta_mutation_after_is_distinct_from() {
     .expect("valid IS DISTINCT FROM expression in UPDATE SET must succeed");
     let doc = db.get(&id).expect("get").expect("present");
     assert_eq!(doc.data.get("score"), Some(&Value::Integer(10)));
+
+    // CTEs whose names collide with DML verbs (like `replace`, `update`, `delete`) must NOT bypass
+    // column-list, positional-INSERT, or UPDATE SET checks on the main statement.
+    for bad_cte_sql in [
+        "WITH replace AS (SELECT 1) INSERT INTO items (_id, _loam_hlc, title, score) VALUES ('cte1', X'00000000000000000000', 'a', 1)",
+        "WITH replace AS (SELECT 1) INSERT INTO items VALUES ('cte2', X'00000000000000000000', 0, 0, NULL, 'a', 1)",
+        "WITH RECURSIVE update(x) AS MATERIALIZED (SELECT 1), delete AS NOT MATERIALIZED (SELECT 2) UPDATE items SET _loam_flags = 1 WHERE _id = ?1",
+    ] {
+        let err = if bad_cte_sql.contains("?1") {
+            db.sql_exec(bad_cte_sql, [id.as_str()])
+        } else {
+            db.sql_exec(bad_cte_sql, [])
+        }
+        .expect_err(&format!(
+            "must reject _loam_* write after WITH CTE: {bad_cte_sql}"
+        ));
+        assert!(
+            matches!(err, loam_db::LoamError::InvalidQuery(_)),
+            "expected InvalidQuery for {bad_cte_sql}, got {err:?}"
+        );
+    }
+
+    // Legitimate `WITH replace AS (...) INSERT ...` targeting only domain columns still succeeds.
+    db.sql_exec(
+        "WITH replace AS (SELECT 'cte-ok' AS t, 77 AS s) INSERT INTO items (_id, title, score) SELECT 'cte-row-1', t, s FROM replace",
+        [],
+    )
+    .expect("valid WITH replace AS (...) INSERT into domain columns must succeed");
+    let cte_doc = db
+        .get(&loam_core::Id::raw("items", "cte-row-1"))
+        .expect("get cte doc")
+        .expect("cte doc present");
+    assert_eq!(cte_doc.data.get("score"), Some(&Value::Integer(77)));
 }
 
 #[test]
