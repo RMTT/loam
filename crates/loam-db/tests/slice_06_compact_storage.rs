@@ -292,7 +292,7 @@ fn replicated_table_inlines_loam_columns_and_local_only_omits_them() {
         .expect("pragma drafts");
     assert_eq!(draft_cols, vec!["_id", "body"]);
 
-    // `_loam_doc_state` must not exist; `_loam_peers` and `_loam_dormant_state` must exist.
+    // `_loam_peers` and `_loam_dormant_state` must exist.
     let tables: Vec<String> = db
         .sql_query(
             "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
@@ -300,7 +300,6 @@ fn replicated_table_inlines_loam_columns_and_local_only_omits_them() {
             |r| r.get(0),
         )
         .expect("sqlite_master");
-    assert!(!tables.iter().any(|t| t == "_loam_doc_state"));
     assert!(tables.iter().any(|t| t == "_loam_peers"));
     assert!(tables.iter().any(|t| t == "_loam_dormant_state"));
 
@@ -344,29 +343,10 @@ fn replicated_table_inlines_loam_columns_and_local_only_omits_them() {
 }
 
 #[test]
-fn opening_incompatible_legacy_db_fails_fast() {
+fn opening_incompatible_storage_format_fails_fast() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let legacy_path = dir.path().join("legacy.db");
 
-    // Simulate a legacy pre-Ticket-06 database containing `_loam_doc_state` without storage_format_version.
-    {
-        let conn = loam_db::rusqlite::Connection::open(&legacy_path).expect("raw sqlite");
-        conn.execute_batch(
-            "CREATE TABLE _loam_doc_state (collection TEXT, doc_id TEXT, state_blob BLOB);
-             CREATE TABLE _loam_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);",
-        )
-        .expect("create legacy");
-    }
-
-    let err = loam_db::LoamDb::open(&legacy_path, NodeId([1u8; 32]))
-        .err()
-        .expect("legacy db must fail fast");
-    assert!(
-        matches!(err, loam_db::LoamError::IncompatibleStorageFormat(_)),
-        "expected IncompatibleStorageFormat, got {err:?}"
-    );
-
-    // Also simulate a future/unknown storage_format_version in `_loam_meta`.
+    // Simulate a future/unknown storage_format_version in `_loam_meta`.
     let future_path = dir.path().join("future.db");
     {
         let conn = loam_db::rusqlite::Connection::open(&future_path).expect("raw sqlite");
@@ -376,9 +356,27 @@ fn opening_incompatible_legacy_db_fails_fast() {
         )
         .expect("create future");
     }
-    let err2 = loam_db::LoamDb::open(&future_path, NodeId([1u8; 32]))
+    let err = loam_db::LoamDb::open(&future_path, NodeId([1u8; 32]))
         .err()
         .expect("future db must fail fast");
+    assert!(
+        matches!(err, loam_db::LoamError::IncompatibleStorageFormat(_)),
+        "expected IncompatibleStorageFormat, got {err:?}"
+    );
+
+    // Simulate a malformed (non-4-byte) storage_format_version in `_loam_meta`.
+    let malformed_path = dir.path().join("malformed.db");
+    {
+        let conn = loam_db::rusqlite::Connection::open(&malformed_path).expect("raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE _loam_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);
+             INSERT INTO _loam_meta (key, value) VALUES ('storage_format_version', X'0102');",
+        )
+        .expect("create malformed");
+    }
+    let err2 = loam_db::LoamDb::open(&malformed_path, NodeId([1u8; 32]))
+        .err()
+        .expect("malformed version must fail fast");
     assert!(
         matches!(err2, loam_db::LoamError::IncompatibleStorageFormat(_)),
         "expected IncompatibleStorageFormat, got {err2:?}"
@@ -1119,23 +1117,24 @@ fn review_regressions_sql_loam_meta_guard_savepoints_and_doc_stamps_validation()
             .is_err()
     );
 
-    // Legacy DB rejection must NOT flip journal_mode to WAL before failing.
+    // Incompatible DB rejection must NOT flip journal_mode to WAL before failing.
     let dir = tempfile::tempdir().expect("tempdir");
-    let legacy_path = dir.path().join("legacy_no_wal.db");
+    let bad_ver_path = dir.path().join("bad_ver_no_wal.db");
     {
-        let raw = loam_db::rusqlite::Connection::open(&legacy_path).expect("raw");
+        let raw = loam_db::rusqlite::Connection::open(&bad_ver_path).expect("raw");
         raw.execute_batch(
-            "CREATE TABLE _loam_doc_state (collection TEXT, doc_id TEXT, state_blob BLOB);",
+            "CREATE TABLE _loam_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);
+             INSERT INTO _loam_meta (key, value) VALUES ('storage_format_version', X'00000063');",
         )
-        .expect("legacy");
+        .expect("create incompatible db");
     }
     assert!(matches!(
-        loam_db::LoamDb::open(&legacy_path, NodeId([1u8; 32])),
+        loam_db::LoamDb::open(&bad_ver_path, NodeId([1u8; 32])),
         Err(loam_db::LoamError::IncompatibleStorageFormat(_))
     ));
     assert!(
-        !std::path::Path::new(&format!("{}-wal", legacy_path.display())).exists(),
-        "failed legacy open must not create a WAL file"
+        !std::path::Path::new(&format!("{}-wal", bad_ver_path.display())).exists(),
+        "failed incompatible open must not create a WAL file"
     );
 
     // `wal_autocheckpoint(u32::MAX)` must clamp cleanly without error.

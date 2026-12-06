@@ -37,7 +37,7 @@ pub enum LoamError {
     #[error("invalid query: {0}")]
     InvalidQuery(String),
 
-    /// Database file uses an unsupported or legacy on-disk storage format version.
+    /// Database file uses an unsupported on-disk storage format version.
     #[error("incompatible storage format: {0}")]
     IncompatibleStorageFormat(String),
 

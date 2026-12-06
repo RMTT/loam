@@ -17,7 +17,7 @@ use crate::schema::{
 };
 use crate::tx::value_to_ref;
 
-pub(crate) const STORAGE_FORMAT_VERSION: u32 = 2;
+pub(crate) const STORAGE_FORMAT_VERSION: u32 = 1;
 pub(crate) const STMT_CACHE_CAPACITY: usize = 128;
 pub(crate) const OPS_ZSTD_LEVEL: i32 = 3;
 const OPS_BLOB_TAG_RAW: u8 = 0x00;
@@ -381,59 +381,35 @@ impl PeerCache {
 
 /// Validates that an existing database matches [`STORAGE_FORMAT_VERSION`] without mutating it.
 pub(crate) fn check_storage_format_version(conn: &Connection) -> Result<(), LoamError> {
-    let has_table = |name: &str| -> Result<bool, LoamError> {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            params![name],
-            |r| r.get(0),
-        )?;
-        Ok(count > 0)
-    };
-
-    if has_table("_loam_doc_state")? {
-        return Err(LoamError::IncompatibleStorageFormat(
-            "database uses legacy _loam_doc_state format (expected storage_format_version 2)"
-                .to_string(),
-        ));
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_loam_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(());
     }
 
-    if has_table("_loam_meta")? {
-        let raw: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT value FROM _loam_meta WHERE key = 'storage_format_version'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(bytes) => {
-                if bytes.len() != 4 {
-                    return Err(LoamError::IncompatibleStorageFormat(format!(
-                        "malformed storage_format_version ({} bytes)",
-                        bytes.len()
-                    )));
-                }
-                let found = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                if found != STORAGE_FORMAT_VERSION {
-                    return Err(LoamError::IncompatibleStorageFormat(format!(
-                        "unsupported storage_format_version {found} (expected {STORAGE_FORMAT_VERSION})"
-                    )));
-                }
-            }
-            None => {
-                if has_table("_loam_history_log")? || has_table("_loam_collections")? {
-                    return Err(LoamError::IncompatibleStorageFormat(
-                        "legacy database missing storage_format_version (expected version 2)"
-                            .to_string(),
-                    ));
-                }
-            }
+    let raw: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT value FROM _loam_meta WHERE key = 'storage_format_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(bytes) = raw {
+        let Ok(arr): Result<[u8; 4], _> = bytes.as_slice().try_into() else {
+            return Err(LoamError::IncompatibleStorageFormat(format!(
+                "malformed storage_format_version ({} bytes)",
+                bytes.len()
+            )));
+        };
+        let found = u32::from_be_bytes(arr);
+        if found != STORAGE_FORMAT_VERSION {
+            return Err(LoamError::IncompatibleStorageFormat(format!(
+                "unsupported storage_format_version {found} (expected {STORAGE_FORMAT_VERSION})"
+            )));
         }
-    } else if has_table("_loam_history_log")? || has_table("_loam_collections")? {
-        return Err(LoamError::IncompatibleStorageFormat(
-            "legacy database missing _loam_meta/storage_format_version (expected version 2)"
-                .to_string(),
-        ));
     }
     Ok(())
 }
