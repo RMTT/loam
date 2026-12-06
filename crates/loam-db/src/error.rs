@@ -37,6 +37,10 @@ pub enum LoamError {
     #[error("invalid query: {0}")]
     InvalidQuery(String),
 
+    /// Database file uses an unsupported or legacy on-disk storage format version.
+    #[error("incompatible storage format: {0}")]
+    IncompatibleStorageFormat(String),
+
     /// Internal synchronization primitive was poisoned or worker failed.
     #[error("internal state error: {0}")]
     Internal(String),

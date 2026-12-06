@@ -78,6 +78,16 @@ use syn::{
 ///     name: String,
 /// }
 /// ```
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_reserved_loam")]
+/// struct BadReservedLoam {
+///     _loam_hlc: Vec<u8>,
+///     name: String,
+/// }
+/// ```
 #[proc_macro_attribute]
 pub fn collection(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as CollectionAttrArgs);
@@ -251,6 +261,12 @@ fn impl_document(
             return Err(syn::Error::new_spanned(
                 &f_ident,
                 "field name '_id' is reserved for Loam's primary key column",
+            ));
+        }
+        if f_name.to_ascii_lowercase().starts_with("_loam_") {
+            return Err(syn::Error::new_spanned(
+                &f_ident,
+                "field names prefixed with '_loam_' are reserved for Loam's internal CRDT metadata columns",
             ));
         }
 

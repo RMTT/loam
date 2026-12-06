@@ -132,6 +132,31 @@ fn local_writes_update_mst_tables_atomically_and_rollbacks_leave_state_unchanged
     assert_eq!(db.mst_range(None, None).expect("range").len(), 3);
 }
 
+fn insert_raw_history_block_tx(
+    tx: &mut loam_db::LoamTx<'_>,
+    b: &EventBlock,
+) -> Result<(), loam_db::LoamError> {
+    tx.sql_exec(
+        "INSERT OR IGNORE INTO _loam_peers (node_id) VALUES (?1)",
+        rusqlite::params![b.node_id.0.as_slice()],
+    )?;
+    let mut tagged_ops = vec![0x00u8];
+    tagged_ops.extend_from_slice(&b.encode_ops_blob()?);
+    tx.sql_exec(
+        "INSERT INTO _loam_history_log
+         (cid, parents_blob, ops_blob, hlc_ts, peer_id, is_stable, is_materialized)
+         VALUES (?1, ?2, ?3, ?4, (SELECT peer_id FROM _loam_peers WHERE node_id = ?5), 0, 1)",
+        rusqlite::params![
+            b.cid.0.as_slice(),
+            b.encode_parents_blob()?,
+            tagged_ops,
+            b.hlc_ts.to_bytes().as_slice(),
+            b.node_id.0.as_slice(),
+        ],
+    )?;
+    Ok(())
+}
+
 #[test]
 fn replicas_with_same_event_blocks_in_different_orders_have_identical_sync_root_hash() {
     let mut blocks = Vec::new();
@@ -159,18 +184,7 @@ fn replicas_with_same_event_blocks_in_different_orders_have_identical_sync_root_
     // Replica A stores blocks in forward order and rebuilds MST.
     db_a.tx(|tx| {
         for b in &blocks {
-            tx.sql_exec(
-                "INSERT INTO _loam_history_log
-                 (cid, parents_blob, ops_blob, hlc_ts, node_id, is_stable, is_materialized)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
-                rusqlite::params![
-                    b.cid.0.as_slice(),
-                    b.encode_parents_blob()?,
-                    b.encode_ops_blob()?,
-                    b.hlc_ts.to_bytes().as_slice(),
-                    b.node_id.0.as_slice(),
-                ],
-            )?;
+            insert_raw_history_block_tx(tx, b)?;
         }
         Ok(())
     })
@@ -182,18 +196,7 @@ fn replicas_with_same_event_blocks_in_different_orders_have_identical_sync_root_
     permuted.rotate_left(13);
     db_b.tx(|tx| {
         for b in &permuted {
-            tx.sql_exec(
-                "INSERT INTO _loam_history_log
-                 (cid, parents_blob, ops_blob, hlc_ts, node_id, is_stable, is_materialized)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
-                rusqlite::params![
-                    b.cid.0.as_slice(),
-                    b.encode_parents_blob()?,
-                    b.encode_ops_blob()?,
-                    b.hlc_ts.to_bytes().as_slice(),
-                    b.node_id.0.as_slice(),
-                ],
-            )?;
+            insert_raw_history_block_tx(tx, b)?;
         }
         Ok(())
     })
@@ -441,13 +444,20 @@ fn startup_self_healing_detects_meta_node_and_external_sqlite_drift_on_open() {
         {
             let raw = rusqlite::Connection::open(&path).expect("raw open 5");
             raw.execute(
+                "INSERT OR IGNORE INTO _loam_peers (node_id) VALUES (?1)",
+                rusqlite::params![extra.node_id.0.as_slice()],
+            )
+            .expect("peer insert");
+            let mut tagged_ops = vec![0x00u8];
+            tagged_ops.extend_from_slice(&extra.encode_ops_blob().expect("ops"));
+            raw.execute(
                 "INSERT INTO _loam_history_log
-                 (cid, parents_blob, ops_blob, hlc_ts, node_id, is_stable, is_materialized)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
+                 (cid, parents_blob, ops_blob, hlc_ts, peer_id, is_stable, is_materialized)
+                 VALUES (?1, ?2, ?3, ?4, (SELECT peer_id FROM _loam_peers WHERE node_id = ?5), 0, 1)",
                 rusqlite::params![
                     extra.cid.0.as_slice(),
                     extra.encode_parents_blob().expect("parents"),
-                    extra.encode_ops_blob().expect("ops"),
+                    tagged_ops,
                     extra.hlc_ts.to_bytes().as_slice(),
                     extra.node_id.0.as_slice(),
                 ],

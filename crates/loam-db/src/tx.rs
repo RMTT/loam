@@ -2,13 +2,13 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use loam_core::{Clock, Id, Value};
+use loam_core::{Clock, Value};
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Params, params};
 
 use crate::document::generate_uuid_v7;
 use crate::error::LoamError;
-use crate::hooks::{HookState, TrackedDoc};
+use crate::hooks::{HookSavepointSnapshot, HookState};
 use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed};
 use crate::schema::{CollectionSchema, DOC_ID_COLUMN};
 
@@ -78,7 +78,7 @@ impl<'a> LoamTx<'a> {
             .map_err(|_| LoamError::Internal("hook_state poisoned".to_string()))?;
         match res {
             Ok(val) => {
-                guard.commit_stmt();
+                guard.commit_stmt()?;
                 Ok(val)
             }
             Err(err) => {
@@ -105,7 +105,7 @@ impl<'a> LoamTx<'a> {
                 .hook_state
                 .lock()
                 .map_err(|_| LoamError::Internal("hook_state poisoned".to_string()))?;
-            guard.snapshot_docs()
+            guard.snapshot_for_savepoint()
         };
         self.conn
             .execute_batch(&format!("SAVEPOINT \"{sp_name}\";"))?;
@@ -319,7 +319,7 @@ struct SavepointGuard<'a> {
     conn: &'a Connection,
     hook_state: &'a Arc<Mutex<HookState>>,
     sp_name: &'a str,
-    snapshot: Option<BTreeMap<Id, TrackedDoc>>,
+    snapshot: Option<HookSavepointSnapshot>,
 }
 
 impl SavepointGuard<'_> {
@@ -338,7 +338,7 @@ impl Drop for SavepointGuard<'_> {
         if let Some(snapshot) = self.snapshot.take()
             && let Ok(mut guard) = self.hook_state.lock()
         {
-            guard.restore_docs(snapshot);
+            guard.restore_savepoint(snapshot);
         }
         let _ = self.conn.execute_batch(&format!(
             "ROLLBACK TO SAVEPOINT \"{sp}\"; RELEASE SAVEPOINT \"{sp}\";",

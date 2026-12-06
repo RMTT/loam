@@ -41,7 +41,7 @@ fn document_main_entry_crud_uuidv7_and_c_hook_field_diffing() {
     db.register::<Project>().unwrap();
     db.register::<Task>().unwrap();
 
-    // Loam-managed `_id` at column 0 followed by declared domain fields on the Present Table.
+    // Loam-managed `_id` at column 0 and inline `_loam_*` CRDT metadata at 1..=4, followed by domain fields.
     let proj_cols: Vec<String> = db
         .sql_query(
             "SELECT name FROM pragma_table_info('projects') ORDER BY cid ASC",
@@ -49,7 +49,19 @@ fn document_main_entry_crud_uuidv7_and_c_hook_field_diffing() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(proj_cols, vec!["_id", "code", "name", "budget"]);
+    assert_eq!(
+        proj_cols,
+        vec![
+            "_id",
+            "_loam_hlc",
+            "_loam_peer",
+            "_loam_flags",
+            "_loam_deltas",
+            "code",
+            "name",
+            "budget"
+        ]
+    );
 
     // Direct create generates RFC 9562 UUIDv7 Id<Project> without mutating the domain struct.
     let project = Project {

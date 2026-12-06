@@ -1,0 +1,1109 @@
+use std::collections::BTreeMap;
+
+use loam_core::{FieldType, Hlc, LwwStamp, NodeId, Value};
+use loam_db::doc_state::{DocStamps, DocState, FieldStamp, InlineMetaRow};
+use loam_db::{CollectionSchema, FieldDef};
+
+#[derive(Default)]
+struct TestPeers(Vec<NodeId>);
+
+impl TestPeers {
+    fn intern(&mut self, node: NodeId) -> Result<i64, loam_core::CoreError> {
+        if let Some(pos) = self.0.iter().position(|n| *n == node) {
+            return Ok((pos + 1) as i64);
+        }
+        self.0.push(node);
+        Ok(self.0.len() as i64)
+    }
+
+    fn resolve(&self, id: i64) -> Result<NodeId, loam_core::CoreError> {
+        let idx = usize::try_from(id - 1)
+            .map_err(|_| loam_core::CoreError::InvalidEncoding(format!("invalid peer_id {id}")))?;
+        self.0
+            .get(idx)
+            .copied()
+            .ok_or_else(|| loam_core::CoreError::InvalidEncoding(format!("unknown peer_id {id}")))
+    }
+}
+
+#[test]
+fn fresh_live_doc_has_null_deltas_and_preserves_additive_unstamped_column() {
+    let schema_v1 = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false));
+    let schema_v2 = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false))
+        .field(FieldDef::new("tag", FieldType::Text, true));
+
+    let peer_a = NodeId([0xAA; 32]);
+    let peer_b = NodeId([0xBB; 32]);
+    let stamp_100 = LwwStamp::new(Hlc::new(100, 0), peer_a);
+    let stamp_90 = LwwStamp::new(Hlc::new(90, 0), peer_b);
+
+    let mut peers = TestPeers::default();
+
+    let mut stamps = DocStamps::default();
+    stamps.apply_field_stamps(["title".to_owned(), "score".to_owned()], stamp_100, false);
+
+    let row: InlineMetaRow = stamps
+        .to_inline_meta(&schema_v1, &mut |n| peers.intern(n))
+        .expect("encode v1");
+    assert!(
+        row.deltas.is_none(),
+        "freshly created live doc must have NULL _loam_deltas"
+    );
+
+    // Decode under upgraded schema_v2: newly added `tag` column must be unstamped (None).
+    let mut decoded = DocStamps::from_inline_meta(&row, &schema_v2, &mut |id| peers.resolve(id))
+        .expect("decode under schema_v2");
+    assert_eq!(
+        decoded.fields.get("title"),
+        Some(&FieldStamp {
+            stamp: stamp_100,
+            is_stable: false
+        })
+    );
+    assert_eq!(
+        decoded.fields.get("score"),
+        Some(&FieldStamp {
+            stamp: stamp_100,
+            is_stable: false
+        })
+    );
+    assert_eq!(
+        decoded.fields.get("tag"),
+        None,
+        "column added via additive schema evolution must remain unstamped"
+    );
+
+    // Remote write to newly added `tag` at older hlc=90 must WIN over unstamped None.
+    assert!(decoded.apply_field_stamps(["tag".to_owned()], stamp_90, false));
+    assert_eq!(
+        decoded.fields.get("tag"),
+        Some(&FieldStamp {
+            stamp: stamp_90,
+            is_stable: false
+        })
+    );
+}
+
+#[test]
+fn sparse_middle_column_omission_round_trips_losslessly() {
+    let schema = CollectionSchema::new("sparse")
+        .field(FieldDef::new("f0", FieldType::Text, false))
+        .field(FieldDef::new("f1", FieldType::Text, true))
+        .field(FieldDef::new("f2", FieldType::Integer, false))
+        .field(FieldDef::new("f3", FieldType::Text, true));
+
+    let peer_a = NodeId([1u8; 32]);
+    let stamp_100 = LwwStamp::new(Hlc::new(100, 0), peer_a);
+    let mut peers = TestPeers::default();
+
+    // f1 in the middle was never stamped; f0, f2, f3 were stamped at 100.
+    let mut stamps = DocStamps::default();
+    stamps.apply_field_stamps(
+        ["f0".to_owned(), "f2".to_owned(), "f3".to_owned()],
+        stamp_100,
+        false,
+    );
+
+    let row = stamps
+        .to_inline_meta(&schema, &mut |n| peers.intern(n))
+        .expect("encode");
+    assert!(
+        row.deltas.is_some(),
+        "middle-column hole must encode unstamped mask in _loam_deltas"
+    );
+
+    let decoded =
+        DocStamps::from_inline_meta(&row, &schema, &mut |id| peers.resolve(id)).expect("decode");
+    assert_eq!(decoded, stamps);
+    assert_eq!(decoded.fields.get("f1"), None);
+}
+
+#[test]
+fn wide_table_single_column_patch_collapses_untouched_columns_into_one_delta_group() {
+    let mut schema = CollectionSchema::new("wide");
+    let mut all_names = Vec::new();
+    for i in 0..20 {
+        let name = format!("c{i:02}");
+        schema = schema.field(FieldDef::new(name.clone(), FieldType::Integer, false));
+        all_names.push(name);
+    }
+
+    let peer_a = NodeId([0x11; 32]);
+    let stamp_create = LwwStamp::new(Hlc::new(1_000, 0), peer_a);
+    let stamp_patch = LwwStamp::new(Hlc::new(2_500, 3), peer_a);
+    let mut peers = TestPeers::default();
+
+    let mut stamps = DocStamps::default();
+    stamps.apply_field_stamps(all_names, stamp_create, false);
+    stamps.apply_field_stamps(["c07".to_owned()], stamp_patch, false);
+
+    let row = stamps
+        .to_inline_meta(&schema, &mut |n| peers.intern(n))
+        .expect("encode patched wide doc");
+    assert_eq!(row.base_hlc, stamp_patch.hlc_ts);
+    let delta_bytes = row.deltas.as_ref().expect("patched doc has deltas");
+    // 19 untouched columns share one stamp group -> compact (< 20 bytes, not 19 * 10+ bytes).
+    assert!(
+        delta_bytes.len() <= 20,
+        "expected stamp-grouped delta <= 20 B for 20-col single patch, got {} B",
+        delta_bytes.len()
+    );
+
+    let decoded =
+        DocStamps::from_inline_meta(&row, &schema, &mut |id| peers.resolve(id)).expect("decode");
+    assert_eq!(decoded, stamps);
+}
+
+#[test]
+fn revived_tombstone_watermark_keeps_doc_unstable_until_both_field_and_tombstone_ratified() {
+    let schema = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false));
+
+    let peer_a = NodeId([0xA1; 32]);
+    let peer_b = NodeId([0xB2; 32]);
+    let stamp_create = LwwStamp::new(Hlc::new(100, 0), peer_a);
+    let stamp_delete = LwwStamp::new(Hlc::new(150, 0), peer_b);
+    let stamp_revive = LwwStamp::new(Hlc::new(200, 0), peer_a);
+    let mut peers = TestPeers::default();
+
+    // Create -> delete (tentative) -> revive field `score` (ratified) while create is also ratified.
+    let mut dormant = DocState::default();
+    dormant.apply_upsert(
+        &BTreeMap::from([
+            ("title".to_owned(), Value::Text("hello".to_owned())),
+            ("score".to_owned(), Value::Integer(1)),
+        ]),
+        stamp_create,
+        true,
+    );
+    dormant.apply_delete(stamp_delete, false);
+    dormant.apply_upsert(
+        &BTreeMap::from([("score".to_owned(), Value::Integer(2))]),
+        stamp_revive,
+        true,
+    );
+
+    let eval = dormant.evaluate(&schema);
+    assert!(eval.is_live);
+    assert!(
+        !eval.is_stable,
+        "tentative tombstone watermark must keep revived doc unstable"
+    );
+
+    let live_stamps = dormant.into_live_stamps(&schema);
+    let row = live_stamps
+        .to_inline_meta(&schema, &mut |n| peers.intern(n))
+        .expect("encode revived");
+    assert_eq!(row.flags & 1, 0, "inline is_stable bit must be 0");
+
+    let decoded = DocStamps::from_inline_meta(&row, &schema, &mut |id| peers.resolve(id))
+        .expect("decode revived");
+    assert_eq!(decoded, live_stamps);
+    assert!(!decoded.summary().is_stable);
+    assert!(decoded.tombstone.is_some());
+
+    // Once the tombstone is ratified too, doc flips to stable=1.
+    let mut ratified = decoded;
+    ratified.tombstone.as_mut().unwrap().is_stable = true;
+    let row_stable = ratified
+        .to_inline_meta(&schema, &mut |n| peers.intern(n))
+        .expect("encode ratified");
+    assert_eq!(
+        row_stable.flags & 1,
+        1,
+        "inline is_stable bit must flip to 1"
+    );
+    let decoded_stable =
+        DocStamps::from_inline_meta(&row_stable, &schema, &mut |id| peers.resolve(id))
+            .expect("decode ratified");
+    assert!(decoded_stable.summary().is_stable);
+}
+
+#[test]
+fn rejects_reserved_loam_prefixed_field_names() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([1u8; 32])).expect("open");
+    for bad_name in [
+        "_loam_hlc",
+        "_loam_peer",
+        "_loam_flags",
+        "_loam_deltas",
+        "_loam_custom",
+    ] {
+        let schema = CollectionSchema::new("bad_cols").field(FieldDef::new(
+            bad_name,
+            FieldType::Text,
+            false,
+        ));
+        assert!(
+            matches!(
+                db.register_collection(&schema),
+                Err(loam_db::LoamError::InvalidSchema(_))
+            ),
+            "expected InvalidSchema for reserved field '{bad_name}'"
+        );
+    }
+}
+
+#[test]
+fn replicated_table_inlines_loam_columns_and_local_only_omits_them() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([1u8; 32])).expect("open");
+
+    let items_v1 = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false));
+    db.register_collection(&items_v1).expect("register items");
+
+    let drafts = CollectionSchema::new("drafts")
+        .with_replicated(false)
+        .field(FieldDef::new("body", FieldType::Text, false));
+    db.register_collection(&drafts).expect("register drafts");
+
+    let item_cols: Vec<String> = db
+        .sql_query(
+            "SELECT name FROM pragma_table_info('items') ORDER BY cid ASC",
+            [],
+            |r| r.get(0),
+        )
+        .expect("pragma items");
+    assert_eq!(
+        item_cols,
+        vec![
+            "_id",
+            "_loam_hlc",
+            "_loam_peer",
+            "_loam_flags",
+            "_loam_deltas",
+            "title",
+            "score"
+        ]
+    );
+
+    let draft_cols: Vec<String> = db
+        .sql_query(
+            "SELECT name FROM pragma_table_info('drafts') ORDER BY cid ASC",
+            [],
+            |r| r.get(0),
+        )
+        .expect("pragma drafts");
+    assert_eq!(draft_cols, vec!["_id", "body"]);
+
+    // `_loam_doc_state` must not exist; `_loam_peers` and `_loam_dormant_state` must exist.
+    let tables: Vec<String> = db
+        .sql_query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+            [],
+            |r| r.get(0),
+        )
+        .expect("sqlite_master");
+    assert!(!tables.iter().any(|t| t == "_loam_doc_state"));
+    assert!(tables.iter().any(|t| t == "_loam_peers"));
+    assert!(tables.iter().any(|t| t == "_loam_dormant_state"));
+
+    // Additive schema evolution appends new column after domain fields, preserving `_loam_*` at 1..=4.
+    let items_v2 = items_v1.field(FieldDef::new("tag", FieldType::Text, true));
+    db.register_collection(&items_v2).expect("upgrade items");
+    let upgraded_cols: Vec<String> = db
+        .sql_query(
+            "SELECT name FROM pragma_table_info('items') ORDER BY cid ASC",
+            [],
+            |r| r.get(0),
+        )
+        .expect("pragma upgraded");
+    assert_eq!(
+        upgraded_cols,
+        vec![
+            "_id",
+            "_loam_hlc",
+            "_loam_peer",
+            "_loam_flags",
+            "_loam_deltas",
+            "title",
+            "score",
+            "tag"
+        ]
+    );
+
+    // `<collection>_meta WHERE _id = ?` must use PK/index search (no full table scan).
+    let plan_details: Vec<String> = db
+        .sql_query(
+            "EXPLAIN QUERY PLAN SELECT _id, updated_hlc, updated_by, is_stable FROM items_meta WHERE _id = 'a1'",
+            [],
+            |r| r.get(3),
+        )
+        .expect("explain query plan");
+    let joined = plan_details.join(" | ");
+    assert!(
+        joined.contains("SEARCH") && !joined.contains("SCAN"),
+        "expected indexed SEARCH plan for items_meta WHERE _id = ?, got: {joined}"
+    );
+}
+
+#[test]
+fn opening_incompatible_legacy_db_fails_fast() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy_path = dir.path().join("legacy.db");
+
+    // Simulate a legacy pre-Ticket-06 database containing `_loam_doc_state` without storage_format_version.
+    {
+        let conn = loam_db::rusqlite::Connection::open(&legacy_path).expect("raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE _loam_doc_state (collection TEXT, doc_id TEXT, state_blob BLOB);
+             CREATE TABLE _loam_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);",
+        )
+        .expect("create legacy");
+    }
+
+    let err = loam_db::LoamDb::open(&legacy_path, NodeId([1u8; 32]))
+        .err()
+        .expect("legacy db must fail fast");
+    assert!(
+        matches!(err, loam_db::LoamError::IncompatibleStorageFormat(_)),
+        "expected IncompatibleStorageFormat, got {err:?}"
+    );
+
+    // Also simulate a future/unknown storage_format_version in `_loam_meta`.
+    let future_path = dir.path().join("future.db");
+    {
+        let conn = loam_db::rusqlite::Connection::open(&future_path).expect("raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE _loam_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);
+             INSERT INTO _loam_meta (key, value) VALUES ('storage_format_version', X'00000063');",
+        )
+        .expect("create future");
+    }
+    let err2 = loam_db::LoamDb::open(&future_path, NodeId([1u8; 32]))
+        .err()
+        .expect("future db must fail fast");
+    assert!(
+        matches!(err2, loam_db::LoamError::IncompatibleStorageFormat(_)),
+        "expected IncompatibleStorageFormat, got {err2:?}"
+    );
+}
+
+#[test]
+fn local_lifecycle_uses_inline_meta_and_dormant_state_without_extra_selects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("lifecycle.db");
+    let clock = std::sync::Arc::new(loam_core::ManualClock::new(1_700_000_000_000));
+    let node_id = NodeId([0x42; 32]);
+    let config = loam_db::LoamConfig::new(node_id).with_clock(std::sync::Arc::clone(&clock));
+    let mut db = loam_db::LoamDb::open_with_config(&path, config).expect("open");
+
+    let schema = CollectionSchema::new("items")
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .field(FieldDef::new("score", FieldType::Integer, false))
+        .field(FieldDef::new("note", FieldType::Text, true));
+    db.register_collection(&schema).expect("register");
+
+    // 1. Create -> inline _loam_deltas IS NULL, 0 dormant rows, meta + view match.
+    let id = db
+        .create_raw(
+            "items",
+            &loam_core::Fields::new()
+                .set("title", "alpha")
+                .set("score", 10i64)
+                .set("note", "first"),
+        )
+        .expect("create");
+
+    let deltas: Option<Vec<u8>> = db
+        .sql_query_one(
+            "SELECT _loam_deltas FROM items WHERE _id = ?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )
+        .expect("select deltas")
+        .expect("row exists");
+    assert!(
+        deltas.is_none(),
+        "fresh create must leave _loam_deltas NULL"
+    );
+
+    let dormant_count: i64 = db
+        .sql_query_one("SELECT COUNT(*) FROM _loam_dormant_state", [], |r| r.get(0))
+        .expect("dormant count")
+        .unwrap();
+    assert_eq!(dormant_count, 0);
+
+    let meta_create = db.meta(&id).expect("meta").expect("live meta");
+    assert!(meta_create.is_live);
+    assert_eq!(meta_create.updated_by, node_id);
+    assert!(!meta_create.is_stable);
+
+    let reader = db.open_reader().expect("open reader");
+    assert_eq!(reader.meta(&id).expect("reader meta"), Some(meta_create));
+
+    // 2. Patch 1 field -> _loam_deltas populated, HLC advances.
+    clock.advance_ms(50);
+    db.patch(&id, loam_core::Fields::new().set("score", 25i64))
+        .expect("patch");
+    let deltas_after_patch: Option<Vec<u8>> = db
+        .sql_query_one(
+            "SELECT _loam_deltas FROM items WHERE _id = ?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )
+        .expect("select deltas")
+        .expect("row exists");
+    assert!(deltas_after_patch.is_some());
+    let meta_patch = db.meta(&id).expect("meta").expect("live meta");
+    assert!(meta_patch.updated_hlc > meta_create.updated_hlc);
+
+    // 3. Delete -> moves pre-delete baseline into _loam_dormant_state; db.meta reports is_live=false.
+    clock.advance_ms(50);
+    db.delete(&id).expect("delete");
+    assert!(db.get(&id).expect("get").is_none());
+
+    let dormant_count: i64 = db
+        .sql_query_one("SELECT COUNT(*) FROM _loam_dormant_state", [], |r| r.get(0))
+        .expect("dormant count")
+        .unwrap();
+    assert_eq!(dormant_count, 1);
+
+    let meta_deleted = db.meta(&id).expect("meta").expect("dormant meta");
+    assert!(!meta_deleted.is_live);
+    assert!(meta_deleted.updated_hlc > meta_patch.updated_hlc);
+    assert_eq!(
+        reader.meta(&id).expect("reader dormant meta"),
+        Some(meta_deleted)
+    );
+
+    // Confirm retained pre-delete values were captured in _loam_dormant_state.
+    let dormant_blob: Vec<u8> = db
+        .sql_query_one(
+            "SELECT state_blob FROM _loam_dormant_state WHERE doc_id = ?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )
+        .expect("select dormant blob")
+        .expect("dormant row");
+    let dormant_state = DocState::from_bytes(&dormant_blob).expect("decode dormant");
+    assert_eq!(
+        dormant_state.fields.get("title").map(|w| &w.value),
+        Some(&Value::Text("alpha".to_owned()))
+    );
+    assert_eq!(
+        dormant_state.fields.get("score").map(|w| &w.value),
+        Some(&Value::Integer(25))
+    );
+    assert!(dormant_state.tombstone.is_some());
+
+    // 4. Re-insert previously deleted ID -> revives cleanly, removes from _loam_dormant_state.
+    clock.advance_ms(50);
+    db.put(
+        &id,
+        &loam_core::Fields::new()
+            .set("title", "revived")
+            .set("score", 99i64)
+            .set("note", Option::<String>::None),
+    )
+    .expect("revive put");
+    let dormant_after_revive: i64 = db
+        .sql_query_one("SELECT COUNT(*) FROM _loam_dormant_state", [], |r| r.get(0))
+        .expect("dormant count")
+        .unwrap();
+    assert_eq!(dormant_after_revive, 0);
+    let meta_revived = db.meta(&id).expect("meta").expect("revived meta");
+    assert!(meta_revived.is_live);
+    assert!(meta_revived.updated_hlc > meta_deleted.updated_hlc);
+
+    // 5. Primary-key rename via raw SQL -> old ID moves to _loam_dormant_state, new ID is live.
+    clock.advance_ms(50);
+    let renamed_id = loam_core::Id::raw("items", "renamed-1");
+    db.sql_exec(
+        "UPDATE items SET _id = ?1 WHERE _id = ?2",
+        loam_db::rusqlite::params![renamed_id.as_str(), id.as_str()],
+    )
+    .expect("rename _id");
+    assert!(!db.meta(&id).expect("old meta").expect("exists").is_live);
+    assert!(
+        db.meta(&renamed_id)
+            .expect("new meta")
+            .expect("exists")
+            .is_live
+    );
+    assert_eq!(
+        db.get(&renamed_id)
+            .expect("get renamed")
+            .expect("doc")
+            .data
+            .get("title"),
+        Some(&Value::Text("revived".to_owned()))
+    );
+}
+
+#[test]
+fn raw_sql_rejects_direct_mutation_of_internal_loam_columns() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([7u8; 32])).expect("open");
+    db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "title",
+        FieldType::Text,
+        false,
+    )))
+    .expect("register");
+
+    let id = db
+        .create_raw("items", &loam_core::Fields::new().set("title", "safe"))
+        .expect("create");
+    let before_meta = db.meta(&id).expect("meta").expect("exists");
+
+    let err_hlc = db.sql_exec(
+        "UPDATE items SET _loam_hlc = X'0102030405060708090a' WHERE _id = ?1",
+        [id.as_str()],
+    );
+    assert!(err_hlc.is_err(), "direct UPDATE of _loam_hlc must fail");
+
+    let err_flags = db.sql_exec(
+        "UPDATE items SET _loam_flags = 1 WHERE _id = ?1",
+        [id.as_str()],
+    );
+    assert!(err_flags.is_err(), "direct UPDATE of _loam_flags must fail");
+
+    assert_eq!(db.meta(&id).expect("meta"), Some(before_meta));
+}
+
+#[test]
+fn zstd_history_log_preserves_event_blocks_cids_and_survives_vacuum_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("zstd_history.db");
+    let node_id = NodeId([0x99; 32]);
+
+    let (expected_root, expected_blocks) = {
+        let mut db = loam_db::LoamDb::open(&path, node_id).expect("open");
+        db.register_collection(
+            &CollectionSchema::new("items")
+                .field(FieldDef::new("title", FieldType::Text, false))
+                .field(FieldDef::new("category", FieldType::Text, false))
+                .field(FieldDef::new("score", FieldType::Integer, false)),
+        )
+        .expect("register");
+
+        // Batched tx of 300 repetitive docs -> zstd (0x01) must compress ops_blob significantly.
+        db.tx(|tx| {
+            for i in 0..300i64 {
+                tx.create_raw(
+                    "items",
+                    &loam_core::Fields::new()
+                        .set("title", format!("item-title-repeating-prefix-{i}"))
+                        .set("category", "work")
+                        .set("score", i),
+                )?;
+            }
+            Ok(())
+        })
+        .expect("batch create");
+
+        // Tiny 1-field patch -> size guard must not bloat ops_blob.
+        let sample_id: String = db
+            .sql_query_one("SELECT _id FROM items LIMIT 1", [], |r| r.get(0))
+            .expect("pick id")
+            .unwrap();
+        db.patch(
+            &loam_core::Id::raw("items", sample_id),
+            loam_core::Fields::new().set("score", 999i64),
+        )
+        .expect("tiny patch");
+
+        // Verify `_loam_history_log` uses `peer_id` (no `node_id` column) and partial pending index.
+        let hist_cols: Vec<String> = db
+            .sql_query(
+                "SELECT name FROM pragma_table_info('_loam_history_log') ORDER BY cid ASC",
+                [],
+                |r| r.get(0),
+            )
+            .expect("hist cols");
+        assert!(hist_cols.iter().any(|c| c == "peer_id"));
+        assert!(!hist_cols.iter().any(|c| c == "node_id"));
+
+        let pending_sql: String = db
+            .sql_query_one(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_loam_history_pending'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("pending index sql")
+            .expect("index exists");
+        assert!(
+            pending_sql.contains("WHERE is_materialized = 0"),
+            "expected partial pending index, got: {pending_sql}"
+        );
+
+        let blobs: Vec<Vec<u8>> = db
+            .sql_query(
+                "SELECT ops_blob FROM _loam_history_log ORDER BY hlc_ts ASC",
+                [],
+                |r| r.get(0),
+            )
+            .expect("ops blobs");
+        assert_eq!(blobs.len(), 2);
+        assert_eq!(blobs[0][0], 1, "batched ops_blob should use zstd tag 0x01");
+
+        let blocks = db.export_blocks().expect("export");
+        assert_eq!(blocks.len(), 2);
+        let raw_batch_len = blocks[0].encode_ops_blob().expect("raw encode").len();
+        assert!(
+            blobs[0].len() * 2 < raw_batch_len,
+            "expected >2x zstd compression on batched ops_blob: {} vs raw {}",
+            blobs[0].len(),
+            raw_batch_len
+        );
+
+        let root = db.sync_root_hash().expect("root");
+        (root, blocks)
+    };
+
+    // Run SQLite VACUUM externally and reopen cold to prove VACUUM safety.
+    {
+        let conn = loam_db::rusqlite::Connection::open(&path).expect("raw sqlite");
+        conn.execute_batch("VACUUM;").expect("vacuum");
+    }
+
+    let mut reopened = loam_db::LoamDb::open(&path, node_id).expect("reopen after vacuum");
+    assert_eq!(reopened.sync_root_hash().expect("root"), expected_root);
+    assert_eq!(reopened.rebuild_mst().expect("rebuild"), expected_root);
+    assert_eq!(
+        reopened.export_blocks().expect("export reopened"),
+        expected_blocks
+    );
+}
+
+#[test]
+fn loam_config_applies_wal_synchronous_and_autocheckpoint_pragmas() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Default config: synchronous = NORMAL (1), wal_autocheckpoint = 4000.
+    let default_path = dir.path().join("default_wal.db");
+    let default_db = loam_db::LoamDb::open(&default_path, NodeId([1u8; 32])).expect("open default");
+    let sync_mode: i64 = default_db
+        .sql_query_one("SELECT synchronous FROM pragma_synchronous", [], |r| {
+            r.get(0)
+        })
+        .expect("pragma sync")
+        .unwrap();
+    assert_eq!(sync_mode, 1, "default synchronous should be NORMAL (1)");
+    assert_eq!(
+        default_db.config().wal_autocheckpoint,
+        loam_db::DEFAULT_WAL_AUTOCHECKPOINT
+    );
+
+    // Custom config: WalSynchronous::Full (2), wal_autocheckpoint = 0 (disabled) vs 5 pages.
+    let no_ckpt_path = dir.path().join("no_ckpt.db");
+    let cfg_no_ckpt = loam_db::LoamConfig::new(NodeId([2u8; 32]))
+        .with_synchronous(loam_db::WalSynchronous::Full)
+        .with_wal_autocheckpoint(0);
+    let mut db_no_ckpt =
+        loam_db::LoamDb::open_with_config(&no_ckpt_path, cfg_no_ckpt).expect("open custom");
+    let custom_sync: i64 = db_no_ckpt
+        .sql_query_one("SELECT synchronous FROM pragma_synchronous", [], |r| {
+            r.get(0)
+        })
+        .expect("pragma sync")
+        .unwrap();
+    assert_eq!(custom_sync, 2, "custom synchronous should be FULL (2)");
+    assert_eq!(db_no_ckpt.config().wal_autocheckpoint, 0);
+
+    let schema =
+        CollectionSchema::new("blobs").field(FieldDef::new("payload", FieldType::Text, false));
+    db_no_ckpt.register_collection(&schema).expect("register");
+    for i in 0..40 {
+        db_no_ckpt
+            .create_raw(
+                "blobs",
+                &loam_core::Fields::new().set("payload", format!("{i}-{}", "x".repeat(2_000))),
+            )
+            .expect("create");
+    }
+    let wal_no_ckpt = std::fs::metadata(format!("{}-wal", no_ckpt_path.display()))
+        .expect("stat wal")
+        .len();
+
+    let small_ckpt_path = dir.path().join("small_ckpt.db");
+    let cfg_small = loam_db::LoamConfig::new(NodeId([3u8; 32])).with_wal_autocheckpoint(5);
+    let mut db_small =
+        loam_db::LoamDb::open_with_config(&small_ckpt_path, cfg_small).expect("open small");
+    db_small.register_collection(&schema).expect("register");
+    for i in 0..40 {
+        db_small
+            .create_raw(
+                "blobs",
+                &loam_core::Fields::new().set("payload", format!("{i}-{}", "x".repeat(2_000))),
+            )
+            .expect("create");
+    }
+    let wal_small_ckpt = std::fs::metadata(format!("{}-wal", small_ckpt_path.display()))
+        .expect("stat wal small")
+        .len();
+    assert!(
+        wal_small_ckpt < wal_no_ckpt,
+        "expected wal_autocheckpoint(5) to keep WAL smaller than disabled autocheckpoint: {wal_small_ckpt} vs {wal_no_ckpt}"
+    );
+}
+
+#[test]
+fn rollback_preserves_dormant_and_peer_cache_consistency() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([5u8; 32])).expect("open");
+    db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "title",
+        FieldType::Text,
+        false,
+    )))
+    .expect("register");
+
+    let id = db
+        .create_raw("items", &loam_core::Fields::new().set("title", "keep-me"))
+        .expect("create");
+
+    // Aborted transaction deleting the doc must roll back cleanly.
+    let aborted: Result<(), loam_db::LoamError> = db.tx(|tx| {
+        tx.delete(&id)?;
+        Err(loam_db::LoamError::Aborted("rollback delete".to_string()))
+    });
+    assert!(matches!(aborted, Err(loam_db::LoamError::Aborted(_))));
+
+    assert!(db.get(&id).expect("get").is_some());
+    assert!(db.meta(&id).expect("meta").expect("live").is_live);
+    let dormant_n: i64 = db
+        .sql_query_one("SELECT COUNT(*) FROM _loam_dormant_state", [], |r| r.get(0))
+        .expect("dormant count")
+        .unwrap();
+    assert_eq!(dormant_n, 0);
+
+    // Subsequent fresh create and update continue working cleanly.
+    let id2 = db
+        .create_raw("items", &loam_core::Fields::new().set("title", "second"))
+        .expect("create 2");
+    assert!(db.meta(&id2).expect("meta 2").expect("live 2").is_live);
+}
+
+#[test]
+fn batched_100k_rows_stays_under_1_6x_amplification_and_survives_vacuum_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let loam_path = dir.path().join("loam_100k.db");
+    let plain_path = dir.path().join("plain_100k.db");
+    let node_id = NodeId([0x77; 32]);
+
+    const CATEGORIES: &[&str] = &["work", "personal", "ideas", "archive", "urgent", "reading"];
+    const WORDS: &[&str] = &[
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mango", "nectar", "olive", "quartz", "river", "solar", "timber",
+        "vector",
+    ];
+    let total_rows = 100_000usize;
+    let batch_size = 1_000usize;
+
+    let expected_root = {
+        let mut db = loam_db::LoamDb::open(&loam_path, node_id).expect("open loam");
+        let schema = CollectionSchema::new("items")
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .field(FieldDef::new("category", FieldType::Text, false))
+            .field(FieldDef::new("score", FieldType::Integer, false))
+            .field(FieldDef::new("active", FieldType::Bool, false))
+            .field(FieldDef::new("note", FieldType::Text, true))
+            .index(loam_db::IndexDef::new(
+                "idx_items_category",
+                vec!["category"],
+            ));
+        db.register_collection(&schema).expect("register items");
+
+        let mut inserted = 0usize;
+        while inserted < total_rows {
+            let end = (inserted + batch_size).min(total_rows);
+            db.tx(|tx| {
+                for i in inserted..end {
+                    let w1 = WORDS[i % WORDS.len()];
+                    let w2 = WORDS[(i * 7 + 3) % WORDS.len()];
+                    let cat = CATEGORIES[i % CATEGORIES.len()];
+                    let note = if i % 2 == 0 {
+                        Some(format!("note-{i}-{w1}-{w2}"))
+                    } else {
+                        None
+                    };
+                    tx.create_raw(
+                        "items",
+                        &loam_core::Fields::new()
+                            .set("title", format!("{w1}-{w2}-{i}"))
+                            .set("category", cat)
+                            .set("score", (i * 37 % 100_000) as i64)
+                            .set("active", i % 4 != 0)
+                            .set("note", note),
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("batch insert");
+            inserted = end;
+        }
+        db.sync_root_hash().expect("root")
+    };
+
+    // Build equivalent plain SQLite baseline (same 100k rows + UUIDv7 _id + secondary index).
+    {
+        let plain = loam_db::rusqlite::Connection::open(&plain_path).expect("open plain");
+        plain
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 CREATE TABLE items (
+                     _id TEXT PRIMARY KEY NOT NULL,
+                     title TEXT NOT NULL,
+                     category TEXT NOT NULL,
+                     score INTEGER NOT NULL,
+                     active INTEGER NOT NULL,
+                     note TEXT
+                 ) STRICT;
+                 CREATE INDEX idx_items_category ON items(category);",
+            )
+            .expect("plain ddl");
+        let mut inserted = 0usize;
+        while inserted < total_rows {
+            let end = (inserted + batch_size).min(total_rows);
+            plain.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+            {
+                let mut stmt = plain
+                    .prepare_cached(
+                        "INSERT INTO items (_id, title, category, score, active, note)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .expect("prep");
+                for i in inserted..end {
+                    let w1 = WORDS[i % WORDS.len()];
+                    let w2 = WORDS[(i * 7 + 3) % WORDS.len()];
+                    let cat = CATEGORIES[i % CATEGORIES.len()];
+                    let note = if i % 2 == 0 {
+                        Some(format!("note-{i}-{w1}-{w2}"))
+                    } else {
+                        None
+                    };
+                    let id = loam_db::generate_uuid_v7(1_700_000_000_000 + i as u64);
+                    stmt.execute(loam_db::rusqlite::params![
+                        id,
+                        format!("{w1}-{w2}-{i}"),
+                        cat,
+                        (i * 37 % 100_000) as i64,
+                        i64::from(i % 4 != 0),
+                        note,
+                    ])
+                    .expect("plain insert");
+                }
+            }
+            plain.execute_batch("COMMIT;").expect("commit");
+            inserted = end;
+        }
+        plain
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .expect("plain ckpt");
+    }
+
+    // Checkpoint Loam DB and compare dbstat sizes.
+    let (loam_total_bytes, pending_idx_bytes) = {
+        let raw = loam_db::rusqlite::Connection::open(&loam_path).expect("raw loam");
+        raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .expect("loam ckpt");
+        let total: i64 = raw
+            .query_row("SELECT SUM(pgsize) FROM dbstat", [], |r| r.get(0))
+            .expect("loam dbstat");
+        let pending: i64 = raw
+            .query_row(
+                "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name = 'idx_loam_history_pending'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("pending dbstat");
+        (total, pending)
+    };
+    let plain_total_bytes: i64 = {
+        let raw = loam_db::rusqlite::Connection::open(&plain_path).expect("raw plain");
+        raw.query_row("SELECT SUM(pgsize) FROM dbstat", [], |r| r.get(0))
+            .expect("plain dbstat")
+    };
+
+    let ratio = loam_total_bytes as f64 / plain_total_bytes as f64;
+    eprintln!(
+        "100k batched dbstat: loam={:.2} MiB, plain={:.2} MiB, ratio={ratio:.3}x, pending_idx={pending_idx_bytes} B",
+        loam_total_bytes as f64 / (1024.0 * 1024.0),
+        plain_total_bytes as f64 / (1024.0 * 1024.0),
+    );
+    assert!(
+        ratio <= 1.60,
+        "expected <= 1.60x total dbstat amplification vs plain SQLite, got {ratio:.3}x \
+         (loam={loam_total_bytes} B, plain={plain_total_bytes} B)"
+    );
+    assert!(
+        pending_idx_bytes <= 4096,
+        "partial idx_loam_history_pending should stay <= 1 page (4096 B) in steady state, got {pending_idx_bytes} B"
+    );
+
+    // VACUUM + cold reopen + rebuild_mst integrity check at 100k scale.
+    {
+        let raw = loam_db::rusqlite::Connection::open(&loam_path).expect("raw loam vacuum");
+        raw.execute_batch("VACUUM;").expect("vacuum");
+    }
+    let mut reopened = loam_db::LoamDb::open(&loam_path, node_id).expect("reopen 100k");
+    assert_eq!(reopened.sync_root_hash().expect("root"), expected_root);
+    assert_eq!(reopened.rebuild_mst().expect("rebuild"), expected_root);
+    let count: i64 = reopened
+        .sql_query_one("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+        .expect("count")
+        .unwrap();
+    assert_eq!(count, total_rows as i64);
+
+    // Also measure single-row commit overhead on 1,000 individual 1-row transactions.
+    let single_path = dir.path().join("loam_single_1k.db");
+    {
+        let mut sdb = loam_db::LoamDb::open(&single_path, node_id).expect("open single");
+        let schema = CollectionSchema::new("items")
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .field(FieldDef::new("category", FieldType::Text, false))
+            .field(FieldDef::new("score", FieldType::Integer, false))
+            .field(FieldDef::new("active", FieldType::Bool, false))
+            .field(FieldDef::new("note", FieldType::Text, true))
+            .index(loam_db::IndexDef::new(
+                "idx_items_category",
+                vec!["category"],
+            ));
+        sdb.register_collection(&schema).expect("register");
+        for i in 0..1_000usize {
+            let w1 = WORDS[i % WORDS.len()];
+            let w2 = WORDS[(i * 7 + 3) % WORDS.len()];
+            sdb.create_raw(
+                "items",
+                &loam_core::Fields::new()
+                    .set("title", format!("{w1}-{w2}-{i}"))
+                    .set("category", CATEGORIES[i % CATEGORIES.len()])
+                    .set("score", i as i64)
+                    .set("active", i % 4 != 0)
+                    .set("note", (i % 2 == 0).then(|| format!("note-{i}"))),
+            )
+            .expect("single create");
+        }
+    }
+    let single_bytes: i64 = {
+        let raw = loam_db::rusqlite::Connection::open(&single_path).expect("raw single");
+        raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .expect("single ckpt");
+        raw.query_row("SELECT SUM(pgsize) FROM dbstat", [], |r| r.get(0))
+            .expect("single dbstat")
+    };
+    let single_items_bytes: i64 = {
+        let raw = loam_db::rusqlite::Connection::open(&single_path).expect("raw single items");
+        raw.query_row(
+            "SELECT SUM(pgsize) FROM dbstat WHERE name IN ('items', 'sqlite_autoindex_items_1', 'idx_items_category')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("single items dbstat")
+    };
+    eprintln!(
+        "1k single-row tx dbstat: total={:.2} KiB, items+idx={:.2} KiB, ratio={:.2}x",
+        single_bytes as f64 / 1024.0,
+        single_items_bytes as f64 / 1024.0,
+        single_bytes as f64 / single_items_bytes as f64,
+    );
+}
+
+#[test]
+fn review_regressions_sql_loam_meta_guard_savepoints_and_doc_stamps_validation() {
+    let mut db = loam_db::LoamDb::open_in_memory(NodeId([0x33; 32])).expect("open");
+    let schema =
+        CollectionSchema::new("items").field(FieldDef::new("title", FieldType::Text, false));
+    db.register_collection(&schema).expect("register");
+
+    let id = db
+        .create_raw("items", &loam_core::Fields::new().set("title", "orig"))
+        .expect("create");
+
+    // 0-row UPDATE, idempotent NULL update, and explicit-default INSERT targeting `_loam_*` must all fail.
+    assert!(
+        db.sql_exec("UPDATE items SET _loam_flags = 1 WHERE 0", [])
+            .is_err()
+    );
+    assert!(
+        db.sql_exec(
+            "UPDATE items SET \"_loam_deltas\" = NULL WHERE _id = ?1",
+            [id.as_str()],
+        )
+        .is_err()
+    );
+    assert!(
+        db.sql_exec(
+            "INSERT INTO items (_id, _loam_hlc, title) VALUES ('bad', X'00000000000000000000', 'x')",
+            [],
+        )
+        .is_err()
+    );
+
+    // String literal mentioning '_loam_hlc' as a value (not an identifier) must STILL succeed!
+    db.sql_exec(
+        "UPDATE items SET title = '_loam_hlc' WHERE _id = ?1",
+        [id.as_str()],
+    )
+    .expect("string literal '_loam_hlc' is allowed");
+
+    // Savepoint catching an error must not poison the outer transaction.
+    db.tx(|tx| {
+        let sp_res: Result<(), loam_db::LoamError> = tx.savepoint(|sp| {
+            sp.sql_exec("UPDATE items SET _loam_flags = 1 WHERE 0", [])?;
+            Ok(())
+        });
+        assert!(sp_res.is_err());
+        tx.patch(&id, loam_core::Fields::new().set("title", "after-sp"))?;
+        Ok(())
+    })
+    .expect("outer tx succeeds after failed savepoint");
+    assert_eq!(
+        db.get(&id).expect("get").expect("exists").data.get("title"),
+        Some(&Value::Text("after-sp".to_owned()))
+    );
+
+    // Empty DocStamps and unknown schema fields in DocStamps.fields must return Err.
+    let mut peers = TestPeers::default();
+    assert!(
+        DocStamps::default()
+            .to_inline_meta(&schema, &mut |n| peers.intern(n))
+            .is_err()
+    );
+    let mut unknown = DocStamps::default();
+    unknown.apply_field_stamps(
+        ["not_in_schema".to_owned()],
+        LwwStamp::new(Hlc::new(100, 0), NodeId([1u8; 32])),
+        false,
+    );
+    assert!(
+        unknown
+            .to_inline_meta(&schema, &mut |n| peers.intern(n))
+            .is_err()
+    );
+
+    // Legacy DB rejection must NOT flip journal_mode to WAL before failing.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy_path = dir.path().join("legacy_no_wal.db");
+    {
+        let raw = loam_db::rusqlite::Connection::open(&legacy_path).expect("raw");
+        raw.execute_batch(
+            "CREATE TABLE _loam_doc_state (collection TEXT, doc_id TEXT, state_blob BLOB);",
+        )
+        .expect("legacy");
+    }
+    assert!(matches!(
+        loam_db::LoamDb::open(&legacy_path, NodeId([1u8; 32])),
+        Err(loam_db::LoamError::IncompatibleStorageFormat(_))
+    ));
+    assert!(
+        !std::path::Path::new(&format!("{}-wal", legacy_path.display())).exists(),
+        "failed legacy open must not create a WAL file"
+    );
+
+    // `wal_autocheckpoint(u32::MAX)` must clamp cleanly without error.
+    let clamp_path = dir.path().join("clamp_ckpt.db");
+    let clamped = loam_db::LoamDb::open_with_config(
+        &clamp_path,
+        loam_db::LoamConfig::new(NodeId([1u8; 32])).with_wal_autocheckpoint(u32::MAX),
+    )
+    .expect("clamped wal_autocheckpoint opens cleanly");
+    assert_eq!(clamped.config().wal_autocheckpoint, u32::MAX);
+}

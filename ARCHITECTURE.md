@@ -60,7 +60,7 @@ flowchart TD
         DISARM["disarm_capture() + keep_open()"]
         COAL["HookState::take_coalesced()\ndiff baseline vs. current -&gt; BTreeMap&lt;Id, DocOp&gt;"]
         EMPTY{"mutations.is_empty()?\n(no-op or local-only)"}
-        SEAL["seal_local_mutations()\n1. hlc.tick()\n2. EventBlock::new(frontier, mutations, hlc, node_id)\n3. DocState::apply_* -&gt; evaluate(schema)"]
+        SEAL["seal_local_mutations()\n1. hlc.tick()\n2. EventBlock::new(frontier, mutations, hlc, node_id)\n3. Inline _loam_* update / _loam_dormant_state"]
         COMMIT["SQLite COMMIT;\nupdate self.frontier"]
         ABORT["ROLLBACK;\n(TxAbortGuard / error / panic)"]
 
@@ -73,16 +73,18 @@ flowchart TD
     end
 
     subgraph SQLite["6. SQLite Tables &amp; Views"]
-        PT[("&lt;collection&gt;\nPresent Table (STRICT)\n_id PK + domain fields")]
-        COL_TBL[("_loam_collections\nschema_blob")]
-        DOC_STATE[("_loam_doc_state\nstate_blob (DocState) +\nis_live, updated_hlc, updated_by, is_stable")]
-        VIEW[("&lt;collection&gt;_meta VIEW\nlive rows from _loam_doc_state")]
-        HLOG[("_loam_history_log\ncid, parents_blob, ops_blob,\nhlc_ts (10B), node_id (32B)")]
+        PT[("&lt;collection&gt;\nPresent Table (STRICT)\n_id + _loam_* (replicated) + domain fields")]
+        COL_TBL[("_loam_collections\ncollection_id, collection, schema_blob")]
+        PEERS[("_loam_peers\npeer_id, node_id (32B)")]
+        DORMANT[("_loam_dormant_state\nWITHOUT ROWID\ntombstones &amp; incomplete NOT NULL docs")]
+        VIEW[("&lt;collection&gt;_meta VIEW\n&lt;collection&gt; JOIN _loam_peers")]
+        HLOG[("_loam_history_log\ncid, parents_blob, zstd ops_blob,\nhlc_ts (10B), peer_id")]
         MST_NODES[("_mst_nodes\nnode_id, level, hash, packed data")]
         MST_META[("_mst_meta\nroot_id, root_hash, entry_count,\nmax_hlc, next_node_id")]
-        LMETA[("_loam_meta\nmaterialized_frontier")]
+        LMETA[("_loam_meta\nstorage_format_version,\nmaterialized_frontier")]
 
-        DOC_STATE --> VIEW
+        PT --> VIEW
+        PEERS --> VIEW
     end
 
     DDL --> PT
@@ -91,14 +93,17 @@ flowchart TD
     RUN -- "INSERT / UPDATE / DELETE" --> PT
     PT -- "fires before row write" --> PRE
 
-    SEAL -- "upsert DocState + summary" --> DOC_STATE
-    SEAL -- "insert EventBlock" --> HLOG
+    SEAL -- "update inline _loam_* (0 SELECTs)" --> PT
+    SEAL -- "upsert deleted / delete revived" --> DORMANT
+    SEAL -- "intern NodeId" --> PEERS
+    SEAL -- "insert EventBlock (zstd ops_blob)" --> HLOG
     SEAL -- "flush dirty base-16 pages" --> MST_NODES
     SEAL -- "update MST header" --> MST_META
     SEAL -- "save [block.cid]" --> LMETA
 
     READ -- "Doc&lt;T&gt; { id, data }" --> PT
-    META -- "DocMetaSummary" --> DOC_STATE
+    META -- "DocMetaSummary (live or dormant)" --> PT
+    META -. fallback .-> DORMANT
     META -. raw SQL .-> VIEW
     EXP -- "Vec&lt;EventBlock&gt;" --> HLOG
 ```
@@ -107,16 +112,17 @@ flowchart TD
 
 ## 3. SQLite Storage Layout
 
-File-backed databases run in WAL mode (`journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`).
+File-backed databases run in WAL mode (`journal_mode = WAL`, configurable `synchronous` defaulting to `NORMAL`, configurable `wal_autocheckpoint` defaulting to `4000` pages via `LoamConfig`, `busy_timeout = 5000`).
 
 | Table / View | Scope | Schema & Purpose |
 | :--- | :--- | :--- |
-| `<collection>` | User Present Table (`STRICT`) | Column `0` is always `_id TEXT PRIMARY KEY NOT NULL` (`DOC_ID_COLUMN`), followed by declared domain fields (`1..=N`) and non-unique B-tree indexes. Secondary `UNIQUE` and `FOREIGN KEY` constraints are forbidden (ADR 0002). |
-| `<collection>_meta` | SQL View (replicated only) | Projects `(_id, updated_hlc, updated_by, is_stable)` for live documents from `_loam_doc_state` without adding metadata columns to Present Tables. |
-| `_loam_doc_state` | Internal shadow table | Keyed by `(collection, doc_id)`. Stores serialized `DocState` (`state_blob`) plus denormalized summary columns (`is_live`, `updated_hlc`, `updated_by`, `is_stable`). |
-| `_loam_history_log` | Internal event log | Keyed by 32-byte SHA-256 `cid`. Stores `parents_blob`, `ops_blob`, 10-byte big-endian `hlc_ts`, 32-byte `node_id`, `is_stable`, and `is_materialized`. Indexed on `(hlc_ts)` and `(is_materialized, hlc_ts)`. |
-| `_loam_collections` | Internal catalog | Persists serialized `CollectionSchema` blobs (`schema_blob`) reloaded on database open and by `LoamReader`. |
-| `_loam_meta` | Internal KV metadata | Stores replica metadata such as `'materialized_frontier'`. |
+| `<collection>` | User Present Table (`STRICT`) | Column `0` is `_id TEXT PRIMARY KEY NOT NULL` (`DOC_ID_COLUMN`). Replicated **Collection**s inline four compact Loam-managed CRDT metadata columns at indices `1..=4` (`_loam_hlc`, `_loam_peer`, `_loam_flags`, `_loam_deltas`) followed by declared domain fields (`5..`) and non-unique B-tree indexes; `replicated = false` collections omit `_loam_*` (domain fields at `1..`). Secondary `UNIQUE`, `FOREIGN KEY`, `_id`, and `_loam_*` domain fields are forbidden (ADR 0002 & ADR 0006). |
+| `<collection>_meta` | SQL View (replicated only) | Projects `(_id, _loam_hlc AS updated_hlc, p.node_id AS updated_by, (_loam_flags & 1) AS is_stable)` directly from `<collection>` joined to `_loam_peers` (zero UDFs, $O(\log n)$ PK lookup on `WHERE _id = ?`). |
+| `_loam_peers` | Internal peer intern table (`STRICT`) | Keyed by `peer_id INTEGER PRIMARY KEY` with `node_id BLOB NOT NULL UNIQUE` (32B). Cached in memory on `LoamDb` with rollback-safe reload. |
+| `_loam_dormant_state` | Internal dormant CRDT table (`STRICT, WITHOUT ROWID`) | Keyed by `(collection_id, doc_id)`. Stores retained `DocState` blobs and summary stamps exclusively for tombstoned or incomplete `NOT NULL` **Document**s (zero rows/bytes for live rows). |
+| `_loam_history_log` | Internal event log (`STRICT`) | Keyed by 32-byte SHA-256 `cid`. Stores `parents_blob`, size-guarded tagged `ops_blob` (`0x00` raw / `0x01` zstd), 10-byte big-endian `hlc_ts`, interned `peer_id`, `is_stable`, and `is_materialized`. Indexed on `(hlc_ts, cid)` for covering scans and a partial `idx_loam_history_pending(hlc_ts) WHERE is_materialized = 0`. |
+| `_loam_collections` | Internal catalog (`STRICT`) | Assigns stable integer `collection_id INTEGER PRIMARY KEY` alongside unique `collection` name and serialized `CollectionSchema` (`schema_blob`), preserved across additive schema upgrades. |
+| `_loam_meta` | Internal KV metadata (`STRICT`) | Stores replica metadata including `storage_format_version` (fail-fast legacy format guard) and `'materialized_frontier'`. |
 | `_mst_nodes` | Internal MST table | Normal SQLite table keyed by `node_id`. Stores `(level, hash, data)` where `data` packs `entry_count`, `flags`, `subtree_count`, 42-byte keys, and `0`-sentinel / `(node_id, hash, subtree_count)` child descriptors under 4096 bytes per node, backed in `LoamDb` by a 512-node LRU cache and pinned right-spine ancestors. |
 | `_mst_meta` | Internal MST metadata | Normal single-row (`id = 1`) table holding `(root_id, root_hash, entry_count, max_hlc, next_node_id)`. Flushed atomically alongside `_loam_history_log` inside `LoamDb` write transactions and verified against `_loam_history_log` on `LoamDb::open` to auto-heal any drift via $O(n)$ right-spine reconstruction. |
 
@@ -142,7 +148,7 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 5. **Sealing (`seal_local_mutations`)**:
    - After the user closure returns `Ok`, `disarm_capture()` turns `capture_enabled = false` and `keep_open()` keeps the SQLite transaction open.
    - If `mutations` is empty (no-op or local-only `replicated = false` writes), SQLite commits immediately without emitting an `EventBlock`.
-   - Otherwise, `seal_local_mutations` ticks `self.hlc`, constructs one `EventBlock` anchored to `self.frontier`, updates `_loam_doc_state`, inserts into `_loam_history_log`, flushes dirty base-16 **MST** nodes into `_mst_nodes` and `_mst_meta`, saves `[block.cid]` to `_loam_meta`, and commits SQLite—updating `self.frontier` in memory only after `COMMIT;` succeeds (and reloading in-memory `Mst` on any rollback).
+   - Otherwise, `seal_local_mutations` ticks `self.hlc`, constructs one `EventBlock` anchored to `self.frontier`, updates inline `_loam_*` columns on affected **Present Table** rows (using pre-tx stamps captured by `preupdate_hook` with zero live-row `SELECT`s) and `_loam_dormant_state` on deletes/revivals, inserts into `_loam_history_log` with interned `peer_id` and size-guarded zstd `ops_blob`, flushes dirty base-16 **MST** nodes into `_mst_nodes` and `_mst_meta`, saves `[block.cid]` to `_loam_meta`, and commits SQLite—updating `self.frontier` in memory only after `COMMIT;` succeeds (and reloading in-memory `Mst`, peer cache, and `has_dormant` on any rollback).
 
 ---
 
@@ -151,10 +157,9 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 - **`NodeId` (`[u8; 32]`)**: 32-byte replica identity sized to hold an Ed25519 public key directly; breaks ties deterministically in `LwwStamp`.
 - **`Hlc { physical_ms: u64, counter: u16 }`**: Encodes as a 10-byte big-endian `BLOB` (`physical_ms || counter`) whose unsigned byte order matches `(physical_ms, counter)` identically in SQLite `MAX()`, `ORDER BY`, indexes, and future MST keys.
 - **`EventBlock`**: Content-addressed by SHA-256 `Cid` over `(sorted parents, canonical mutations, 10-byte Hlc, 32-byte NodeId)`. Lifecycle flags (`is_stable`, `is_materialized`) are excluded from the CID preimage (ADR 0001).
-- **`DocState` & `evaluate(schema)`**:
-  - Each field independently stores its winning `FieldWinner { stamp: LwwStamp, value, is_stable }`, alongside an optional `TombstoneWinner { stamp, is_stable }`.
-  - `is_live` is `true` iff `max_field_stamp > tombstone_stamp` **and** every non-nullable field in `schema` holds a non-null winning value.
-  - `is_stable` is `true` iff at least one field or tombstone exists and every winning field and tombstone has `is_stable == true`.
+- **Inline `DocStamps` & Dormant `DocState`**:
+  - Live **Document**s store no duplicate domain values: `_loam_hlc`, `_loam_peer`, `_loam_flags` (`(base_field_count << 1) | is_stable`), and nullable stamp-grouped `_loam_deltas` (`NULL` on fresh/whole writes; columns `>= base_field_count` added later remain unstamped `None`; optional `unstamped` mask and revived-tombstone watermark supported).
+  - Off-table tombstoned and incomplete `NOT NULL` **Document**s retain full `DocState` (`FieldWinner { stamp, value, is_stable }` + `TombstoneWinner { stamp, is_stable }`) in `_loam_dormant_state`, preserving deterministic revival and `is_stable` semantics.
 
 ---
 
@@ -163,12 +168,12 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 | Primitive | Hook Capture | Tables / Views Touched |
 | :--- | :--- | :--- |
 | `register::<T>()` / `register_collection()` | Off | Creates `<col>`, indexes, `<col>_meta` (or applies additive `ALTER TABLE ADD COLUMN` / `CREATE INDEX`); upserts `_loam_collections` |
-| `create` / `create_raw` / `put` / `update` / `patch` / `delete` / `sql_exec` (replicated) | On (`preupdate_hook`) | `<col>`, `_loam_doc_state`, `_loam_history_log`, `_mst_nodes`, `_mst_meta`, `_loam_meta` (atomic single tx) |
-| Same writes on `replicated = false` | Ignored | `<col>` only (no `EventBlock` emitted) |
-| `db.tx(...)` / `tx.savepoint(...)` | On / Snapshotted | Returns `R` directly; rolls back SQLite + `HookState.docs` on `Err`/panic (reloads `Mst` if seal fails) |
-| `get(&id)` / `query::<T>()` / `query_raw(name)` | Read-only (`query_only = ON`) | Reads `<col>` → returns `Doc<T>` / `Vec<Doc<T>>` / `usize` (or dynamic `Doc` = `Doc<Fields>`) |
+| `create` / `create_raw` / `put` / `update` / `patch` / `delete` / `sql_exec` (replicated) | On (`preupdate_hook`) | `<col>` (inline `_loam_*`), `_loam_peers`, `_loam_dormant_state` (delete/revive only), `_loam_history_log`, `_mst_nodes`, `_mst_meta`, `_loam_meta` (atomic single tx) |
+| Same writes on `replicated = false` | Ignored | `<col>` only (no `_loam_*` columns, no `EventBlock` emitted) |
+| `db.tx(...)` / `tx.savepoint(...)` | On / Snapshotted | Returns `R` directly; rolls back SQLite + `HookState.docs` on `Err`/panic (reloads `Mst`, peer cache, and `has_dormant` on rollback) |
+| `get(&id)` / `query::<T>()` / `query_raw(name)` | Read-only (`query_only = ON`) | Reads explicit domain columns from `<col>` → returns `Doc<T>` / `Vec<Doc<T>>` / `usize` (or dynamic `Doc` = `Doc<Fields>`) |
 | `sql_query` / `sql_query_one` | Read-only (`query_only = ON`) | Cross-collection `JOIN`s, aggregations, and `<col>_meta` views on `LoamDb`, `LoamTx`, and `LoamReader` |
-| `meta(&id)` | Read-only | Reads `_loam_doc_state` → returns `DocMetaSummary` |
+| `meta(&id)` | Read-only | Reads `<col>` ⋈ `_loam_peers` (`is_live = true`), falling back to `_loam_dormant_state` (`is_live = false`) → returns `DocMetaSummary` |
 | `sync_root_hash` / `mst_range` / `rebuild_mst` | Read-only / Rebuild | Reads `_mst_meta` & `_mst_nodes` (on `LoamDb` and `LoamReader`) or rebuilds in $O(n)$ from `_loam_history_log` |
 | `export_blocks` | Read-only | Reads `_loam_history_log` ordered by `(hlc_ts, cid)` |
 | `open_reader` (`LoamReader`) | Read-only (`query_only = ON`) | Concurrent WAL snapshot reads (`get`, `meta`, `query`, `query_raw`, `sql_query`, `sql_query_one`, `mst_range`, `sync_root_hash`) without exposing `rusqlite::Connection` |
@@ -182,3 +187,4 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
 - [ADR 0003 — Snapshot Boundary Anchors and Single Active Delta MST](docs/adr/0003-snapshot-boundary-anchors-and-single-delta-mst.md)
 - [ADR 0004 — Typed CRDT Documents in Collections Projected to SQL Present Tables](docs/adr/0004-typed-crdt-documents-projected-to-present-tables.md)
 - [ADR 0005 — Key-Addressed Id<T = Fields> Primitives, Fields Builder, and Direct db.tx](docs/adr/0005-key-addressed-id-primitives-fields-and-direct-tx.md)
+- [ADR 0006 — Inline CRDT Metadata on Present Tables and Compressed History Log](docs/adr/0006-inline-present-table-crdt-metadata-and-compressed-history.md)

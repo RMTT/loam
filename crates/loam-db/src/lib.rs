@@ -3,7 +3,7 @@
 pub use loam_core::{FieldType, Fields, Id, Value};
 pub use rusqlite;
 
-/// Per-**Document** Last-Write-Wins CRDT shadow state (`_loam_doc_state`).
+/// Per-**Document** Last-Write-Wins CRDT inline stamp metadata (`_loam_*`) and dormant state (`_loam_dormant_state`).
 pub mod doc_state;
 /// Typed [`Document`] trait, [`Doc`] wrapper, and UUIDv7 document-ID helpers.
 pub mod document;
@@ -25,9 +25,9 @@ pub(crate) mod sql;
 /// Transactional [`LoamTx`] handle supporting key-addressed CRUD, savepoints, and raw SQL.
 pub mod tx;
 
-pub use doc_state::DocMetaSummary;
+pub use doc_state::{DocMetaSummary, DocStamps, FieldStamp, InlineMetaRow};
 pub use document::{Doc, Document, generate_uuid_v7};
-pub use engine::{LoamConfig, LoamDb};
+pub use engine::{DEFAULT_WAL_AUTOCHECKPOINT, LoamConfig, LoamDb, WalSynchronous};
 pub use error::LoamError;
 pub use ops::{DocTarget, Reader, Writer};
 pub use query::{Query, QueryParams};

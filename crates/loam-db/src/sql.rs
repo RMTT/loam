@@ -58,8 +58,10 @@ impl Drop for QueryOnlyGuard<'_> {
     }
 }
 
-/// Validates SQL before passing it to `sql_exec`, rejecting transaction-control and
-/// multi-statement / leading-semicolon strings (e.g. `"; UPDATE ..."`).
+/// Validates SQL before passing it to `sql_exec`, rejecting transaction-control,
+/// multi-statement / leading-semicolon strings (e.g. `"; UPDATE ..."`), and direct writes
+/// referencing Loam's internal inline CRDT columns (`_loam_hlc`, `_loam_peer`, `_loam_flags`,
+/// `_loam_deltas`).
 pub(crate) fn validate_exec_sql(sql: &str) -> Result<(), LoamError> {
     if is_transaction_control_sql(sql) {
         return Err(LoamError::Aborted(
@@ -72,7 +74,78 @@ pub(crate) fn validate_exec_sql(sql: &str) -> Result<(), LoamError> {
             "multiple SQL statements or leading semicolons are not allowed in sql_exec".to_string(),
         ));
     }
+    if let Some(col) = find_protected_loam_meta_ident(sql) {
+        return Err(LoamError::InvalidQuery(format!(
+            "cannot reference internal Loam CRDT column '{col}' in sql_exec"
+        )));
+    }
     Ok(())
+}
+
+/// Scans `sql` outside single-quoted string literals and comments for any identifier matching
+/// Loam's four inline CRDT metadata columns (`_loam_hlc`, `_loam_peer`, `_loam_flags`,
+/// `_loam_deltas`).
+fn find_protected_loam_meta_ident(sql: &str) -> Option<&'static str> {
+    const PROTECTED: &[&str] = &[
+        crate::schema::LOAM_HLC_COLUMN,
+        crate::schema::LOAM_PEER_COLUMN,
+        crate::schema::LOAM_FLAGS_COLUMN,
+        crate::schema::LOAM_DELTAS_COLUMN,
+    ];
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        // Skip single-quoted string literals and SQL comments.
+        if (bytes[i] == b'\''
+            || (bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-')
+            || (bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*'))
+            && let Some(next) = skip_sql_literal_or_comment(bytes, i)
+        {
+            i = next;
+            continue;
+        }
+        // Quoted SQL identifiers: "...", `...`, [...].
+        if matches!(bytes[i], b'"' | b'`' | b'[') {
+            let close = if bytes[i] == b'[' { b']' } else { bytes[i] };
+            let start = i + 1;
+            let mut pos = start;
+            let mut ident = String::new();
+            while pos < len {
+                if bytes[pos] == close {
+                    pos += 1;
+                    if close != b']' && pos < len && bytes[pos] == close {
+                        ident.push(close as char);
+                        pos += 1;
+                        continue;
+                    }
+                    break;
+                }
+                ident.push(bytes[pos] as char);
+                pos += 1;
+            }
+            if let Some(&matched) = PROTECTED.iter().find(|p| ident.eq_ignore_ascii_case(p)) {
+                return Some(matched);
+            }
+            i = pos;
+            continue;
+        }
+        // Unquoted SQL identifiers.
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &sql[start..i];
+            if let Some(&matched) = PROTECTED.iter().find(|p| ident.eq_ignore_ascii_case(p)) {
+                return Some(matched);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Prepares a single SQL statement and verifies it is strictly read-only (rejecting mutating,

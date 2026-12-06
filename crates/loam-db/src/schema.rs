@@ -100,6 +100,21 @@ impl IndexDef {
 /// **Present Table** (and exposed on `<collection>_meta` views).
 pub const DOC_ID_COLUMN: &str = "_id";
 
+/// Reserved inline CRDT HLC column on replicated **Present Table**s (column index `1`).
+pub(crate) const LOAM_HLC_COLUMN: &str = "_loam_hlc";
+
+/// Reserved inline CRDT interned peer column on replicated **Present Table**s (column index `2`).
+pub(crate) const LOAM_PEER_COLUMN: &str = "_loam_peer";
+
+/// Reserved inline CRDT flags column (`(base_field_count << 1) | is_stable`, column index `3`).
+pub(crate) const LOAM_FLAGS_COLUMN: &str = "_loam_flags";
+
+/// Reserved inline CRDT stamp-grouped delta column (column index `4`).
+pub(crate) const LOAM_DELTAS_COLUMN: &str = "_loam_deltas";
+
+/// First domain column index on a replicated **Present Table** (after `_id` and `_loam_*`).
+pub(crate) const REPLICATED_DOMAIN_COL_OFFSET: usize = 5;
+
 /// Declarative schema for a **Collection** of **Document**s projected onto a SQL **Present Table**.
 ///
 /// # Examples
@@ -188,6 +203,12 @@ impl CollectionSchema {
                     field.name, self.name
                 )));
             }
+            if field.name.to_ascii_lowercase().starts_with("_loam_") {
+                return Err(LoamError::InvalidSchema(format!(
+                    "field name '{}' in Collection '{}' uses reserved '_loam_' prefix",
+                    field.name, self.name
+                )));
+            }
             if !seen.insert(field.name.to_ascii_lowercase()) {
                 return Err(LoamError::InvalidSchema(format!(
                     "duplicate field '{}' in Collection '{}' (SQLite column names are case-insensitive)",
@@ -245,8 +266,19 @@ impl CollectionSchema {
     /// Generates `CREATE TABLE ... STRICT`, `CREATE INDEX`, and `CREATE VIEW <collection>_meta`.
     #[must_use]
     pub fn ddl_statements(&self) -> Vec<String> {
-        let mut col_defs = Vec::with_capacity(1 + self.fields.len());
+        let extra_meta_cols = if self.replicated { 4 } else { 0 };
+        let mut col_defs = Vec::with_capacity(1 + extra_meta_cols + self.fields.len());
         col_defs.push(format!("\"{DOC_ID_COLUMN}\" TEXT PRIMARY KEY NOT NULL"));
+        if self.replicated {
+            col_defs.push(format!(
+                "\"{LOAM_HLC_COLUMN}\" BLOB NOT NULL DEFAULT X'00000000000000000000'"
+            ));
+            col_defs.push(format!("\"{LOAM_PEER_COLUMN}\" INTEGER NOT NULL DEFAULT 0"));
+            col_defs.push(format!(
+                "\"{LOAM_FLAGS_COLUMN}\" INTEGER NOT NULL DEFAULT 0"
+            ));
+            col_defs.push(format!("\"{LOAM_DELTAS_COLUMN}\" BLOB DEFAULT NULL"));
+        }
         for field in &self.fields {
             let null_sql = if field.nullable { "" } else { " NOT NULL" };
             col_defs.push(format!(
@@ -270,11 +302,15 @@ impl CollectionSchema {
         if self.replicated {
             stmts.push(format!(
                 "CREATE VIEW IF NOT EXISTS \"{name}_meta\" AS \
-                 SELECT doc_id AS \"{id_col}\", updated_hlc, updated_by, is_stable \
-                 FROM _loam_doc_state \
-                 WHERE collection = '{name}' AND is_live = 1;",
+                 SELECT t.\"{id_col}\", t.\"{hlc_col}\" AS updated_hlc, \
+                        p.node_id AS updated_by, (t.\"{flags_col}\" & 1) AS is_stable \
+                 FROM \"{name}\" t \
+                 JOIN _loam_peers p ON p.peer_id = t.\"{peer_col}\";",
                 name = self.name,
                 id_col = DOC_ID_COLUMN,
+                hlc_col = LOAM_HLC_COLUMN,
+                peer_col = LOAM_PEER_COLUMN,
+                flags_col = LOAM_FLAGS_COLUMN,
             ));
         }
 

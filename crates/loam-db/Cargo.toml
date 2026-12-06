@@ -11,6 +11,7 @@ rusqlite.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -68,7 +68,19 @@ fn pure_domain_present_tables_and_constraint_validation() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(col_names, vec!["_id", "name", "email", "bio"]);
+    assert_eq!(
+        col_names,
+        vec![
+            "_id",
+            "_loam_hlc",
+            "_loam_peer",
+            "_loam_flags",
+            "_loam_deltas",
+            "name",
+            "email",
+            "bio"
+        ]
+    );
 
     // Companion users_meta view exposes updated_hlc, updated_by, and is_stable=0.
     let (meta_hlc, meta_by, meta_stable): (Vec<u8>, Vec<u8>, i64) = db

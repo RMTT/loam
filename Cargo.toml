@@ -26,3 +26,4 @@ syn = { version = "2.0", features = ["full"] }
 tempfile = "3.12"
 thiserror = "2.0"
 uuid = { version = "1", features = ["v7"] }
+zstd = "0.13"

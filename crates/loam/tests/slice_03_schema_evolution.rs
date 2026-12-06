@@ -324,7 +324,18 @@ fn breaking_schema_changes_are_rejected_atomically_without_partial_ddl() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(cols, vec!["_id", "name", "note"]);
+    assert_eq!(
+        cols,
+        vec![
+            "_id",
+            "_loam_hlc",
+            "_loam_peer",
+            "_loam_flags",
+            "_loam_deltas",
+            "name",
+            "note"
+        ]
+    );
     assert_eq!(
         table_indexes(&db, "items"),
         vec!["idx_items_name".to_string()]
@@ -393,7 +404,18 @@ fn breaking_schema_changes_are_rejected_atomically_without_partial_ddl() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(cols_after_rollback, vec!["_id", "name", "note"]);
+    assert_eq!(
+        cols_after_rollback,
+        vec![
+            "_id",
+            "_loam_hlc",
+            "_loam_peer",
+            "_loam_flags",
+            "_loam_deltas",
+            "name",
+            "note"
+        ]
+    );
 }
 
 #[test]

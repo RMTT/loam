@@ -1,25 +1,48 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use loam_core::{CoreError, DocOp, FieldType, Id, Value};
+use loam_core::{CoreError, DocOp, FieldType, Hlc, Id, Value};
 use rusqlite::Connection;
 use rusqlite::hooks::PreUpdateCase;
 use rusqlite::types::ValueRef;
 
+use crate::doc_state::InlineMetaRow;
 use crate::error::LoamError;
-use crate::schema::{CollectionSchema, is_internal_table_name};
+use crate::schema::{CollectionSchema, REPLICATED_DOMAIN_COL_OFFSET, is_internal_table_name};
 
 #[derive(Debug, Clone)]
 struct ExtractedDoc {
     id: String,
+    meta: InlineMetaRow,
     fields: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedDoc {
     baseline: Option<BTreeMap<String, Value>>,
+    baseline_meta: Option<InlineMetaRow>,
     current: Option<BTreeMap<String, Value>>,
     id_rename_target: bool,
+    /// `true` when an existing row was deleted and re-inserted within this transaction, meaning
+    /// SQLite replaced its inline `_loam_*` columns with defaults that must be restored if the net
+    /// domain diff turns out to be a no-op.
+    needs_meta_restore: bool,
+}
+
+/// Coalesced transaction payload drained from [`HookState`] prior to sealing.
+#[derive(Debug, Default)]
+pub(crate) struct CoalescedTx {
+    pub(crate) mutations: BTreeMap<Id, DocOp>,
+    /// Pre-transaction inline CRDT metadata captured from `sqlite3_preupdate_old` for updated or
+    /// deleted **Document**s, eliminating live-row `SELECT`s during `seal_local_mutations`.
+    pub(crate) pre_tx_meta: HashMap<Id, InlineMetaRow>,
+    /// Pre-delete domain field baselines for `DeleteDoc` entries (including `_id` renames), used
+    /// internally to populate `_loam_dormant_state` with zero extra SQL reads.
+    pub(crate) deleted_baselines: HashMap<Id, BTreeMap<String, Value>>,
+    /// Existing **Document**s that were deleted and identically re-inserted within the same
+    /// transaction (zero net mutation) and therefore need their pre-tx inline `_loam_*` columns
+    /// restored before `COMMIT`.
+    pub(crate) restore_noop_meta: Vec<(Id, InlineMetaRow)>,
 }
 
 #[derive(Debug)]
@@ -40,6 +63,12 @@ pub(crate) struct HookState {
     hook_error: Option<LoamError>,
 }
 
+/// Snapshot of buffered hook state saved before entering a nested `SAVEPOINT`.
+pub(crate) struct HookSavepointSnapshot {
+    docs: BTreeMap<Id, TrackedDoc>,
+    had_hook_error: bool,
+}
+
 impl HookState {
     pub(crate) fn reset_tx(&mut self) {
         self.docs.clear();
@@ -53,13 +82,13 @@ impl HookState {
         self.stmt_error = None;
     }
 
-    pub(crate) fn commit_stmt(&mut self) {
+    pub(crate) fn commit_stmt(&mut self) -> Result<(), LoamError> {
         if let Some(err) = self.stmt_error.take() {
             self.stmt_ops.clear();
             if self.hook_error.is_none() {
-                self.hook_error = Some(err);
+                self.hook_error = Some(LoamError::InvalidQuery(err.to_string()));
             }
-            return;
+            return Err(err);
         }
         let ops = std::mem::take(&mut self.stmt_ops);
         for (collection, op) in ops {
@@ -71,6 +100,7 @@ impl HookState {
                 }
             }
         }
+        Ok(())
     }
 
     pub(crate) fn discard_stmt(&mut self) {
@@ -78,14 +108,20 @@ impl HookState {
         self.stmt_error = None;
     }
 
-    pub(crate) fn snapshot_docs(&self) -> BTreeMap<Id, TrackedDoc> {
-        self.docs.clone()
+    pub(crate) fn snapshot_for_savepoint(&self) -> HookSavepointSnapshot {
+        HookSavepointSnapshot {
+            docs: self.docs.clone(),
+            had_hook_error: self.hook_error.is_some(),
+        }
     }
 
-    pub(crate) fn restore_docs(&mut self, snapshot: BTreeMap<Id, TrackedDoc>) {
-        self.docs = snapshot;
+    pub(crate) fn restore_savepoint(&mut self, snapshot: HookSavepointSnapshot) {
+        self.docs = snapshot.docs;
         self.stmt_ops.clear();
         self.stmt_error = None;
+        if !snapshot.had_hook_error {
+            self.hook_error = None;
+        }
     }
 
     fn record_insert(&mut self, collection: &str, doc: ExtractedDoc, from_id_rename: bool) {
@@ -96,13 +132,18 @@ impl HookState {
                     key,
                     TrackedDoc {
                         baseline: None,
+                        baseline_meta: None,
                         current: Some(doc.fields),
                         id_rename_target: from_id_rename,
+                        needs_meta_restore: false,
                     },
                 );
             }
             Some(entry) => {
                 entry.current = Some(doc.fields);
+                if entry.baseline_meta.is_some() {
+                    entry.needs_meta_restore = true;
+                }
                 if from_id_rename {
                     entry.id_rename_target = true;
                 }
@@ -118,8 +159,10 @@ impl HookState {
                     key,
                     TrackedDoc {
                         baseline: Some(doc.fields),
+                        baseline_meta: Some(doc.meta),
                         current: None,
                         id_rename_target: false,
+                        needs_meta_restore: false,
                     },
                 );
             }
@@ -147,8 +190,10 @@ impl HookState {
                     key,
                     TrackedDoc {
                         baseline: Some(old_doc.fields),
+                        baseline_meta: Some(old_doc.meta),
                         current: Some(new_doc.fields),
                         id_rename_target: false,
+                        needs_meta_restore: false,
                     },
                 );
             }
@@ -158,8 +203,9 @@ impl HookState {
         }
     }
 
-    /// Drains buffered C-hook changes into canonical coalesced [`DocOp`]s.
-    pub(crate) fn take_coalesced(&mut self) -> Result<BTreeMap<Id, DocOp>, LoamError> {
+    /// Drains buffered C-hook changes into canonical coalesced [`DocOp`]s plus pre-tx metadata
+    /// and pre-delete baselines.
+    pub(crate) fn take_coalesced(&mut self) -> Result<CoalescedTx, LoamError> {
         if let Some(err) = self.hook_error.take() {
             self.reset_tx();
             return Err(err);
@@ -167,19 +213,26 @@ impl HookState {
         let drained = std::mem::take(&mut self.docs);
         self.stmt_ops.clear();
         self.stmt_error = None;
-        let mut mutations = BTreeMap::new();
+        let mut out = CoalescedTx::default();
         for (key, tracked) in drained {
             match (tracked.baseline, tracked.current) {
                 (None, None) => {}
                 (None, Some(new_fields)) => {
-                    mutations.insert(key, DocOp::Upsert(new_fields));
+                    out.mutations.insert(key, DocOp::Upsert(new_fields));
                 }
-                (Some(_), None) => {
-                    mutations.insert(key, DocOp::DeleteDoc);
+                (Some(orig_fields), None) => {
+                    if let Some(meta) = tracked.baseline_meta {
+                        out.pre_tx_meta.insert(key.clone(), meta);
+                    }
+                    out.deleted_baselines.insert(key.clone(), orig_fields);
+                    out.mutations.insert(key, DocOp::DeleteDoc);
                 }
                 (Some(orig_fields), Some(new_fields)) => {
                     if tracked.id_rename_target {
-                        mutations.insert(key, DocOp::Upsert(new_fields));
+                        if let Some(meta) = tracked.baseline_meta {
+                            out.pre_tx_meta.insert(key.clone(), meta);
+                        }
+                        out.mutations.insert(key, DocOp::Upsert(new_fields));
                     } else {
                         let mut diff = BTreeMap::new();
                         for (field_name, new_val) in new_fields {
@@ -188,13 +241,20 @@ impl HookState {
                             }
                         }
                         if !diff.is_empty() {
-                            mutations.insert(key, DocOp::Upsert(diff));
+                            if let Some(meta) = tracked.baseline_meta {
+                                out.pre_tx_meta.insert(key.clone(), meta);
+                            }
+                            out.mutations.insert(key, DocOp::Upsert(diff));
+                        } else if tracked.needs_meta_restore
+                            && let Some(meta) = tracked.baseline_meta
+                        {
+                            out.restore_noop_meta.push((key, meta));
                         }
                     }
                 }
             }
         }
-        Ok(mutations)
+        Ok(out)
     }
 }
 
@@ -222,8 +282,17 @@ pub(crate) fn install_hooks(conn: &Connection, state: &Arc<Mutex<HookState>>) {
                 }
                 match case {
                     PreUpdateCase::Insert(new_acc) => {
-                        extract_doc_with(schema, |i| new_acc.get_new_column_value(i))
-                            .map(StepOp::Insert)
+                        extract_doc_with(schema, |i| new_acc.get_new_column_value(i)).and_then(
+                            |doc| {
+                                if !doc.meta.is_default() {
+                                    return Err(LoamError::InvalidQuery(format!(
+                                        "cannot directly set internal '_loam_*' columns on INSERT into '{}'",
+                                        schema.name
+                                    )));
+                                }
+                                Ok(StepOp::Insert(doc))
+                            },
+                        )
                     }
                     PreUpdateCase::Delete(old_acc) => {
                         extract_doc_with(schema, |i| old_acc.get_old_column_value(i))
@@ -235,7 +304,15 @@ pub(crate) fn install_hooks(conn: &Connection, state: &Arc<Mutex<HookState>>) {
                     } => extract_doc_with(schema, |i| old_value_accessor.get_old_column_value(i))
                         .and_then(|old_doc| {
                             extract_doc_with(schema, |i| new_value_accessor.get_new_column_value(i))
-                                .map(|new_doc| StepOp::Update(old_doc, new_doc))
+                                .and_then(|new_doc| {
+                                    if old_doc.meta != new_doc.meta {
+                                        return Err(LoamError::InvalidQuery(format!(
+                                            "cannot directly modify internal '_loam_*' columns on UPDATE of '{}'",
+                                            schema.name
+                                        )));
+                                    }
+                                    Ok(StepOp::Update(old_doc, new_doc))
+                                })
                         }),
                     PreUpdateCase::Unknown => return,
                 }
@@ -269,9 +346,16 @@ where
     F: FnMut(i32) -> rusqlite::Result<ValueRef<'a>>,
 {
     let id = value_ref_to_id(read_col(0)?)?;
+    let meta = InlineMetaRow {
+        base_hlc: value_ref_to_hlc(read_col(1)?)?,
+        base_peer_id: value_ref_to_i64(read_col(2)?, "_loam_peer")?,
+        flags: value_ref_to_i64(read_col(3)?, "_loam_flags")?,
+        deltas: value_ref_to_opt_blob(read_col(4)?, "_loam_deltas")?,
+    };
+
     let mut fields = BTreeMap::new();
     for (idx, field_def) in schema.fields.iter().enumerate() {
-        let col_idx = i32::try_from(idx + 1).map_err(|_| {
+        let col_idx = i32::try_from(idx + REPLICATED_DOMAIN_COL_OFFSET).map_err(|_| {
             LoamError::InvalidSchema(format!(
                 "Collection '{}' exceeds maximum SQLite column index",
                 schema.name
@@ -286,7 +370,35 @@ where
         })?;
         fields.insert(field_def.name.clone(), typed);
     }
-    Ok(ExtractedDoc { id, fields })
+    Ok(ExtractedDoc { id, meta, fields })
+}
+
+fn value_ref_to_hlc(v: ValueRef<'_>) -> Result<Hlc, LoamError> {
+    match v {
+        ValueRef::Blob(bytes) => Ok(Hlc::from_slice(bytes)?),
+        other => Err(LoamError::Core(CoreError::InvalidEncoding(format!(
+            "_loam_hlc must be 10-byte BLOB, got {other:?}"
+        )))),
+    }
+}
+
+fn value_ref_to_i64(v: ValueRef<'_>, col: &str) -> Result<i64, LoamError> {
+    match v {
+        ValueRef::Integer(n) => Ok(n),
+        other => Err(LoamError::Core(CoreError::InvalidEncoding(format!(
+            "{col} must be INTEGER, got {other:?}"
+        )))),
+    }
+}
+
+fn value_ref_to_opt_blob(v: ValueRef<'_>, col: &str) -> Result<Option<Vec<u8>>, LoamError> {
+    match v {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(b) => Ok(Some(b.to_vec())),
+        other => Err(LoamError::Core(CoreError::InvalidEncoding(format!(
+            "{col} must be BLOB or NULL, got {other:?}"
+        )))),
+    }
 }
 
 fn value_ref_to_id(v: ValueRef<'_>) -> Result<String, LoamError> {

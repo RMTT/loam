@@ -48,9 +48,9 @@ pub use loam_core::{
     LwwStamp, ManualClock, MstKey, MstRangeEntry, NodeId, SystemClock, Value,
 };
 pub use loam_db::{
-    CollectionSchema, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget, Document, FieldDef, IndexDef,
-    LoamConfig, LoamDb, LoamError, LoamReader, LoamTx, Query, QueryParams, Reader, Writer,
-    generate_uuid_v7,
+    CollectionSchema, DEFAULT_WAL_AUTOCHECKPOINT, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget,
+    Document, FieldDef, IndexDef, LoamConfig, LoamDb, LoamError, LoamReader, LoamTx, Query,
+    QueryParams, Reader, WalSynchronous, Writer, generate_uuid_v7,
 };
 pub use loam_macros::collection;
 pub use rusqlite::{self, named_params, params};

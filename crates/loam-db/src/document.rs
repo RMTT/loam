@@ -213,21 +213,53 @@ impl DocReadCtx<'_> {
         if !schema.replicated {
             return Ok(None);
         }
-        let row: Option<(i64, Vec<u8>, Vec<u8>, i64)> = self
+        let live_sql = format!(
+            "SELECT t.\"{hlc}\", p.node_id, (t.\"{flags}\" & 1)
+             FROM \"{table}\" t
+             JOIN _loam_peers p ON p.peer_id = t.\"{peer}\"
+             WHERE t.\"{id_col}\" = ?1",
+            hlc = crate::schema::LOAM_HLC_COLUMN,
+            flags = crate::schema::LOAM_FLAGS_COLUMN,
+            peer = crate::schema::LOAM_PEER_COLUMN,
+            table = schema.name,
+            id_col = DOC_ID_COLUMN,
+        );
+        if let Some((hlc_vec, by_vec, is_stable)) = self
+            .conn
+            .query_row(&live_sql, params![id], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()?
+        {
+            return Ok(Some(DocMetaSummary {
+                is_live: true,
+                updated_hlc: Hlc::from_slice(&hlc_vec)?,
+                updated_by: NodeId::from_slice(&by_vec)?,
+                is_stable: is_stable != 0,
+            }));
+        }
+
+        let dormant_row: Option<(Vec<u8>, Vec<u8>, i64)> = self
             .conn
             .query_row(
-                "SELECT is_live, updated_hlc, updated_by, is_stable
-                 FROM _loam_doc_state
-                 WHERE collection = ?1 AND doc_id = ?2",
+                "SELECT d.updated_hlc, p.node_id, d.is_stable
+                 FROM _loam_dormant_state d
+                 JOIN _loam_collections c ON c.collection_id = d.collection_id
+                 JOIN _loam_peers p ON p.peer_id = d.updated_peer_id
+                 WHERE c.collection = ?1 AND d.doc_id = ?2",
                 params![schema.name, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((is_live, hlc_vec, by_vec, is_stable)) = row else {
+        let Some((hlc_vec, by_vec, is_stable)) = dormant_row else {
             return Ok(None);
         };
         Ok(Some(DocMetaSummary {
-            is_live: is_live != 0,
+            is_live: false,
             updated_hlc: Hlc::from_slice(&hlc_vec)?,
             updated_by: NodeId::from_slice(&by_vec)?,
             is_stable: is_stable != 0,
