@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use loam_core::{
     Cid, Clock, DocOp, EventBlock, Hlc, LwwStamp, Mst, MstKey, MstRangeEntry, NodeId, SystemClock,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, params};
 
 use crate::doc_state::{DocStamps, DocState, InlineMetaRow};
 use crate::document::Document;
@@ -20,9 +20,10 @@ use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed
 use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
-    PeerCache, check_storage_format_version, decode_stored_ops_blob, encode_stored_ops_blob,
-    init_internal_tables, load_frontier, load_has_dormant, load_registered_collections_with_ids,
-    save_frontier, update_inline_meta_row,
+    PeerCache, check_storage_format_version, delete_dormant_row, init_internal_tables,
+    insert_history_block, load_dormant_blob, load_frontier, load_has_dormant, load_history_blocks,
+    load_registered_collections_with_ids, save_frontier, update_inline_meta_row,
+    upsert_dormant_row,
 };
 use crate::tx::LoamTx;
 
@@ -559,7 +560,7 @@ impl LoamDb {
 
             match op {
                 DocOp::Upsert(changed_fields) => {
-                    let inline_meta = if let Some(old_inline) = coalesced.pre_tx_meta.get(key) {
+                    let inline_meta = if let Some(old_inline) = coalesced.updated_meta.get(key) {
                         let mut stamps =
                             DocStamps::from_inline_meta(old_inline, schema, &mut |pid| {
                                 self.peers.resolve(&self.conn, pid)
@@ -568,25 +569,16 @@ impl LoamDb {
                         stamps
                             .to_inline_meta(schema, &mut |nid| self.peers.intern(&self.conn, nid))?
                     } else {
-                        let dormant_blob: Option<Vec<u8>> = if self.has_dormant {
-                            let mut stmt = self.conn.prepare_cached(
-                                "SELECT state_blob FROM _loam_dormant_state
-                                 WHERE collection_id = ?1 AND doc_id = ?2",
-                            )?;
-                            stmt.query_row(params![collection_id, doc_id], |r| r.get(0))
-                                .optional()?
+                        let dormant_blob = if self.has_dormant {
+                            load_dormant_blob(&self.conn, collection_id, doc_id)?
                         } else {
                             None
                         };
                         if let Some(blob) = dormant_blob {
                             let mut dormant = DocState::from_bytes(&blob)?;
                             dormant.apply_upsert(changed_fields, stamp, false);
-                            let live_stamps = dormant.into_live_stamps(schema);
-                            let mut del_stmt = self.conn.prepare_cached(
-                                "DELETE FROM _loam_dormant_state
-                                 WHERE collection_id = ?1 AND doc_id = ?2",
-                            )?;
-                            del_stmt.execute(params![collection_id, doc_id])?;
+                            let live_stamps = dormant.to_live_stamps(schema);
+                            delete_dormant_row(&self.conn, collection_id, doc_id)?;
                             self.has_dormant = load_has_dormant(&self.conn)?;
                             live_stamps.to_inline_meta(schema, &mut |nid| {
                                 self.peers.intern(&self.conn, nid)
@@ -604,63 +596,35 @@ impl LoamDb {
                     update_inline_meta_row(&self.conn, &schema.name, doc_id, &inline_meta)?;
                 }
                 DocOp::DeleteDoc => {
-                    let old_inline = coalesced.pre_tx_meta.get(key).ok_or_else(|| {
+                    let deleted = coalesced.deleted_docs.get(key).ok_or_else(|| {
                         LoamError::Internal(format!(
-                            "missing pre-delete inline metadata for '{collection}:{doc_id}'"
+                            "missing pre-delete capture for '{collection}:{doc_id}'"
                         ))
                     })?;
-                    let old_values = coalesced.deleted_baselines.get(key).ok_or_else(|| {
-                        LoamError::Internal(format!(
-                            "missing pre-delete domain baseline for '{collection}:{doc_id}'"
-                        ))
-                    })?;
-                    let old_stamps = DocStamps::from_inline_meta(old_inline, schema, &mut |pid| {
-                        self.peers.resolve(&self.conn, pid)
-                    })?;
+                    let old_stamps =
+                        DocStamps::from_inline_meta(&deleted.meta, schema, &mut |pid| {
+                            self.peers.resolve(&self.conn, pid)
+                        })?;
                     let mut dormant =
-                        DocState::from_live_stamps_and_values(&old_stamps, old_values);
+                        DocState::from_live_stamps_and_values(&old_stamps, &deleted.baseline);
                     dormant.apply_delete(stamp, false);
                     let summary = dormant.evaluate(schema);
                     let updated_peer_id = self.peers.intern(&self.conn, summary.updated_by)?;
                     let state_bytes = dormant.to_bytes()?;
-                    let mut ins_dormant = self.conn.prepare_cached(
-                        "INSERT INTO _loam_dormant_state
-                         (collection_id, doc_id, updated_hlc, updated_peer_id, is_stable, state_blob)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(collection_id, doc_id) DO UPDATE SET
-                            updated_hlc = excluded.updated_hlc,
-                            updated_peer_id = excluded.updated_peer_id,
-                            is_stable = excluded.is_stable,
-                            state_blob = excluded.state_blob",
-                    )?;
-                    ins_dormant.execute(params![
+                    upsert_dormant_row(
+                        &self.conn,
                         collection_id,
                         doc_id,
-                        summary.updated_hlc.to_bytes().as_slice(),
+                        summary,
                         updated_peer_id,
-                        i64::from(summary.is_stable),
-                        state_bytes,
-                    ])?;
+                        &state_bytes,
+                    )?;
                     self.has_dormant = true;
                 }
             }
         }
 
-        let parents_blob = block.encode_parents_blob()?;
-        let raw_ops_blob = block.encode_ops_blob()?;
-        let stored_ops_blob = encode_stored_ops_blob(&raw_ops_blob)?;
-        let mut hist_stmt = self.conn.prepare_cached(
-            "INSERT INTO _loam_history_log
-             (cid, parents_blob, ops_blob, hlc_ts, peer_id, is_stable, is_materialized)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
-        )?;
-        hist_stmt.execute(params![
-            block.cid.0.as_slice(),
-            parents_blob,
-            stored_ops_blob,
-            block.hlc_ts.to_bytes().as_slice(),
-            local_peer_id,
-        ])?;
+        insert_history_block(&self.conn, &block, local_peer_id)?;
 
         insert_mst_key_in_tx(
             &self.conn,
@@ -782,37 +746,7 @@ impl LoamDb {
     ///
     /// Returns [`LoamError`] if SQLite or stored block verification fails.
     pub fn export_blocks(&self) -> Result<Vec<EventBlock>, LoamError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id
-             FROM _loam_history_log h
-             JOIN _loam_peers p ON p.peer_id = h.peer_id
-             ORDER BY h.hlc_ts ASC, h.cid ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let cid_vec: Vec<u8> = row.get(0)?;
-            let parents_blob: Vec<u8> = row.get(1)?;
-            let ops_blob: Vec<u8> = row.get(2)?;
-            let hlc_blob: Vec<u8> = row.get(3)?;
-            let node_vec: Vec<u8> = row.get(4)?;
-            Ok((cid_vec, parents_blob, ops_blob, hlc_blob, node_vec))
-        })?;
-
-        let mut blocks = Vec::new();
-        for item in rows {
-            let (cid_vec, parents_blob, stored_ops_blob, hlc_blob, node_vec) = item?;
-            let cid = Cid::from_slice(&cid_vec)?;
-            let node_id = NodeId::from_slice(&node_vec)?;
-            let hlc_ts = Hlc::from_slice(&hlc_blob)?;
-            let raw_ops_blob = decode_stored_ops_blob(&stored_ops_blob)?;
-            blocks.push(EventBlock::from_stored_parts(
-                cid,
-                &parents_blob,
-                &raw_ops_blob,
-                hlc_ts,
-                node_id,
-            )?);
-        }
-        Ok(blocks)
+        load_history_blocks(&self.conn)
     }
 
     /// Opens an independent read-only SQLite WAL [`LoamReader`] (`PRAGMA query_only = ON`).

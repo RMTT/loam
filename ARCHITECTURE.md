@@ -13,7 +13,7 @@ For domain terminology, see [`GLOSSARY.md`](GLOSSARY.md). For design rationale, 
 | `loam` | Public façade re-exporting core types, DB runtime, `#[collection]`, and `rusqlite` | `crates/loam/src/lib.rs` |
 | `loam-macros` | `#[collection(...)]` proc-macro generating `Document` impls and enforcing ADR 0002 rules at compile time | `crates/loam-macros/src/lib.rs` |
 | `loam-core` | Pure CRDT & causal primitives (zero SQLite dependency): 32-byte `NodeId`, 10-byte big-endian `Hlc`, `LwwStamp`, `Cid`, `Id<T = Fields>`, `Fields`, `DocOp`, `EventBlock`, base-16 `Mst` & packed binary `MstNode` codec, deterministic binary codecs | `clock.rs`, `model.rs`, `mst.rs`, `codec.rs`, `error.rs` |
-| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, normal-table MST persistence & startup self-healing, per-Document LWW `DocState`, key-addressed ops + optional `Reader`/`Writer` traits, fluent `Query` builder & Loam-owned SQL escape hatch (`sql_query` / `sql_query_one` / `sql_exec`), `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `query.rs`, `sql.rs`, `engine.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `mst_store.rs`, `doc_state.rs`, `document.rs`, `schema.rs` |
+| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, normal-table MST persistence & startup self-healing, compact inline CRDT stamps & dormant `DocState`, internal SQLite storage/zstd framing, key-addressed ops + optional `Reader`/`Writer` traits, fluent `Query` builder & Loam-owned SQL escape hatch (`sql_query` / `sql_query_one` / `sql_exec`), `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `query.rs`, `sql.rs`, `engine.rs`, `storage.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `mst_store.rs`, `doc_state.rs`, `bitpack.rs`, `document.rs`, `schema.rs` |
 
 ---
 
@@ -58,7 +58,7 @@ flowchart TD
 
     subgraph Seal["5. Coalesce &amp; Seal (same SQLite tx, capture_enabled = false)"]
         DISARM["disarm_capture() + keep_open()"]
-        COAL["HookState::take_coalesced()\ndiff baseline vs. current -&gt; BTreeMap&lt;Id, DocOp&gt;"]
+        COAL["HookState::take_coalesced()\ndiff baseline vs. current -&gt; CoalescedTx"]
         EMPTY{"mutations.is_empty()?\n(no-op or local-only)"}
         SEAL["seal_local_mutations()\n1. hlc.tick()\n2. EventBlock::new(frontier, mutations, hlc, node_id)\n3. Inline _loam_* update / _loam_dormant_state"]
         COMMIT["SQLite COMMIT;\nupdate self.frontier"]
@@ -137,7 +137,7 @@ All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delet
    - Calls `hook_state.begin_stmt()`, runs the SQL statement against SQLite, and synchronously captures row diffs into `stmt_ops` via `preupdate_hook` (skipping internal tables and `replicated = false` collections).
    - If SQLite returns `Ok`, `commit_stmt()` folds `stmt_ops` into `HookState.docs`. If SQLite returns `Err` (e.g., constraint violation mid-statement), `discard_stmt()` drops `stmt_ops` so SQLite's statement-journal rollback never leaves phantom mutations in memory.
 3. **Intra-transaction coalescing (`HookState::take_coalesced`)**:
-   - Tracks `{ baseline, current, id_rename_target }` per `Id` (`(collection, _id)`).
+   - Tracks `{ baseline, baseline_meta, current, id_rename_target, needs_meta_restore }` per `Id` (`(collection, _id)`).
    - Repeated updates to one document preserve the starting `baseline` and emit only fields whose final value differs from `baseline` (no-op `put`s emit nothing).
    - Insert-then-delete within the same transaction cancels to zero net effect.
    - Changing `_id` via SQL `UPDATE` decomposes into `DeleteDoc(old_id)` + `Upsert(new_id)`.

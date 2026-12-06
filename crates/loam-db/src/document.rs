@@ -235,43 +235,16 @@ impl DocReadCtx<'_> {
             })
             .optional()?
         {
-            return Ok(Some(decode_meta_summary(
-                true, &hlc_vec, &by_vec, is_stable,
-            )?));
+            return Ok(Some(DocMetaSummary {
+                is_live: true,
+                updated_hlc: Hlc::from_slice(&hlc_vec)?,
+                updated_by: NodeId::from_slice(&by_vec)?,
+                is_stable: is_stable != 0,
+            }));
         }
 
-        let dormant_row: Option<(Vec<u8>, Vec<u8>, i64)> = self
-            .conn
-            .query_row(
-                "SELECT d.updated_hlc, p.node_id, d.is_stable
-                 FROM _loam_dormant_state d
-                 JOIN _loam_collections c ON c.collection_id = d.collection_id
-                 JOIN _loam_peers p ON p.peer_id = d.updated_peer_id
-                 WHERE c.collection = ?1 AND d.doc_id = ?2",
-                params![schema.name, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        dormant_row
-            .map(|(hlc_vec, by_vec, is_stable)| {
-                decode_meta_summary(false, &hlc_vec, &by_vec, is_stable)
-            })
-            .transpose()
+        crate::storage::load_dormant_meta(self.conn, &schema.name, id)
     }
-}
-
-fn decode_meta_summary(
-    is_live: bool,
-    hlc_vec: &[u8],
-    by_vec: &[u8],
-    is_stable: i64,
-) -> Result<DocMetaSummary, LoamError> {
-    Ok(DocMetaSummary {
-        is_live,
-        updated_hlc: Hlc::from_slice(hlc_vec)?,
-        updated_by: NodeId::from_slice(by_vec)?,
-        is_stable: is_stable != 0,
-    })
 }
 
 pub(crate) fn require_collection_from_map<'a>(

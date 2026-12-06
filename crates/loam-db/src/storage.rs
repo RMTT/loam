@@ -2,10 +2,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use loam_core::codec::{decode_parents, encode_parents};
-use loam_core::{Cid, CoreError, NodeId};
+use loam_core::{Cid, CoreError, EventBlock, Hlc, NodeId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::doc_state::InlineMetaRow;
+use crate::doc_state::{DocMetaSummary, InlineMetaRow};
 use crate::error::LoamError;
 use crate::mst_store::init_mst_tables;
 use crate::schema::{
@@ -275,6 +275,147 @@ pub(crate) fn load_has_dormant(conn: &Connection) -> Result<bool, LoamError> {
         |r| r.get(0),
     )?;
     Ok(exists != 0)
+}
+
+pub(crate) fn load_dormant_blob(
+    conn: &Connection,
+    collection_id: i64,
+    doc_id: &str,
+) -> Result<Option<Vec<u8>>, LoamError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT state_blob FROM _loam_dormant_state
+         WHERE collection_id = ?1 AND doc_id = ?2",
+    )?;
+    Ok(stmt
+        .query_row(params![collection_id, doc_id], |r| r.get(0))
+        .optional()?)
+}
+
+pub(crate) fn delete_dormant_row(
+    conn: &Connection,
+    collection_id: i64,
+    doc_id: &str,
+) -> Result<(), LoamError> {
+    let mut stmt = conn.prepare_cached(
+        "DELETE FROM _loam_dormant_state
+         WHERE collection_id = ?1 AND doc_id = ?2",
+    )?;
+    stmt.execute(params![collection_id, doc_id])?;
+    Ok(())
+}
+
+pub(crate) fn upsert_dormant_row(
+    conn: &Connection,
+    collection_id: i64,
+    doc_id: &str,
+    summary: DocMetaSummary,
+    updated_peer_id: i64,
+    state_bytes: &[u8],
+) -> Result<(), LoamError> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO _loam_dormant_state
+         (collection_id, doc_id, updated_hlc, updated_peer_id, is_stable, state_blob)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(collection_id, doc_id) DO UPDATE SET
+            updated_hlc = excluded.updated_hlc,
+            updated_peer_id = excluded.updated_peer_id,
+            is_stable = excluded.is_stable,
+            state_blob = excluded.state_blob",
+    )?;
+    stmt.execute(params![
+        collection_id,
+        doc_id,
+        summary.updated_hlc.to_bytes().as_slice(),
+        updated_peer_id,
+        i64::from(summary.is_stable),
+        state_bytes,
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn load_dormant_meta(
+    conn: &Connection,
+    collection: &str,
+    doc_id: &str,
+) -> Result<Option<DocMetaSummary>, LoamError> {
+    let row: Option<(Vec<u8>, Vec<u8>, i64)> = conn
+        .query_row(
+            "SELECT d.updated_hlc, p.node_id, d.is_stable
+             FROM _loam_dormant_state d
+             JOIN _loam_collections c ON c.collection_id = d.collection_id
+             JOIN _loam_peers p ON p.peer_id = d.updated_peer_id
+             WHERE c.collection = ?1 AND d.doc_id = ?2",
+            params![collection, doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(hlc_vec, by_vec, is_stable)| {
+        Ok(DocMetaSummary {
+            is_live: false,
+            updated_hlc: Hlc::from_slice(&hlc_vec)?,
+            updated_by: NodeId::from_slice(&by_vec)?,
+            is_stable: is_stable != 0,
+        })
+    })
+    .transpose()
+}
+
+pub(crate) fn insert_history_block(
+    conn: &Connection,
+    block: &EventBlock,
+    peer_id: i64,
+) -> Result<(), LoamError> {
+    let parents_blob = block.encode_parents_blob()?;
+    let raw_ops_blob = block.encode_ops_blob()?;
+    let stored_ops_blob = encode_stored_ops_blob(&raw_ops_blob)?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO _loam_history_log
+         (cid, parents_blob, ops_blob, hlc_ts, peer_id, is_stable, is_materialized)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
+    )?;
+    stmt.execute(params![
+        block.cid.0.as_slice(),
+        parents_blob,
+        stored_ops_blob,
+        block.hlc_ts.to_bytes().as_slice(),
+        peer_id,
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn load_history_blocks(conn: &Connection) -> Result<Vec<EventBlock>, LoamError> {
+    let mut stmt = conn.prepare(
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id
+         FROM _loam_history_log h
+         JOIN _loam_peers p ON p.peer_id = h.peer_id
+         ORDER BY h.hlc_ts ASC, h.cid ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+            row.get::<_, Vec<u8>>(4)?,
+        ))
+    })?;
+
+    let mut blocks = Vec::new();
+    for item in rows {
+        let (cid_vec, parents_blob, stored_ops_blob, hlc_blob, node_vec) = item?;
+        let cid = Cid::from_slice(&cid_vec)?;
+        let node_id = NodeId::from_slice(&node_vec)?;
+        let hlc_ts = Hlc::from_slice(&hlc_blob)?;
+        let raw_ops_blob = decode_stored_ops_blob(&stored_ops_blob)?;
+        blocks.push(EventBlock::from_stored_parts(
+            cid,
+            &parents_blob,
+            &raw_ops_blob,
+            hlc_ts,
+            node_id,
+        )?);
+    }
+    Ok(blocks)
 }
 
 pub(crate) fn load_registered_collections_with_ids(

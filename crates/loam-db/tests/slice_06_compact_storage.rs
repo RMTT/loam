@@ -195,7 +195,7 @@ fn revived_tombstone_watermark_keeps_doc_unstable_until_both_field_and_tombstone
         "tentative tombstone watermark must keep revived doc unstable"
     );
 
-    let live_stamps = dormant.into_live_stamps(&schema);
+    let live_stamps = dormant.to_live_stamps(&schema);
     let row = live_stamps
         .to_inline_meta(&schema, &mut |n| peers.intern(n))
         .expect("encode revived");
@@ -1125,7 +1125,8 @@ fn review_regressions_clause_aware_sql_guard_and_end_to_end_additive_unstamped()
         )
         .expect("create v1");
 
-    // 1. Positional INSERT/REPLACE without column list, multi-column UPDATE SET, and ON CONFLICT SET targeting `_loam_*` must fail pre-execution.
+    // 1. Positional INSERT/REPLACE without column list (on replicated tables), multi-column UPDATE SET,
+    // ON CONFLICT SET, and SQLite 3.35+ chained ON CONFLICT SET targeting `_loam_*` must all fail pre-execution.
     assert!(
         db.sql_exec(
             "INSERT INTO items VALUES ('p1', X'00000000000000000000', 0, 0, NULL, 'bad', 1)",
@@ -1147,6 +1148,31 @@ fn review_regressions_clause_aware_sql_guard_and_end_to_end_additive_unstamped()
             [id1.as_str()],
         )
         .is_err()
+    );
+    assert!(
+        db.sql_exec(
+            "INSERT INTO items (_id, title, score) VALUES (?1, 'dup', 2) \
+             ON CONFLICT(_id) DO UPDATE SET title = 'ok' \
+             ON CONFLICT(_id) DO UPDATE SET _loam_deltas = NULL",
+            [id1.as_str()],
+        )
+        .is_err()
+    );
+
+    // 1b. Positional INSERT on a `replicated = false` collection (no `_loam_*` columns) MUST succeed.
+    let drafts = CollectionSchema::new("drafts")
+        .with_replicated(false)
+        .field(FieldDef::new("body", FieldType::Text, false));
+    db.register_collection(&drafts).expect("register drafts");
+    db.sql_exec("INSERT INTO drafts VALUES ('d1', 'local-positional')", [])
+        .expect("positional INSERT on local-only table must succeed");
+    assert_eq!(
+        db.get(&loam_core::Id::raw("drafts", "d1"))
+            .expect("get draft")
+            .expect("draft exists")
+            .data
+            .get("body"),
+        Some(&Value::Text("local-positional".to_owned()))
     );
 
     // 2. Named bind param `:_loam_hlc` and read-only `_loam_flags` in WHERE predicate MUST be allowed.
@@ -1179,9 +1205,29 @@ fn review_regressions_clause_aware_sql_guard_and_end_to_end_additive_unstamped()
     .expect("read-only _loam_flags in WHERE predicate must be allowed");
     assert!(db.get(&id_del).expect("get del").is_none());
 
-    // 3. End-to-end LoamDb additive schema upgrade preserves unstamped `None` for newly added column.
+    // 3. End-to-end LoamDb additive schema upgrade preserves stable `collection_id` and unstamped `None` for newly added column.
+    let col_id_before: i64 = db
+        .sql_query_one(
+            "SELECT collection_id FROM _loam_collections WHERE collection = 'items'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("select collection_id before")
+        .expect("items registered");
     let schema_v2 = schema_v1.field(FieldDef::new("tag", FieldType::Text, true));
     db.register_collection(&schema_v2).expect("upgrade v2");
+    let col_id_after: i64 = db
+        .sql_query_one(
+            "SELECT collection_id FROM _loam_collections WHERE collection = 'items'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("select collection_id after")
+        .expect("items registered");
+    assert_eq!(
+        col_id_before, col_id_after,
+        "additive schema evolution must preserve stable collection_id"
+    );
 
     // Patch existing `score` on pre-upgrade row `id1` — `tag` was never written and must stay unstamped.
     db.patch(&id1, loam_core::Fields::new().set("score", 42i64))

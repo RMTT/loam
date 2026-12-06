@@ -1,8 +1,10 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use rusqlite::{Connection, Statement};
 
 use crate::error::LoamError;
+use crate::schema::CollectionSchema;
 
 /// Executes `f` under a re-entrant, panic-safe `PRAGMA query_only = ON` guard when `depth` is
 /// `Some` (e.g. on [`crate::LoamDb`] / [`crate::LoamTx`]), or directly when `depth` is `None`
@@ -60,9 +62,13 @@ impl Drop for QueryOnlyGuard<'_> {
 
 /// Validates SQL before passing it to `sql_exec`, rejecting transaction-control,
 /// multi-statement / leading-semicolon strings (e.g. `"; UPDATE ..."`), positional
-/// `INSERT`/`REPLACE` without an explicit column list, and write targets referencing Loam's
-/// internal inline CRDT columns (`_loam_hlc`, `_loam_peer`, `_loam_flags`, `_loam_deltas`).
-pub(crate) fn validate_exec_sql(sql: &str) -> Result<(), LoamError> {
+/// `INSERT`/`REPLACE` without an explicit column list on replicated **Present Table**s, and write
+/// targets referencing Loam's internal inline CRDT columns (`_loam_hlc`, `_loam_peer`,
+/// `_loam_flags`, `_loam_deltas`).
+pub(crate) fn validate_exec_sql(
+    sql: &str,
+    schemas: &HashMap<String, CollectionSchema>,
+) -> Result<(), LoamError> {
     if is_transaction_control_sql(sql) {
         return Err(LoamError::Aborted(
             "raw transaction/savepoint SQL is forbidden in sql_exec; use LoamDb::tx or LoamTx::savepoint"
@@ -74,7 +80,7 @@ pub(crate) fn validate_exec_sql(sql: &str) -> Result<(), LoamError> {
             "multiple SQL statements or leading semicolons are not allowed in sql_exec".to_string(),
         ));
     }
-    validate_no_protected_loam_write_targets(sql)?;
+    validate_no_protected_loam_write_targets(sql, schemas)?;
     Ok(())
 }
 
@@ -210,9 +216,14 @@ fn tokenize_sql_for_write_guard(sql: &str) -> Vec<SqlToken> {
 
 /// Validates that `sql` does not assign Loam's four inline CRDT metadata columns (`_loam_hlc`,
 /// `_loam_peer`, `_loam_flags`, `_loam_deltas`) in `UPDATE SET`, `INSERT`/`REPLACE` column lists,
-/// `ON CONFLICT ... DO UPDATE SET`, or positional `INSERT/REPLACE ... VALUES (...)` without an
-/// explicit column list, while allowing read-only references in `WHERE` predicates and bind params.
-fn validate_no_protected_loam_write_targets(sql: &str) -> Result<(), LoamError> {
+/// `ON CONFLICT ... DO UPDATE SET` (including chained upserts), or positional
+/// `INSERT`/`REPLACE ... VALUES (...)` against replicated **Present Table**s, while allowing
+/// positional `INSERT`/`REPLACE` on `replicated = false` tables and read-only references in
+/// `WHERE` predicates and bind parameters.
+fn validate_no_protected_loam_write_targets(
+    sql: &str,
+    schemas: &HashMap<String, CollectionSchema>,
+) -> Result<(), LoamError> {
     let tokens = tokenize_sql_for_write_guard(sql);
     let mut i = 0;
 
@@ -251,10 +262,13 @@ fn validate_no_protected_loam_write_targets(sql: &str) -> Result<(), LoamError> 
         if tokens.get(i).is_some_and(|t| t.is_keyword("INTO")) {
             i += 1;
         }
-        // Skip target `[schema.]table [AS alias]`.
-        if tokens.get(i).and_then(SqlToken::as_ident).is_some() {
+        // Extract target `[schema.]table` and skip optional `AS alias`.
+        let mut target_table: Option<&str> = None;
+        if let Some(first_ident) = tokens.get(i).and_then(SqlToken::as_ident) {
+            target_table = Some(first_ident);
             i += 1;
             if tokens.get(i) == Some(&SqlToken::Punct(b'.')) {
+                target_table = tokens.get(i + 1).and_then(SqlToken::as_ident);
                 i += 2;
             }
         }
@@ -262,71 +276,84 @@ fn validate_no_protected_loam_write_targets(sql: &str) -> Result<(), LoamError> 
             i += 2;
         }
 
-        // Check explicit column list vs positional INSERT/REPLACE.
+        // Check explicit column list vs positional INSERT/REPLACE on replicated tables.
         if tokens.get(i) == Some(&SqlToken::Punct(b'(')) {
-            i += 1;
-            let mut depth = 1usize;
-            while i < tokens.len() && depth > 0 {
-                match &tokens[i] {
-                    SqlToken::Punct(b'(') => depth += 1,
-                    SqlToken::Punct(b')') => depth -= 1,
-                    SqlToken::Ident { text, .. } if depth == 1 => {
-                        if let Some(col) = protected_loam_meta_col(text) {
-                            return Err(LoamError::InvalidQuery(format!(
-                                "cannot target internal Loam CRDT column '{col}' in INSERT/REPLACE"
-                            )));
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
+            i = check_paren_column_list(&tokens, i, "INSERT/REPLACE")?;
         } else if tokens.get(i).is_some_and(|t| {
             t.is_keyword("VALUES") || t.is_keyword("SELECT") || t.is_keyword("WITH")
-        }) {
+        }) && target_table.is_some_and(|tbl| is_replicated_collection(tbl, schemas))
+        {
             return Err(LoamError::InvalidQuery(
-                "positional INSERT/REPLACE without an explicit column list is forbidden in sql_exec"
+                "positional INSERT/REPLACE without an explicit column list is forbidden on replicated Present Tables in sql_exec"
                     .to_string(),
             ));
         }
 
-        // Also inspect any `ON CONFLICT ... DO UPDATE SET ...` clauses at top level.
-        let mut depth = 0usize;
-        while i < tokens.len() {
-            match tokens[i] {
-                SqlToken::Punct(b'(') => depth += 1,
-                SqlToken::Punct(b')') => depth = depth.saturating_sub(1),
-                _ if depth == 0 && tokens[i].is_keyword("SET") => {
-                    i = check_set_clause_targets(&tokens, i + 1)?;
-                    continue;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
+        // Inspect all top-level `ON CONFLICT ... DO UPDATE SET ...` clauses (including chained upserts).
+        check_all_set_clauses(&tokens, i)?;
     } else if verb.is_keyword("UPDATE") {
-        let mut depth = 0usize;
-        i += 1;
-        while i < tokens.len() {
-            match tokens[i] {
-                SqlToken::Punct(b'(') => depth += 1,
-                SqlToken::Punct(b')') => depth = depth.saturating_sub(1),
-                _ if depth == 0 && tokens[i].is_keyword("SET") => {
-                    let _ = check_set_clause_targets(&tokens, i + 1)?;
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
+        check_all_set_clauses(&tokens, i + 1)?;
     }
 
     Ok(())
 }
 
+fn is_replicated_collection(table: &str, schemas: &HashMap<String, CollectionSchema>) -> bool {
+    schemas
+        .values()
+        .find(|s| s.name.eq_ignore_ascii_case(table))
+        .is_some_and(|s| s.replicated)
+}
+
+/// Validates every top-level column identifier inside a parenthesized list `(...)` starting at
+/// `open_idx` (`tokens[open_idx] == Punct(b'(')`), returning the index immediately past the
+/// matching `)`.
+fn check_paren_column_list(
+    tokens: &[SqlToken],
+    open_idx: usize,
+    context: &str,
+) -> Result<usize, LoamError> {
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    while i < tokens.len() && depth > 0 {
+        match &tokens[i] {
+            SqlToken::Punct(b'(') => depth += 1,
+            SqlToken::Punct(b')') => depth -= 1,
+            SqlToken::Ident { text, .. } if depth == 1 => {
+                if let Some(col) = protected_loam_meta_col(text) {
+                    return Err(LoamError::InvalidQuery(format!(
+                        "cannot target internal Loam CRDT column '{col}' in {context}"
+                    )));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(i)
+}
+
+/// Scans top-level tokens from `start_idx` onward and validates every `SET` clause's LHS targets.
+fn check_all_set_clauses(tokens: &[SqlToken], mut i: usize) -> Result<(), LoamError> {
+    let mut depth = 0usize;
+    while i < tokens.len() {
+        match tokens[i] {
+            SqlToken::Punct(b'(') => depth += 1,
+            SqlToken::Punct(b')') => depth = depth.saturating_sub(1),
+            _ if depth == 0 && tokens[i].is_keyword("SET") => {
+                i = check_set_clause_targets(tokens, i + 1)?;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Validates LHS assignment column names starting right after `SET` until the end of the `SET`
-/// clause (`WHERE`, `FROM`, `RETURNING`, `ORDER`, `LIMIT`, `;`, or EOF), returning the index of
-/// the terminating token.
+/// clause (`WHERE`, `ON`, `FROM`, `RETURNING`, `ORDER`, `LIMIT`, `;`, or EOF), returning the index
+/// of the terminating token.
 fn check_set_clause_targets(tokens: &[SqlToken], mut i: usize) -> Result<usize, LoamError> {
     let mut expect_target = true;
     let mut depth = 0usize;
@@ -335,6 +362,7 @@ fn check_set_clause_targets(tokens: &[SqlToken], mut i: usize) -> Result<usize, 
         let tok = &tokens[i];
         if depth == 0
             && (tok.is_keyword("WHERE")
+                || tok.is_keyword("ON")
                 || tok.is_keyword("FROM")
                 || tok.is_keyword("RETURNING")
                 || tok.is_keyword("ORDER")
@@ -345,24 +373,7 @@ fn check_set_clause_targets(tokens: &[SqlToken], mut i: usize) -> Result<usize, 
         }
         if expect_target {
             if *tok == SqlToken::Punct(b'(') {
-                // Multi-column assignment: `(col1, col2) = (expr1, expr2)`
-                i += 1;
-                let mut lhs_depth = 1usize;
-                while i < tokens.len() && lhs_depth > 0 {
-                    match &tokens[i] {
-                        SqlToken::Punct(b'(') => lhs_depth += 1,
-                        SqlToken::Punct(b')') => lhs_depth -= 1,
-                        SqlToken::Ident { text, .. } if lhs_depth == 1 => {
-                            if let Some(col) = protected_loam_meta_col(text) {
-                                return Err(LoamError::InvalidQuery(format!(
-                                    "cannot assign internal Loam CRDT column '{col}' in UPDATE SET"
-                                )));
-                            }
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
+                i = check_paren_column_list(tokens, i, "UPDATE SET")?;
                 expect_target = false;
                 continue;
             }

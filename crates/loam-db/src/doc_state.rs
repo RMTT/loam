@@ -574,7 +574,7 @@ impl DocState {
     /// Extracts HLC-only [`DocStamps`] for projecting a live [`DocState`] into a **Present Table**,
     /// placing fields unknown to `schema` into [`DocStamps::extra_fields`].
     #[must_use]
-    pub fn into_live_stamps(&self, schema: &CollectionSchema) -> DocStamps {
+    pub fn to_live_stamps(&self, schema: &CollectionSchema) -> DocStamps {
         let mut fields = BTreeMap::new();
         let mut extra_fields = BTreeMap::new();
         for (name, winner) in &self.fields {

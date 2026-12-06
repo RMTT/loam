@@ -375,7 +375,7 @@ pub trait Writer: Reader + sealed::WriterSealed {
     /// on multi-statement, leading-semicolon, or result-returning SQL, or [`LoamError::Sqlite`]
     /// if SQLite execution fails.
     fn sql_exec<P: Params>(&mut self, sql: &str, params: P) -> Result<usize, LoamError> {
-        validate_exec_sql(sql)?;
+        validate_exec_sql(sql, self.read_ctx().schemas)?;
         self.with_write_tx(|tx| tx.exec_sql(sql, params))
     }
 }

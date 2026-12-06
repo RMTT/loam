@@ -32,16 +32,23 @@ pub(crate) struct TrackedDoc {
     needs_meta_restore: bool,
 }
 
+/// Pre-delete inline CRDT metadata and domain baseline captured together by `sqlite3_preupdate_old`.
+#[derive(Debug)]
+pub(crate) struct DeletedDocCapture {
+    pub(crate) meta: InlineMetaRow,
+    pub(crate) baseline: BTreeMap<String, Value>,
+}
+
 /// Coalesced transaction payload drained from [`HookState`] prior to sealing.
 #[derive(Debug, Default)]
 pub(crate) struct CoalescedTx {
     pub(crate) mutations: BTreeMap<Id, DocOp>,
-    /// Pre-transaction inline CRDT metadata captured from `sqlite3_preupdate_old` for updated or
-    /// deleted **Document**s, eliminating live-row `SELECT`s during `seal_local_mutations`.
-    pub(crate) pre_tx_meta: HashMap<Id, InlineMetaRow>,
-    /// Pre-delete domain field baselines for `DeleteDoc` entries (including `_id` renames), used
-    /// internally to populate `_loam_dormant_state` with zero extra SQL reads.
-    pub(crate) deleted_baselines: HashMap<Id, BTreeMap<String, Value>>,
+    /// Pre-transaction inline CRDT metadata captured from `sqlite3_preupdate_old` for updated
+    /// **Document**s, eliminating live-row `SELECT`s during `seal_local_mutations`.
+    pub(crate) updated_meta: HashMap<Id, InlineMetaRow>,
+    /// Pre-delete metadata + domain field baselines for `DeleteDoc` entries (including `_id`
+    /// renames), bundled together so `_loam_dormant_state` writes need zero extra SQL reads.
+    pub(crate) deleted_docs: HashMap<Id, DeletedDocCapture>,
     /// Existing **Document**s that were deleted and identically re-inserted within the same
     /// transaction (zero net mutation) and therefore need their pre-tx inline `_loam_*` columns
     /// restored before `COMMIT`.
@@ -224,16 +231,24 @@ impl HookState {
                     out.mutations.insert(key, DocOp::Upsert(new_fields));
                 }
                 (Some(orig_fields), None) => {
-                    if let Some(meta) = tracked.baseline_meta {
-                        out.pre_tx_meta.insert(key.clone(), meta);
-                    }
-                    out.deleted_baselines.insert(key.clone(), orig_fields);
+                    let meta = tracked.baseline_meta.ok_or_else(|| {
+                        LoamError::Internal(format!(
+                            "missing pre-delete inline metadata for '{key}'"
+                        ))
+                    })?;
+                    out.deleted_docs.insert(
+                        key.clone(),
+                        DeletedDocCapture {
+                            meta,
+                            baseline: orig_fields,
+                        },
+                    );
                     out.mutations.insert(key, DocOp::DeleteDoc);
                 }
                 (Some(orig_fields), Some(new_fields)) => {
                     if tracked.id_rename_target {
                         if let Some(meta) = tracked.baseline_meta {
-                            out.pre_tx_meta.insert(key.clone(), meta);
+                            out.updated_meta.insert(key.clone(), meta);
                         }
                         out.mutations.insert(key, DocOp::Upsert(new_fields));
                     } else {
@@ -245,7 +260,7 @@ impl HookState {
                         }
                         if !diff.is_empty() {
                             if let Some(meta) = tracked.baseline_meta {
-                                out.pre_tx_meta.insert(key.clone(), meta);
+                                out.updated_meta.insert(key.clone(), meta);
                             }
                             out.mutations.insert(key, DocOp::Upsert(diff));
                         } else if tracked.needs_meta_restore
