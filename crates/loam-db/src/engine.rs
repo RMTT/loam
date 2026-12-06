@@ -20,7 +20,7 @@ use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed
 use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
-    CollectionCatalog, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY, StorageCaches,
+    CollectionCatalog, DocMetaStore, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY,
     check_storage_format_version, init_internal_tables, insert_history_block, load_frontier,
     load_history_blocks, load_max_history_hlc, load_registered_schemas,
     promote_extra_fields_on_upgrade, save_frontier, update_inline_meta_row,
@@ -224,7 +224,7 @@ pub struct LoamDb {
     hlc: Hlc,
     hook_state: Arc<Mutex<HookState>>,
     catalog: CollectionCatalog,
-    caches: RollbackCache<StorageCaches>,
+    doc_meta: RollbackCache<DocMetaStore>,
     zstd_compressor: zstd::bulk::Compressor<'static>,
     frontier: BTreeSet<Cid>,
     mst: RollbackCache<Mst>,
@@ -301,7 +301,7 @@ impl LoamDb {
             guard.schemas = Arc::clone(catalog.schemas());
         }
 
-        let caches = StorageCaches::load(&conn)?;
+        let doc_meta = DocMetaStore::load(&conn)?;
         let zstd_compressor = zstd::bulk::Compressor::new(OPS_ZSTD_LEVEL).map_err(|e| {
             LoamError::Internal(format!("failed to initialize zstd compressor: {e}"))
         })?;
@@ -315,7 +315,7 @@ impl LoamDb {
             hlc,
             hook_state,
             catalog,
-            caches: RollbackCache::new(caches),
+            doc_meta: RollbackCache::new(doc_meta),
             zstd_compressor,
             frontier,
             mst: RollbackCache::new(mst),
@@ -394,22 +394,22 @@ impl LoamDb {
 
         let schema_blob = target_schema.to_bytes()?;
         let conn = &self.conn;
-        let caches_ref = &mut self.caches;
+        let doc_meta_ref = &mut self.doc_meta;
         let apply_res = with_immediate_tx(conn, |conn| {
-            let caches = caches_ref.ensure_loaded(|| StorageCaches::load(conn))?;
+            let doc_meta = doc_meta_ref.ensure_loaded(|| DocMetaStore::load(conn))?;
             for ddl in &ddl_statements {
                 conn.execute_batch(ddl)?;
             }
             if let Some(existing) = &existing_schema {
-                promote_extra_fields_on_upgrade(conn, caches, existing, &target_schema)?;
+                promote_extra_fields_on_upgrade(conn, doc_meta, existing, &target_schema)?;
             }
             upsert_collection_schema(conn, &target_schema.name, &schema_blob)
         });
         let col_id = match apply_res {
             Ok(id) => id,
             Err(err) => {
-                self.caches
-                    .reload_best_effort(|| StorageCaches::load(&self.conn));
+                self.doc_meta
+                    .reload_best_effort(|| DocMetaStore::load(&self.conn));
                 return Err(err);
             }
         };
@@ -539,18 +539,19 @@ impl LoamDb {
     fn recover_after_rollback(&mut self) {
         let conn = &self.conn;
         self.mst.reload_best_effort(|| reload_mst(conn));
-        self.caches.reload_best_effort(|| StorageCaches::load(conn));
+        self.doc_meta
+            .reload_best_effort(|| DocMetaStore::load(conn));
     }
 
     fn seal_local_mutations(&mut self, coalesced: CoalescedTx) -> Result<BTreeSet<Cid>, LoamError> {
         let conn = &self.conn;
         let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
-        let caches = self.caches.ensure_loaded(|| StorageCaches::load(conn))?;
+        let doc_meta = self.doc_meta.ensure_loaded(|| DocMetaStore::load(conn))?;
         let hlc = self.hlc.tick(self.config.clock.now_ms())?;
         let parents: Vec<Cid> = self.frontier.iter().copied().collect();
         let block = EventBlock::new(parents, coalesced.mutations, hlc, self.config.node_id)?;
         let stamp = LwwStamp::new(block.hlc_ts, block.node_id);
-        let local_peer_id = caches.intern_peer(conn, block.node_id)?;
+        let local_peer_id = doc_meta.intern_peer(conn, block.node_id)?;
 
         for (key, op) in &block.mutations {
             let collection = key.collection();
@@ -561,7 +562,7 @@ impl LoamDb {
             match op {
                 DocOp::Upsert(changed_fields) => {
                     let inline_meta = if let Some(old_inline) = coalesced.updated_meta.get(key) {
-                        caches.advance_live_inline_meta(
+                        doc_meta.advance_live_inline_meta(
                             conn,
                             old_inline,
                             schema,
@@ -570,13 +571,13 @@ impl LoamDb {
                             stamp,
                         )?
                     } else if let Some(blob) =
-                        caches.load_dormant_blob(conn, collection_id, doc_id)?
+                        doc_meta.load_dormant_blob(conn, collection_id, doc_id)?
                     {
                         let mut dormant = DocState::from_bytes(&blob)?;
                         dormant.apply_upsert(changed_fields, stamp, false);
                         let live_stamps = dormant.to_live_stamps(schema);
-                        caches.delete_dormant_row(conn, collection_id, doc_id)?;
-                        caches.encode_inline_stamps(conn, &live_stamps, schema)?
+                        doc_meta.delete_dormant_row(conn, collection_id, doc_id)?;
+                        doc_meta.encode_inline_stamps(conn, &live_stamps, schema)?
                     } else {
                         InlineMetaRow::fresh_live(
                             block.hlc_ts,
@@ -599,13 +600,13 @@ impl LoamDb {
                             "missing pre-delete capture for '{collection}:{doc_id}'"
                         ))
                     })?;
-                    let old_stamps = caches.decode_inline_stamps(conn, &deleted.meta, schema)?;
+                    let old_stamps = doc_meta.decode_inline_stamps(conn, &deleted.meta, schema)?;
                     let mut dormant =
                         DocState::from_live_stamps_and_values(&old_stamps, &deleted.baseline);
                     dormant.apply_delete(stamp, false);
                     let summary = dormant.evaluate(schema);
                     let state_bytes = dormant.to_bytes()?;
-                    caches.upsert_dormant_row(
+                    doc_meta.upsert_dormant_row(
                         conn,
                         collection_id,
                         doc_id,

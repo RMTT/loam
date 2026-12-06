@@ -183,14 +183,15 @@ impl<T> RollbackCache<T> {
     }
 }
 
-/// Encapsulated in-memory storage caches (`PeerCache` + `has_dormant`) kept in sync with SQLite.
+/// Rollback-safe store for per-**Document** CRDT metadata (`_loam_peers`, inline stamp codecs,
+/// and `_loam_dormant_state`) with in-memory caches kept in sync with SQLite.
 #[derive(Debug, Default)]
-pub(crate) struct StorageCaches {
+pub(crate) struct DocMetaStore {
     peers: PeerCache,
     has_dormant: bool,
 }
 
-impl StorageCaches {
+impl DocMetaStore {
     pub(crate) fn load(conn: &Connection) -> Result<Self, LoamError> {
         Ok(Self {
             peers: PeerCache::load(conn)?,
@@ -487,7 +488,7 @@ pub(crate) fn update_inline_meta_row(
 /// `_loam_*` metadata inside the caller's active schema-upgrade transaction.
 pub(crate) fn promote_extra_fields_on_upgrade(
     conn: &Connection,
-    caches: &mut StorageCaches,
+    doc_meta: &mut DocMetaStore,
     existing_schema: &CollectionSchema,
     target_schema: &CollectionSchema,
 ) -> Result<(), LoamError> {
@@ -535,7 +536,7 @@ pub(crate) fn promote_extra_fields_on_upgrade(
     };
 
     for (doc_id, old_inline) in candidates {
-        let mut stamps = caches.decode_inline_stamps(conn, &old_inline, existing_schema)?;
+        let mut stamps = doc_meta.decode_inline_stamps(conn, &old_inline, existing_schema)?;
         if !stamps
             .extra_fields
             .keys()
@@ -544,7 +545,7 @@ pub(crate) fn promote_extra_fields_on_upgrade(
             continue;
         }
         let promoted_values = stamps.promote_known_fields(target_schema);
-        let new_inline = caches.encode_inline_stamps(conn, &stamps, target_schema)?;
+        let new_inline = doc_meta.encode_inline_stamps(conn, &stamps, target_schema)?;
         let hlc_bytes = new_inline.base_hlc.to_bytes();
 
         let mut set_clauses = vec![
