@@ -1,191 +1,146 @@
-# Loam Architecture
+# Architecture overview
 
-Loam is a local-first, causal-consistent key-value CRDT **Document** database built on Rust and SQLite. Applications declare typed **Collection**s with `#[collection(...)]`, operate on **Document**s directly via universal `Id<T = Fields>` addresses across `LoamDb`, `LoamTx`, and `LoamReader` (with optional sealed `Reader` / `Writer` traits for generic helpers), and query live state with native SQL over **Present Table**s.
+Loam is a local-first CRDT Document database and relational projection engine built on Rust and SQLite. Applications declare typed Collections with `#[collection(...)]` or register dynamic schemas with `CollectionSchema`. Applications read and write Documents through key-addressed operations on `LoamDb`, `LoamTx`, and `LoamReader`, and query live state with SQL over Present Tables. SQLite's C preupdate hook captures replicated writes so Present Table rows, inline CRDT metadata, content-addressed EventBlocks, and persistent Merkle Search Tree (MST) nodes commit together in one Write-Ahead Logging (WAL) transaction.
 
-For domain terminology, see [`GLOSSARY.md`](GLOSSARY.md). For design rationale, see [`docs/adr/`](docs/adr/).
+[GLOSSARY.md](GLOSSARY.md) defines the domain terminology. [docs/adr/](docs/adr/) records the architecture decisions.
 
----
+## 1. Project structure
 
-## 1. Workspace Layout
-
-| Crate | Responsibility | Key Modules |
-| :--- | :--- | :--- |
-| `loam` | Public façade re-exporting core types, DB runtime, `#[collection]`, and `rusqlite` | `crates/loam/src/lib.rs` |
-| `loam-macros` | `#[collection(...)]` proc-macro generating `Document` impls and enforcing ADR 0002 rules at compile time | `crates/loam-macros/src/lib.rs` |
-| `loam-core` | Pure CRDT & causal primitives (zero SQLite dependency): 32-byte `NodeId`, 10-byte big-endian `Hlc`, `LwwStamp`, `Cid`, `Id<T = Fields>`, `Fields`, `DocOp`, `EventBlock`, base-16 `Mst` & packed binary `MstNode` codec, deterministic binary codecs | `clock.rs`, `model.rs`, `mst.rs`, `codec.rs`, `error.rs` |
-| `loam-db` | Embedded SQLite engine, `STRICT` Present Table DDL, C preupdate/rollback hooks, normal-table MST persistence & startup self-healing, compact inline CRDT stamps & dormant `DocState`, internal SQLite storage/zstd framing, key-addressed ops + optional `Reader`/`Writer` traits, fluent `Query` builder & Loam-owned SQL escape hatch (`sql_query` / `sql_query_one` / `sql_exec`), `db.tx` / savepoints, and concurrent WAL readers | `ops.rs`, `query.rs`, `sql.rs`, `engine.rs`, `storage.rs`, `tx.rs`, `reader.rs`, `hooks.rs`, `mst_store.rs`, `doc_state.rs`, `bitpack.rs`, `document.rs`, `schema.rs` |
-
----
-
-## 2. End-to-End Operation Workflow
-
-```mermaid
-flowchart TD
-    subgraph App["1. Loam Operation Primitives"]
-        REG["db.register::&lt;T&gt;() / register_collection()"]
-        WRITE["create / create_raw / put / update / patch / delete / sql_exec\nor db.tx(|tx| ...) -&gt; R"]
-        READ["get(&amp;id) / query / query_raw / sql_query / sql_query_one"]
-        META["meta(&amp;id) / SQL &lt;col&gt;_meta"]
-        EXP["db.export_blocks()"]
-    end
-
-    subgraph SchemaPath["2. Schema Registration (capture_enabled = false)"]
-        VAL["CollectionSchema::validate()"]
-        DDL["Execute STRICT DDL + indexes\n+ CREATE VIEW &lt;col&gt;_meta"]
-        REG --> VAL --> DDL
-    end
-
-    subgraph TxPath["3. Write Transaction (BEGIN IMMEDIATE; capture_enabled = true)"]
-        TX_OPEN["LoamDb::tx()\nreset_tx() + TxAbortGuard"]
-        TX_OPS["LoamTx key-addressed ops\ncreate / create_raw / put / update / patch / delete / sql_exec"]
-        SP["tx.savepoint(|sp| ...)\nSAVEPOINT + snapshot HookState.docs"]
-        RUN["LoamTx::run_statement()\n1. begin_stmt()\n2. conn.execute()\n3. Ok -&gt; commit_stmt() | Err -&gt; discard_stmt()"]
-
-        WRITE --> TX_OPEN --> TX_OPS --> RUN
-        TX_OPS -. nested .-> SP -.-> TX_OPS
-    end
-
-    subgraph Hooks["4. SQLite C Hooks (synchronous, same thread)"]
-        PRE["sqlite3_preupdate_hook\nskip _*\nand replicated = false"]
-        RB["sqlite3_rollback_hook\nreset_tx() + capture_enabled = false"]
-        STMT["HookState.stmt_ops\n(per-statement staging)"]
-        DOCS["HookState.docs\n(baseline vs. current per Id)"]
-
-        PRE --> STMT
-        RUN -- "Ok: commit_stmt()" --> DOCS
-        RUN -- "Err: discard_stmt()" --> STMT
-    end
-
-    subgraph Seal["5. Coalesce &amp; Seal (same SQLite tx, capture_enabled = false)"]
-        DISARM["disarm_capture() + keep_open()"]
-        COAL["HookState::take_coalesced()\ndiff baseline vs. current -&gt; CoalescedTx"]
-        EMPTY{"mutations.is_empty()?\n(no-op or local-only)"}
-        SEAL["seal_local_mutations()\n1. hlc.tick()\n2. EventBlock::new(frontier, mutations, hlc, node_id)\n3. Inline _loam_* update / _loam_dormant_state"]
-        COMMIT["SQLite COMMIT;\nupdate self.frontier"]
-        ABORT["ROLLBACK;\n(TxAbortGuard / error / panic)"]
-
-        TX_OPEN -- "f(&amp;tx) Ok" --> DISARM --> COAL --> EMPTY
-        DOCS --> COAL
-        EMPTY -- "Yes" --> COMMIT
-        EMPTY -- "No" --> SEAL --> COMMIT
-        TX_OPEN -- "Err / panic" --> ABORT -. triggers .-> RB
-        SEAL -- "Err" --> ABORT
-    end
-
-    subgraph SQLite["6. SQLite Tables &amp; Views"]
-        PT[("&lt;collection&gt;\nPresent Table (STRICT)\n_id + _loam_* (replicated) + domain fields")]
-        COL_TBL[("_loam_collections\ncollection_id, collection, schema_blob")]
-        PEERS[("_loam_peers\npeer_id, node_id (32B)")]
-        DORMANT[("_loam_dormant_state\nWITHOUT ROWID\ntombstones &amp; incomplete NOT NULL docs")]
-        VIEW[("&lt;collection&gt;_meta VIEW\n&lt;collection&gt; JOIN _loam_peers")]
-        HLOG[("_loam_history_log\ncid, parents_blob, zstd ops_blob,\nhlc_ts (10B), peer_id")]
-        MST_NODES[("_mst_nodes\nnode_id, level, hash, packed data")]
-        MST_META[("_mst_meta\nroot_id, root_hash, entry_count,\nmax_hlc, next_node_id")]
-        LMETA[("_loam_meta\nstorage_format_version,\nmaterialized_frontier")]
-
-        PT --> VIEW
-        PEERS --> VIEW
-    end
-
-    DDL --> PT
-    DDL --> COL_TBL
-    DDL -. updates Arc schemas .-> PRE
-    RUN -- "INSERT / UPDATE / DELETE" --> PT
-    PT -- "fires before row write" --> PRE
-
-    SEAL -- "update inline _loam_* (0 SELECTs)" --> PT
-    SEAL -- "upsert deleted / delete revived" --> DORMANT
-    SEAL -- "intern NodeId" --> PEERS
-    SEAL -- "insert EventBlock (zstd ops_blob)" --> HLOG
-    SEAL -- "flush dirty base-16 pages" --> MST_NODES
-    SEAL -- "update MST header" --> MST_META
-    SEAL -- "save [block.cid]" --> LMETA
-
-    READ -- "Doc&lt;T&gt; { id, data }" --> PT
-    META -- "DocMetaSummary (live or dormant)" --> PT
-    META -. fallback .-> DORMANT
-    META -. raw SQL .-> VIEW
-    EXP -- "Vec&lt;EventBlock&gt;" --> HLOG
+```text
+loam/
+├── crates/
+│   ├── loam/                # Public facade crate for all public APIs and rusqlite
+│   │   ├── src/             # Public crate exports
+│   │   ├── examples/        # Runnable end-to-end usage examples
+│   │   └── tests/           # End-to-end integration test slices
+│   ├── loam-macros/         # Procedural macro crate for #[collection(...)]
+│   │   └── src/             # Document code generation and compile-time schema validation
+│   ├── loam-core/           # Pure CRDT and causal types with no SQLite dependency
+│   │   ├── src/             # Clocks, Document and EventBlock models, LoamMap, MST, binary and JSON codecs
+│   │   └── tests/           # Property and unit tests for MST and LoamMap
+│   └── loam-db/             # Embedded SQLite runtime, C hooks, CRDT state, and query layer
+│       ├── src/             # Engine, transactions, WAL reader, hooks, CRDT state, MST store, query and SQL guard
+│       └── tests/           # Engine integration test slices
+├── docs/
+│   └── adr/                 # Architecture decision records 0001 through 0007
+├── Cargo.toml               # Cargo workspace manifest for Rust Edition 2024
+├── flake.nix                # Nix development shell with Rust, Clippy, Rustfmt, and SQLite
+├── AGENTS.md                # Agent commands and documentation references
+├── GLOSSARY.md              # Canonical domain language
+├── LICENSE                  # MIT license text
+├── README.md                # Project overview and quick start guide
+└── ARCHITECTURE.md          # This document
 ```
 
----
+## 2. High-level system diagram
 
-## 3. SQLite Storage Layout
+```text
++----------------------------------------------------------------------+
+|                         Host Rust application                        |
+|   #[collection(...)] structs  |  key-addressed API  |  Query and SQL |
++---------------+-------------------------------------+----------------+
+                | compile-time codegen                | runtime API
+                v                                     v
+      +-------------------+            +------------------------+
+      |    loam-macros    |            |          loam          |
+      |  Document derive  |            |     public facade      |
+      +-------------------+            +-----------+------------+
+                                                   |
+                   +-------------------------------+-------------------------------+
+                   | writes and transactions                                       | concurrent reads
+                   v                                                               v
+        +---------------------+                                         +---------------------+
+        |   LoamDb and LoamTx |                                         |     LoamReader      |
+        |  (BEGIN IMMEDIATE)  |                                         |  (query_only = ON)  |
+        +----+-----------+----+                                         +----------+----------+
+             |           |                                                         |
+  SQL writes |           | 1. disable hook, coalesce row changes                   | WAL snapshot
+  (staged)   |           | 2. build EventBlock and update MST in loam-core         | reads
+             v           | 3. write inline _loam_*, _loam_dormant_state,           |
+    +----------------+   |    _loam_history_log, _mst_nodes, and _mst_meta         |
+    | SQLite C hooks |   v                                                         v
+    | preupdate_hook +-->+---------------------------------------------------------+
+    | rollback_hook  |   |                 Embedded SQLite (WAL)                   |
+    +----------------+   |  Present Tables | <col>_meta | _loam_* | _mst_*         |
+                         +---------------------------------------------------------+
+```
 
-File-backed databases run in WAL mode (`journal_mode = WAL`, configurable `synchronous` defaulting to `NORMAL`, configurable `wal_autocheckpoint` defaulting to `4000` pages via `LoamConfig`, `busy_timeout = 5000`).
+### Write transaction data flow
 
-| Table / View | Scope | Schema & Purpose |
+Every mutation method (`create`, `create_raw`, `put`, `update`, `patch`, `delete`, `sql_exec`, and `db.tx`) runs inside a single SQLite write transaction so Present Table rows and CRDT metadata commit or roll back in one WAL frame.
+
+1. `LoamDb::open` binds SQLite's `sqlite3_preupdate_hook` and `sqlite3_rollback_hook` to a shared `Arc<Mutex<HookState>>`. The preupdate hook skips internal tables prefixed with `_` and local-only Collections where `replicated` is `false`.
+2. `LoamTx::run_statement` calls `begin_stmt()` before executing each SQL statement. On success it calls `commit_stmt()`. On SQLite error it calls `discard_stmt()` so failed statements leave no uncommitted changes in memory.
+3. `HookState::take_coalesced` tracks a starting baseline for each modified Document across the transaction. Repeated updates emit only fields whose final value differs from the baseline. Insert-then-delete pairs cancel to zero net effect. Renaming `_id` decomposes into a delete and an upsert. `LoamMap::diff` computes minimal `MapDelta` operations across nested maps.
+4. Rollback protection operates at three layers. Statement errors discard `stmt_ops`. Nested `tx.savepoint` calls restore an `O(delta)` undo frame on `HookState`. Outer transaction errors or panics trigger `TxAbortGuard` and `rollback_hook` to roll back SQLite and reload the in-memory `Mst`, `PeerCache`, and `has_dormant` flag.
+5. After the user closure returns `Ok`, Loam disables hook capture. If no replicated mutations occurred, SQLite commits without writing an EventBlock. Otherwise, `seal_local_mutations` ticks the Hybrid Logical Clock (HLC) and builds one EventBlock linked to the Materialized Frontier. It updates inline `_loam_*` columns using pre-transaction stamps captured by `preupdate_hook` with zero live-row `SELECT` queries, and updates `_loam_dormant_state` on deletes or revivals. It writes the zstd-framed EventBlock to `_loam_history_log`, flushes dirty base-16 MST nodes to `_mst_nodes` and `_mst_meta`, updates `_loam_meta`, and runs `COMMIT`. Loam updates the in-memory `frontier` only after `COMMIT` succeeds.
+
+## 3. Core components
+
+### 3.1. Public facade (`loam`)
+
+The `loam` crate is the single entry point for applications. It re-exports core CRDT types from `loam-core`, SQLite engine types from `loam-db`, the `#[collection]` macro from `loam-macros`, and the `rusqlite` parameter macros `params!` and `named_params!`. It is written in Rust Edition 2024 and contains no domain logic of its own beyond re-exports, runnable examples, and end-to-end integration tests.
+
+### 3.2. Schema macro (`loam-macros`)
+
+The `loam-macros` crate implements the `#[collection(...)]` procedural macro using `syn`, `quote`, `proc-macro2`, and `proc-macro-crate`. It generates `Document` trait implementations, inherent `T::id(...)` constructors, `CollectionSchema` descriptors, and SQLite row encoders and decoders. It enforces ADR 0002 rules at compile time by rejecting secondary `UNIQUE` constraints, `FOREIGN KEY` constraints, `_id` fields, and `_loam_*` field names. This crate runs only at compile time and must match `CollectionSchema::validate()` in `loam-db`.
+
+### 3.3. Pure CRDT and causal core (`loam-core`)
+
+The `loam-core` crate implements database-independent CRDT, causal history, and synchronization types using Rust, `sha2`, `hex`, `serde`, and `thiserror`. It has zero SQLite dependencies because all persistence logic lives in `loam-db`.
+
+It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order matches `(physical_ms, counter)`, `LwwStamp`, SHA-256 `Cid`, typed `Id<T = Fields>`, and dynamic `Fields`. It provides the recursive `LoamMap`, `MapDelta`, and `MapOp` types together with canonical RFC 8259 JSON serialization and parsing. It also defines `DocOp`, content-addressed `EventBlock` values that exclude mutable lifecycle flags from the CID preimage, the base-16 `Mst`, and deterministic binary codecs.
+
+### 3.4. Embedded SQLite engine (`loam-db`)
+
+The `loam-db` crate implements the stateful replica engine using Rust, `rusqlite` with bundled SQLite, `zstd`, `uuid`, and `thiserror`. It connects SQLite `STRICT` Present Tables to CRDT metadata, C change-capture hooks, compressed history storage, persistent MST tables, and SQL queries.
+
+Its internal modules divide into six areas:
+
+- `engine.rs`, `tx.rs`, `reader.rs`, and `ops.rs` implement `LoamDb`, `LoamTx`, and concurrent read-only `LoamReader` with key-addressed read and write methods plus the sealed `Reader` and `Writer` traits.
+- `schema.rs` and `document.rs` create `STRICT` Present Tables, non-unique B-tree indexes, and `<collection>_meta` views, and apply additive `ALTER TABLE ADD COLUMN` and `CREATE INDEX` changes when `register()` runs.
+- `hooks.rs` connects SQLite's C preupdate and rollback callbacks to Rust without holding mutex guards across SQLite calls.
+- `doc_state.rs`, `map_state.rs`, `bitpack.rs`, and `storage.rs` manage inline `DocStamps`, value-free `MapStampNode` trees under `FLAG_HAS_MAP_META`, dormant `DocState` records for tombstones and incomplete `NOT NULL` Documents, `PeerCache` interning, and size-guarded zstd history framing.
+- `mst_store.rs` stores base-16 MST nodes in normal SQLite tables with a 512-node LRU cache, pinned right-spine ancestors, and linear startup verification and rebuild.
+- `query.rs` and `sql.rs` provide the typed and raw `Query` builder, a re-entrant `PRAGMA query_only = ON` guard, and a single-pass SQL tokenizer that blocks mutations to `_loam_*` columns, internal tables, and transaction-control statements.
+
+#### Operations to storage mapping
+
+| Operation | Hook capture | Tables and views touched |
 | :--- | :--- | :--- |
-| `<collection>` | User Present Table (`STRICT`) | Column `0` is `_id TEXT PRIMARY KEY NOT NULL` (`DOC_ID_COLUMN`). Replicated **Collection**s inline four compact Loam-managed CRDT metadata columns at indices `1..=4` (`_loam_hlc`, `_loam_peer`, `_loam_flags`, `_loam_deltas`) followed by declared domain fields (`5..`) and non-unique B-tree indexes; `replicated = false` collections omit `_loam_*` (domain fields at `1..`). Secondary `UNIQUE`, `FOREIGN KEY`, `_id`, and `_loam_*` domain fields are forbidden (ADR 0002 & ADR 0006). |
-| `<collection>_meta` | SQL View (replicated only) | Projects `(_id, _loam_hlc AS updated_hlc, p.node_id AS updated_by, (_loam_flags & 1) AS is_stable)` directly from `<collection>` joined to `_loam_peers` (zero UDFs, $O(\log n)$ PK lookup on `WHERE _id = ?`). |
-| `_loam_peers` | Internal peer intern table (`STRICT`) | Keyed by `peer_id INTEGER PRIMARY KEY` with `node_id BLOB NOT NULL UNIQUE` (32B). Cached in memory on `LoamDb` with rollback-safe reload. |
-| `_loam_dormant_state` | Internal dormant CRDT table (`STRICT, WITHOUT ROWID`) | Keyed by `(collection_id, doc_id)`. Stores retained `DocState` blobs and summary stamps exclusively for tombstoned or incomplete `NOT NULL` **Document**s (zero rows/bytes for live rows). |
-| `_loam_history_log` | Internal event log (`STRICT`) | Keyed by 32-byte SHA-256 `cid`. Stores `parents_blob`, size-guarded tagged `ops_blob` (`0x00` raw / `0x01` zstd), 10-byte big-endian `hlc_ts`, interned `peer_id`, `is_stable`, and `is_materialized`. Indexed on `(hlc_ts, cid)` for covering scans and a partial `idx_loam_history_pending(hlc_ts) WHERE is_materialized = 0`. |
-| `_loam_collections` | Internal catalog (`STRICT`) | Assigns stable integer `collection_id INTEGER PRIMARY KEY` alongside unique `collection` name and serialized `CollectionSchema` (`schema_blob`), preserved across additive schema upgrades. |
-| `_loam_meta` | Internal KV metadata (`STRICT`) | Stores replica metadata including `storage_format_version` (fail-fast legacy format guard) and `'materialized_frontier'`. |
-| `_mst_nodes` | Internal MST table | Normal SQLite table keyed by `node_id`. Stores `(level, hash, data)` where `data` packs `entry_count`, `flags`, `subtree_count`, 42-byte keys, and `0`-sentinel / `(node_id, hash, subtree_count)` child descriptors under 4096 bytes per node, backed in `LoamDb` by a 512-node LRU cache and pinned right-spine ancestors. |
-| `_mst_meta` | Internal MST metadata | Normal single-row (`id = 1`) table holding `(root_id, root_hash, entry_count, max_hlc, next_node_id)`. Flushed atomically alongside `_loam_history_log` inside `LoamDb` write transactions and verified against `_loam_history_log` on `LoamDb::open` to auto-heal any drift via $O(n)$ right-spine reconstruction. |
+| `register::<T>()` and `register_collection()` | Off | `<collection>`, indexes, `<collection>_meta`, and `_loam_collections`. |
+| Replicated writes (`create`, `put`, `update`, `patch`, `delete`, `sql_exec`) | On via `preupdate_hook` | `<collection>` inline `_loam_*` columns, `_loam_peers`, `_loam_dormant_state` on delete or revive, `_loam_history_log`, `_mst_nodes`, `_mst_meta`, and `_loam_meta`. |
+| Local-only writes where `replicated` is `false` | Ignored | `<collection>` only, with no `_loam_*` columns and no EventBlock. |
+| `get`, `query`, `query_raw`, `sql_query`, and `sql_query_one` | Off with `query_only = ON` | `<collection>` and `<collection>_meta`. |
+| `meta(&id)` | Off | `<collection>` joined with `_loam_peers`, falling back to `_loam_dormant_state`. |
+| `sync_root_hash`, `mst_range`, and `rebuild_mst` | Off | `_mst_meta` and `_mst_nodes`, plus `_loam_history_log` during rebuild. |
+| `export_blocks` | Off | `_loam_history_log` ordered by `(hlc_ts, cid)`. |
 
----
+## 4. Data stores
 
-## 4. Write Pipeline, Hooks, and Atomicity
+### 4.1. Embedded SQLite database
 
-All application writes (`create`, `create_raw`, `put`, `update`, `patch`, `delete`, and `db.tx`) execute through a single SQLite write transaction so **Present Table mutations and internal CRDT table updates always commit or roll back atomically in one WAL frame**:
+Each replica stores all durable state in an embedded SQLite 3 database bundled through `rusqlite`. File-backed databases run in WAL mode with `busy_timeout = 5000`, `synchronous` defaulting to `NORMAL`, and `wal_autocheckpoint` defaulting to 4000 pages through `LoamConfig`. Tests and ephemeral replicas can also open in-memory databases.
 
-1. **Hook registration (`install_hooks`)**: On `LoamDb::open`, SQLite's C `sqlite3_preupdate_hook` and `sqlite3_rollback_hook` are bound to a shared `Arc<Mutex<HookState>>` (`Arc<Mutex<_>>` satisfies `rusqlite`'s `Send + 'static` closure bound; guards are always dropped before calling into SQLite to prevent self-deadlock).
-2. **Per-statement staging (`LoamTx::run_statement`)**:
-   - Calls `hook_state.begin_stmt()`, runs the SQL statement against SQLite, and synchronously captures row diffs into `stmt_ops` via `preupdate_hook` (skipping internal tables and `replicated = false` collections).
-   - If SQLite returns `Ok`, `commit_stmt()` folds `stmt_ops` into `HookState.docs`. If SQLite returns `Err` (e.g., constraint violation mid-statement), `discard_stmt()` drops `stmt_ops` so SQLite's statement-journal rollback never leaves phantom mutations in memory.
-3. **Intra-transaction coalescing (`HookState::take_coalesced`)**:
-   - Tracks `Inserted`, `UpdatedInPlace` (only columns that actually changed), or `Full` (pre-delete baseline + optional re-insert) per `Id` (`(collection, _id)`).
-   - Repeated updates to one document preserve the starting `baseline` and emit only fields whose final value differs from `baseline` (no-op `put`s emit nothing).
-   - Insert-then-delete within the same transaction cancels to zero net effect.
-   - Changing `_id` via SQL `UPDATE` decomposes into `DeleteDoc(old_id)` + `Upsert(new_id)` (and elides to zero net effect if renamed back to the original `_id` unmodified).
-4. **Three-layer rollback protection**:
-   - **Statement failure**: `run_statement` discards `stmt_ops`.
-   - **Nested `LoamTx::savepoint`**: `SavepointGuard` runs `SAVEPOINT` and records an $O(\Delta)$ per-savepoint undo frame on `HookState`, restoring both SQLite and `HookState` on `Err` or panic (raw `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/`SAVEPOINT`/`RELEASE` SQL in `sql_exec` is rejected).
-   - **Outer transaction error or panic**: `TxAbortGuard::drop` and `rollback_hook` disarm capture, clear `HookState`, and run `ROLLBACK;`.
-5. **Sealing (`seal_local_mutations`)**:
-   - After the user closure returns `Ok`, `disarm_capture()` turns `capture_enabled = false` and `keep_open()` keeps the SQLite transaction open.
-   - If `mutations` is empty (no-op or local-only `replicated = false` writes), SQLite commits immediately without emitting an `EventBlock`.
-   - Otherwise, `seal_local_mutations` ticks `self.hlc`, constructs one `EventBlock` anchored to `self.frontier`, updates inline `_loam_*` columns on affected **Present Table** rows (using pre-tx stamps captured by `preupdate_hook` with zero live-row `SELECT`s) and `_loam_dormant_state` on deletes/revivals, inserts into `_loam_history_log` with interned `peer_id` and size-guarded zstd `ops_blob`, flushes dirty base-16 **MST** nodes into `_mst_nodes` and `_mst_meta`, saves `[block.cid]` to `_loam_meta`, and commits SQLite—updating `self.frontier` in memory only after `COMMIT;` succeeds (and reloading in-memory `Mst`, peer cache, and `has_dormant` on any rollback).
+The database contains nine table and view structures:
 
----
+- `<collection>` is a `STRICT` Present Table. Column 0 is `_id TEXT PRIMARY KEY NOT NULL`. Replicated Collections place `_loam_hlc`, `_loam_peer`, `_loam_flags`, and `_loam_deltas` at columns 1 through 4, followed by declared domain fields starting at column 5. `LoamMap` fields store canonical JSON `TEXT`. Local-only Collections omit the four `_loam_*` columns.
+- `<collection>_meta` is a SQL view created for replicated Collections. It joins `<collection>` with `_loam_peers` to expose `_id`, `updated_hlc`, `updated_by`, and `is_stable` without SQLite user-defined functions.
+- `_loam_peers` is a `STRICT` table that maps each 32-byte `node_id` to an integer `peer_id`.
+- `_loam_dormant_state` is a `STRICT, WITHOUT ROWID` table keyed by `(collection_id, doc_id)`. It holds full `DocState` blobs only for tombstoned Documents and incomplete `NOT NULL` Documents, keeping zero rows for live Documents.
+- `_loam_history_log` is a `STRICT` table keyed by 32-byte `cid`. It stores `parents_blob`, size-guarded `ops_blob` tagged with `0x00` for raw bytes or `0x01` for zstd, 10-byte `hlc_ts`, interned `peer_id`, `is_stable`, and `is_materialized`. It defines a covering index on `(hlc_ts, cid)` and a partial index on `hlc_ts` where `is_materialized = 0`.
+- `_loam_collections` is a `STRICT` table that assigns a stable integer `collection_id` and stores the serialized `CollectionSchema` for each Collection.
+- `_loam_meta` is a `STRICT` key-value table that stores `storage_format_version` and `materialized_frontier`.
+- `_mst_nodes` is a normal SQLite table keyed by `node_id`. Each row stores `level`, `hash`, and packed base-16 node `data` kept under 4096 bytes.
+- `_mst_meta` is a normal single-row table where `id = 1`. It stores `root_id`, `root_hash`, `entry_count`, `max_hlc`, and `next_node_id`.
 
-## 5. Identity, Clocks, and CRDT Merge Rules
+### 4.2. In-memory runtime caches
 
-- **`NodeId` (`[u8; 32]`)**: 32-byte replica identity sized to hold an Ed25519 public key directly; breaks ties deterministically in `LwwStamp`.
-- **`Hlc { physical_ms: u64, counter: u16 }`**: Encodes as a 10-byte big-endian `BLOB` (`physical_ms || counter`) whose unsigned byte order matches `(physical_ms, counter)` identically in SQLite `MAX()`, `ORDER BY`, indexes, and future MST keys.
-- **`EventBlock`**: Content-addressed by SHA-256 `Cid` over `(sorted parents, canonical mutations, 10-byte Hlc, 32-byte NodeId)`. Lifecycle flags (`is_stable`, `is_materialized`) are excluded from the CID preimage (ADR 0001).
-- **Inline `DocStamps` & Dormant `DocState`**:
-  - Live **Document**s store no duplicate domain values: `_loam_hlc`, `_loam_peer`, `_loam_flags` (`(base_field_count << 1) | is_stable`), and nullable stamp-grouped `_loam_deltas` (`NULL` on fresh/whole writes; columns `>= base_field_count` added later remain unstamped `None`; optional `unstamped` mask and revived-tombstone watermark supported).
-  - Off-table tombstoned and incomplete `NOT NULL` **Document**s retain full `DocState` (`FieldWinner { stamp, value, is_stable }` + `TombstoneWinner { stamp, is_stable }`) in `_loam_dormant_state`, preserving deterministic revival and `is_stable` semantics.
+`LoamDb` keeps four process-local caches to avoid extra SQLite reads on the write path while remaining rollback-safe.
 
----
+- `HookState` holds staged per-statement mutations, per-Document baselines, pre-transaction inline stamps, and savepoint undo frames.
+- `DocMetaStore` caches interned peers in `PeerCache`, precomputed per-Collection SQL and field-index metadata, and the `has_dormant` flag.
+- `MstStore` maintains a 512-node LRU cache of MST pages and pins right-spine ancestors in memory.
+- Each SQLite connection caches up to 128 prepared statements through `rusqlite`.
 
-## 6. Primitives → Tables Reference
-
-| Primitive | Hook Capture | Tables / Views Touched |
-| :--- | :--- | :--- |
-| `register::<T>()` / `register_collection()` | Off | Creates `<col>`, indexes, `<col>_meta` (or applies additive `ALTER TABLE ADD COLUMN` / `CREATE INDEX`); upserts `_loam_collections` |
-| `create` / `create_raw` / `put` / `update` / `patch` / `delete` / `sql_exec` (replicated) | On (`preupdate_hook`) | `<col>` (inline `_loam_*`), `_loam_peers`, `_loam_dormant_state` (delete/revive only), `_loam_history_log`, `_mst_nodes`, `_mst_meta`, `_loam_meta` (atomic single tx) |
-| Same writes on `replicated = false` | Ignored | `<col>` only (no `_loam_*` columns, no `EventBlock` emitted) |
-| `db.tx(...)` / `tx.savepoint(...)` | On / Snapshotted | Returns `R` directly; rolls back SQLite + `HookState.docs` on `Err`/panic (reloads `Mst`, peer cache, and `has_dormant` on rollback) |
-| `get(&id)` / `query::<T>()` / `query_raw(name)` | Read-only (`query_only = ON`) | Reads explicit domain columns from `<col>` → returns `Doc<T>` / `Vec<Doc<T>>` / `usize` (or dynamic `Doc` = `Doc<Fields>`) |
-| `sql_query` / `sql_query_one` | Read-only (`query_only = ON`) | Cross-collection `JOIN`s, aggregations, and `<col>_meta` views on `LoamDb`, `LoamTx`, and `LoamReader` |
-| `meta(&id)` | Read-only | Reads `<col>` ⋈ `_loam_peers` (`is_live = true`), falling back to `_loam_dormant_state` (`is_live = false`) → returns `DocMetaSummary` |
-| `sync_root_hash` / `mst_range` / `rebuild_mst` | Read-only / Rebuild | Reads `_mst_meta` & `_mst_nodes` (on `LoamDb` and `LoamReader`) or rebuilds in $O(n)$ from `_loam_history_log` |
-| `export_blocks` | Read-only | Reads `_loam_history_log` ordered by `(hlc_ts, cid)` |
-| `wal_checkpoint` / `vacuum` | Off | Checkpoints WAL frames (`PASSIVE`/`FULL`/`RESTART`/`TRUNCATE`) or compacts free pages via `VACUUM` on open `LoamDb` |
-| `open_reader` (`LoamReader`) | Read-only (`query_only = ON`) | Concurrent WAL snapshot reads (`get`, `meta`, `query`, `query_raw`, `sql_query`, `sql_query_one`, `mst_range`, `sync_root_hash`) without exposing `rusqlite::Connection` |
-
----
-
-## 7. Architecture Decision Records
-
-- [ADR 0001 — Transaction-Scoped Immutable EventBlocks](docs/adr/0001-transaction-scoped-immutable-event-blocks.md)
-- [ADR 0002 — Per-Field LWW Metadata and Constraint-Free Present Tables](docs/adr/0002-per-column-lww-shadow-state-and-constraint-free-present-tables.md)
-- [ADR 0003 — Snapshot Boundary Anchors and Single Active Delta MST](docs/adr/0003-snapshot-boundary-anchors-and-single-delta-mst.md)
-- [ADR 0004 — Typed CRDT Documents in Collections Projected to SQL Present Tables](docs/adr/0004-typed-crdt-documents-projected-to-present-tables.md)
-- [ADR 0005 — Key-Addressed Id<T = Fields> Primitives, Fields Builder, and Direct db.tx](docs/adr/0005-key-addressed-id-primitives-fields-and-direct-tx.md)
-- [ADR 0006 — Inline CRDT Metadata on Present Tables and Compressed History Log](docs/adr/0006-inline-present-table-crdt-metadata-and-compressed-history.md)
+After any transaction rollback, `LoamDb` reloads persistent-state caches from SQLite.
