@@ -1,6 +1,7 @@
 /target
 /.direnv
 /.scratch
+/.archify
 *.db
 *.db-shm
 *.db-wal
