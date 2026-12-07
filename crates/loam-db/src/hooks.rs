@@ -639,12 +639,10 @@ fn value_refs_unchanged(
         (ValueRef::Real(a), ValueRef::Real(b), FieldType::Real) => {
             Ok(Value::Real(a) == Value::Real(b))
         }
-        (ValueRef::Text(a), ValueRef::Text(b), FieldType::Text | FieldType::Map) if a == b => {
-            std::str::from_utf8(a)
-                .map(|_| true)
-                .map_err(|e| format!("invalid UTF-8: {e}"))
-        }
-        (ValueRef::Blob(a), ValueRef::Blob(b), FieldType::Bytes) => Ok(a == b),
+        (ValueRef::Text(a), ValueRef::Text(b), FieldType::Text) if a == b => std::str::from_utf8(a)
+            .map(|_| true)
+            .map_err(|e| format!("invalid UTF-8: {e}")),
+        (ValueRef::Blob(a), ValueRef::Blob(b), FieldType::Bytes | FieldType::Map) => Ok(a == b),
         _ => Ok(false),
     }
 }
@@ -699,11 +697,10 @@ pub(crate) fn value_ref_to_value(v: ValueRef<'_>, expected: FieldType) -> Result
         (ValueRef::Text(t), FieldType::Text) => std::str::from_utf8(t)
             .map(|s| Value::Text(s.to_owned()))
             .map_err(|e| format!("invalid UTF-8: {e}")),
-        (ValueRef::Text(t), FieldType::Map) => std::str::from_utf8(t)
-            .map_err(|e| format!("invalid UTF-8: {e}"))
-            .and_then(|s| LoamMap::from_json(s).map_err(|e| e.to_string()))
-            .map(Value::Map),
         (ValueRef::Blob(b), FieldType::Bytes) => Ok(Value::Bytes(b.to_vec())),
+        (ValueRef::Blob(b), FieldType::Map) => LoamMap::from_bytes(b)
+            .map(Value::Map)
+            .map_err(|e| e.to_string()),
         (actual, exp) => Err(format!(
             "storage class {actual:?} incompatible with {exp:?}"
         )),

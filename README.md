@@ -20,7 +20,7 @@ struct Project {
     #[loam(index)]
     code: String,
     name: String,
-    prefs: LoamMap,
+    prefs: LoamMap<String, LoamMap<String, String>>,
 }
 
 #[collection("tasks", index("idx_tasks_project_done", "project_id", "done"))]
@@ -43,9 +43,12 @@ fn main() -> Result<(), LoamError> {
     db.register::<Task>()?;
     db.register::<UiDraft>()?;
 
-    // Create a replicated Document with a nested LoamMap field.
-    let mut prefs = LoamMap::new().set("lang", "en");
-    prefs.set_path(&["ui", "theme"], "light")?;
+    // Create a replicated Document with a nested typed LoamMap field.
+    let mut prefs: LoamMap<String, LoamMap<String, String>> = LoamMap::new();
+    prefs
+        .entry("ui".into())
+        .or_default()
+        .insert("theme".into(), "light".into());
 
     let project_id = db.create(&Project {
         code: "LOAM".into(),
@@ -70,18 +73,24 @@ fn main() -> Result<(), LoamError> {
         Ok(id)
     })?;
 
-    // Patch scalar fields and update a nested LoamMap path.
+    // Patch scalar fields and update a nested LoamMap entry using standard Map methods.
     db.patch(&task_id, Fields::new().set("done", true))?;
     db.update(&project_id, |p| {
-        p.prefs.set_path(&["ui", "theme"], "dark").unwrap();
+        p.prefs
+            .entry("ui".into())
+            .or_default()
+            .insert("theme".into(), "dark".into());
     })?;
 
-    // Filter Documents by a JSON path inside the LoamMap column.
-    let dark_projects = db
+    // Query indexed Present Table columns and inspect the typed LoamMap directly.
+    let projects = db
         .query::<Project>()
-        .filter("json_extract(prefs, '$.ui.theme') = ?1", params!["dark"])
+        .filter("code = ?1", params!["LOAM"])
         .fetch()?;
-    assert_eq!(dark_projects.len(), 1);
+    assert_eq!(
+        projects[0].prefs["ui"].get("theme").map(String::as_str),
+        Some("dark")
+    );
 
     // Open a concurrent WAL reader and join replicated and local Present Tables.
     let reader = db.open_reader()?;

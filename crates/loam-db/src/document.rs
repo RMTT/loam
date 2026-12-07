@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 
-use loam_core::{Fields, Id, Value};
+use loam_core::{CollectionName, Fields, Id, Value};
 use rusqlite::{OptionalExtension, params};
 use uuid::{NoContext, Timestamp, Uuid};
 
@@ -38,7 +38,7 @@ pub fn generate_uuid_v7(timestamp_ms: u64) -> String {
 /// # Examples
 ///
 /// ```
-/// use loam_core::{Fields, Id, Value};
+/// use loam_core::{CollectionName, Fields, Id, Value};
 /// use loam_db::Doc;
 ///
 /// let mut doc = Doc::new(Id::raw("tags", "tag-1"), Fields::new().set("label", "rust"));
@@ -86,15 +86,18 @@ impl<T> DerefMut for Doc<T> {
 ///
 /// ```
 /// use std::collections::BTreeMap;
-/// use loam_core::{FieldType, Value};
+/// use loam_core::{CollectionName, FieldType, Value};
 /// use loam_db::{CollectionSchema, Document, FieldDef};
 ///
 /// struct Tag {
 ///     label: String,
 /// }
 ///
-/// impl Document for Tag {
+/// impl CollectionName for Tag {
 ///     fn collection_name() -> &'static str { "tags" }
+/// }
+///
+/// impl Document for Tag {
 ///     fn schema() -> CollectionSchema {
 ///         CollectionSchema::new("tags").field(FieldDef::new("label", FieldType::Text, false))
 ///     }
@@ -108,10 +111,7 @@ impl<T> DerefMut for Doc<T> {
 /// assert_eq!(Tag::collection_name(), "tags");
 /// assert_eq!(Tag::id("t1").collection(), "tags");
 /// ```
-pub trait Document: Sized {
-    /// Name of the **Collection** (and its projected **Present Table**).
-    fn collection_name() -> &'static str;
-
+pub trait Document: CollectionName + Sized {
     /// Constructs a typed [`Id<Self>`] addressing `id` in this **Collection**.
     #[must_use]
     fn id(id: impl Into<String>) -> Id<Self> {

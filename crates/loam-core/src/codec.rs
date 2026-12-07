@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
 use crate::error::CoreError;
-use crate::map::{LoamMap, MapDelta, MapOp, check_map_depth};
+use crate::map::{LoamMap, MapDelta, MapKey, MapOp, check_map_depth};
 use crate::model::{Cid, DocOp, Id, Value};
+
+const MAP_BLOB_VERSION: u8 = 1;
 
 /// Appends a big-endian `u32` to `buf`.
 pub fn put_u32(buf: &mut Vec<u8>, v: u32) {
@@ -172,6 +174,122 @@ impl<'a> BinaryReader<'a> {
     }
 }
 
+/// Encodes a canonical [`MapKey`] into deterministic bytes.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if a string or byte slice key exceeds `u32::MAX` bytes.
+pub fn encode_map_key(buf: &mut Vec<u8>, key: &MapKey) -> Result<(), CoreError> {
+    match key {
+        MapKey::Bool(v) => {
+            buf.push(0);
+            buf.push(u8::from(*v));
+        }
+        MapKey::Integer(v) => {
+            buf.push(1);
+            buf.extend_from_slice(&v.to_be_bytes());
+        }
+        MapKey::Text(s) => {
+            buf.push(2);
+            put_str(buf, s)?;
+        }
+        MapKey::Bytes(b) => {
+            buf.push(3);
+            put_bytes(buf, b)?;
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a canonical [`MapKey`] from a [`BinaryReader`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if the tag or payload is malformed.
+pub fn decode_map_key(reader: &mut BinaryReader<'_>) -> Result<MapKey, CoreError> {
+    match reader.read_u8()? {
+        0 => match reader.read_u8()? {
+            0 => Ok(MapKey::Bool(false)),
+            1 => Ok(MapKey::Bool(true)),
+            other => Err(CoreError::InvalidEncoding(format!(
+                "invalid MapKey bool byte {other}"
+            ))),
+        },
+        1 => Ok(MapKey::Integer(reader.read_i64()?)),
+        2 => Ok(MapKey::Text(reader.read_str()?)),
+        3 => Ok(MapKey::Bytes(reader.read_vec()?)),
+        tag => Err(CoreError::InvalidEncoding(format!(
+            "unknown MapKey tag {tag}"
+        ))),
+    }
+}
+
+fn encode_map_entries_depth(
+    buf: &mut Vec<u8>,
+    map: &LoamMap,
+    depth: usize,
+) -> Result<(), CoreError> {
+    check_map_depth(depth, "LoamMap")?;
+    put_len(buf, map.len())?;
+    for (key, val) in map.iter() {
+        encode_map_key(buf, key)?;
+        encode_value_depth(buf, val, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn decode_map_entries_depth(
+    reader: &mut BinaryReader<'_>,
+    depth: usize,
+) -> Result<LoamMap, CoreError> {
+    check_map_depth(depth, "LoamMap")?;
+    let count = reader.read_u32()? as usize;
+    let mut entries = BTreeMap::new();
+    for _ in 0..count {
+        let key = decode_map_key(reader)?;
+        let val = decode_value_depth(reader, depth + 1)?;
+        entries.insert(key, val);
+    }
+    Ok(LoamMap::from(entries))
+}
+
+/// Encodes an untyped [`LoamMap`] into canonical deterministic bytes for SQLite `BLOB`
+/// **Present Table** columns.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if any string/byte payload exceeds `u32::MAX` or
+/// nesting depth exceeds the maximum.
+pub fn encode_map(map: &LoamMap) -> Result<Vec<u8>, CoreError> {
+    let mut buf = Vec::new();
+    buf.push(MAP_BLOB_VERSION);
+    encode_map_entries_depth(&mut buf, map, 0)?;
+    Ok(buf)
+}
+
+/// Decodes an untyped [`LoamMap`] from canonical binary bytes.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if the version byte or payload is malformed, exceeds
+/// maximum nesting depth, or contains trailing bytes.
+pub fn decode_map(bytes: &[u8]) -> Result<LoamMap, CoreError> {
+    let mut reader = BinaryReader::new(bytes);
+    let version = reader.read_u8()?;
+    if version != MAP_BLOB_VERSION {
+        return Err(CoreError::InvalidEncoding(format!(
+            "unsupported LoamMap blob version {version}"
+        )));
+    }
+    let map = decode_map_entries_depth(&mut reader, 0)?;
+    if !reader.is_empty() {
+        return Err(CoreError::InvalidEncoding(
+            "trailing bytes in LoamMap blob".to_string(),
+        ));
+    }
+    Ok(map)
+}
+
 /// Encodes a [`Value`] into canonical deterministic bytes.
 ///
 /// # Errors
@@ -206,13 +324,8 @@ fn encode_value_depth(buf: &mut Vec<u8>, value: &Value, depth: usize) -> Result<
             put_bytes(buf, b)?;
         }
         Value::Map(map) => {
-            check_map_depth(depth, "LoamMap")?;
             buf.push(6);
-            put_len(buf, map.len())?;
-            for (key, val) in map.iter() {
-                put_str(buf, key)?;
-                encode_value_depth(buf, val, depth + 1)?;
-            }
+            encode_map_entries_depth(buf, map, depth)?;
         }
     }
     Ok(())
@@ -242,17 +355,7 @@ fn decode_value_depth(reader: &mut BinaryReader<'_>, depth: usize) -> Result<Val
         3 => Ok(Value::Real(f64::from_bits(reader.read_u64()?))),
         4 => Ok(Value::Text(reader.read_str()?)),
         5 => Ok(Value::Bytes(reader.read_vec()?)),
-        6 => {
-            check_map_depth(depth, "LoamMap")?;
-            let count = reader.read_u32()? as usize;
-            let mut entries = BTreeMap::new();
-            for _ in 0..count {
-                let key = reader.read_str()?;
-                let val = decode_value_depth(reader, depth + 1)?;
-                entries.insert(key, val);
-            }
-            Ok(Value::Map(LoamMap::from(entries)))
-        }
+        6 => Ok(Value::Map(decode_map_entries_depth(reader, depth)?)),
         tag => Err(CoreError::InvalidEncoding(format!(
             "unknown Value tag {tag}"
         ))),
@@ -278,7 +381,7 @@ fn encode_map_delta_depth(
     buf.push(u8::from(delta.ensure_map));
     put_len(buf, delta.ops.len())?;
     for (key, op) in &delta.ops {
-        put_str(buf, key)?;
+        encode_map_key(buf, key)?;
         match op {
             MapOp::Remove => buf.push(0),
             MapOp::Set(val) => {
@@ -320,7 +423,7 @@ fn decode_map_delta_depth(
     let count = reader.read_u32()? as usize;
     let mut ops = BTreeMap::new();
     for _ in 0..count {
-        let key = reader.read_str()?;
+        let key = decode_map_key(reader)?;
         let op = match reader.read_u8()? {
             0 => MapOp::Remove,
             1 => MapOp::Set(decode_value_depth(reader, depth + 1)?),

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::clock::{Hlc, NodeId};
 use crate::codec::{decode_mutations, decode_parents, encode_mutations, encode_parents};
 use crate::error::CoreError;
-use crate::map::{LoamMap, MapDelta};
+use crate::map::{LoamKey, LoamMap, LoamValue, MapDelta};
 
 /// 32-byte SHA-256 content identifier for an [`EventBlock`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -63,7 +63,7 @@ pub enum FieldType {
     Text,
     /// Arbitrary byte buffer (`BLOB`).
     Bytes,
-    /// Recursive CRDT map (projected to SQLite JSON `TEXT`).
+    /// Recursive CRDT map (projected to SQLite canonical binary `BLOB`).
     Map,
 }
 
@@ -74,8 +74,8 @@ impl FieldType {
         match self {
             Self::Bool | Self::Integer => "INTEGER",
             Self::Real => "REAL",
-            Self::Text | Self::Map => "TEXT",
-            Self::Bytes => "BLOB",
+            Self::Text => "TEXT",
+            Self::Bytes | Self::Map => "BLOB",
         }
     }
 }
@@ -156,6 +156,12 @@ impl From<i32> for Value {
     }
 }
 
+impl From<u32> for Value {
+    fn from(v: u32) -> Self {
+        Self::Integer(i64::from(v))
+    }
+}
+
 impl From<f64> for Value {
     fn from(v: f64) -> Self {
         Self::Real(v)
@@ -186,9 +192,9 @@ impl From<&[u8]> for Value {
     }
 }
 
-impl From<LoamMap> for Value {
-    fn from(v: LoamMap) -> Self {
-        Self::Map(v)
+impl<K: LoamKey, V: LoamValue> From<LoamMap<K, V>> for Value {
+    fn from(v: LoamMap<K, V>) -> Self {
+        Self::Map(v.to_untyped())
     }
 }
 
@@ -297,6 +303,16 @@ impl<K: Into<String>, V: Into<Value>> FromIterator<(K, V)> for Fields {
                 .collect(),
         )
     }
+}
+
+/// Static **Collection** name metadata implemented automatically by `#[collection]`.
+///
+/// Serves as the supertrait of `loam_db::Document` and enables typed [`Id<T>`] values to
+/// round-trip as [`crate::LoamKey`] and [`crate::LoamValue`] inside typed
+/// [`crate::LoamMap<K, V>`] fields without depending on `loam-db`.
+pub trait CollectionName {
+    /// Returns the static SQLite **Present Table** / **Collection** name for this document type.
+    fn collection_name() -> &'static str;
 }
 
 /// Universal **Document** address `(collection, id)` parameterized by document type `T`.

@@ -2112,11 +2112,13 @@ fn long_lived_loam_reader_auto_discovers_new_collections_and_additive_columns() 
         tag: Option<String>,
     }
 
-    impl loam_db::Document for ReaderNoteV2 {
+    impl loam_db::CollectionName for ReaderNoteV2 {
         fn collection_name() -> &'static str {
             "notes"
         }
+    }
 
+    impl loam_db::Document for ReaderNoteV2 {
         fn schema() -> CollectionSchema {
             CollectionSchema::new("notes")
                 .field(FieldDef::new("title", FieldType::Text, false))

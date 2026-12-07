@@ -1,6 +1,9 @@
 //! Embedded SQLite engine, CRDT **Document** runtime, and C preupdate hooks for Loam.
 
-pub use loam_core::{FieldType, Fields, Id, LoamMap, MapDelta, MapOp, Value};
+pub use loam_core::{
+    CollectionName, FieldType, Fields, Id, LoamKey, LoamMap, LoamValue, MapDelta, MapKey, MapOp,
+    Value,
+};
 pub use rusqlite;
 
 pub(crate) mod bitpack;

@@ -16,7 +16,7 @@ loam/
 │   ├── loam-macros/         # Procedural macro crate for #[collection(...)]
 │   │   └── src/             # Document code generation and compile-time schema validation
 │   ├── loam-core/           # Pure CRDT and causal types with no SQLite dependency
-│   │   ├── src/             # Clocks, Document and EventBlock models, LoamMap, MST, binary and JSON codecs
+│   │   ├── src/             # Clocks, Document and EventBlock models, LoamMap, MST, and binary codecs
 │   │   └── tests/           # Property and unit tests for MST and LoamMap
 │   └── loam-db/             # Embedded SQLite runtime, C hooks, CRDT state, and query layer
 │       ├── src/             # Engine, transactions, WAL reader, hooks, CRDT state, MST store, query and SQL guard
@@ -83,13 +83,13 @@ The `loam` crate is the single entry point for applications. It re-exports core 
 
 ### 3.2. Schema macro (`loam-macros`)
 
-The `loam-macros` crate implements the `#[collection(...)]` procedural macro using `syn`, `quote`, `proc-macro2`, and `proc-macro-crate`. It generates `Document` trait implementations, inherent `T::id(...)` constructors, `CollectionSchema` descriptors, and SQLite row encoders and decoders. It enforces ADR 0002 rules at compile time by rejecting secondary `UNIQUE` constraints, `FOREIGN KEY` constraints, `_id` fields, and `_loam_*` field names. This crate runs only at compile time and must match `CollectionSchema::validate()` in `loam-db`.
+The `loam-macros` crate implements the `#[collection(...)]` procedural macro using `syn`, `quote`, `proc-macro2`, and `proc-macro-crate`. It generates `CollectionName` and `Document` trait implementations, inherent `T::id(...)` constructors, `CollectionSchema` descriptors, and SQLite row encoders and decoders. It enforces ADR 0002 rules at compile time by rejecting secondary `UNIQUE` constraints, `FOREIGN KEY` constraints, `_id` fields, and `_loam_*` field names. This crate runs only at compile time and must match `CollectionSchema::validate()` in `loam-db`.
 
 ### 3.3. Pure CRDT and causal core (`loam-core`)
 
 The `loam-core` crate implements database-independent CRDT, causal history, and synchronization types using Rust, `sha2`, `hex`, `serde`, and `thiserror`. It has zero SQLite dependencies because all persistence logic lives in `loam-db`.
 
-It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order matches `(physical_ms, counter)`, `LwwStamp`, SHA-256 `Cid`, typed `Id<T = Fields>`, and dynamic `Fields`. It provides the recursive `LoamMap`, `MapDelta`, and `MapOp` types together with canonical RFC 8259 JSON serialization and parsing. It also defines `DocOp`, content-addressed `EventBlock` values that exclude mutable lifecycle flags from the CID preimage, the base-16 `Mst`, and deterministic binary codecs.
+It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order matches `(physical_ms, counter)`, `LwwStamp`, SHA-256 `Cid`, `CollectionName`, typed `Id<T = Fields>`, and dynamic `Fields`. It provides the recursive `LoamMap<K = MapKey, V = Value>`, `MapKey`, `LoamKey`, `LoamValue`, `MapDelta`, and `MapOp` types together with canonical binary encoding. It also defines `DocOp`, content-addressed `EventBlock` values that exclude mutable lifecycle flags from the CID preimage, the base-16 `Mst`, and deterministic binary codecs.
 
 ### 3.4. Embedded SQLite engine (`loam-db`)
 
@@ -124,7 +124,7 @@ Each replica stores all durable state in an embedded SQLite 3 database bundled t
 
 The database contains nine table and view structures:
 
-- `<collection>` is a `STRICT` Present Table. Column 0 is `_id TEXT PRIMARY KEY NOT NULL`. Replicated Collections place `_loam_hlc`, `_loam_peer`, `_loam_flags`, and `_loam_deltas` at columns 1 through 4, followed by declared domain fields starting at column 5. `LoamMap` fields store canonical JSON `TEXT`. Local-only Collections omit the four `_loam_*` columns.
+- `<collection>` is a `STRICT` Present Table. Column 0 is `_id TEXT PRIMARY KEY NOT NULL`. Replicated Collections place `_loam_hlc`, `_loam_peer`, `_loam_flags`, and `_loam_deltas` at columns 1 through 4, followed by declared domain fields starting at column 5. `LoamMap` fields store canonical binary `BLOB`s. Local-only Collections omit the four `_loam_*` columns.
 - `<collection>_meta` is a SQL view created for replicated Collections. It joins `<collection>` with `_loam_peers` to expose `_id`, `updated_hlc`, `updated_by`, and `is_stable` without SQLite user-defined functions.
 - `_loam_peers` is a `STRICT` table that maps each 32-byte `node_id` to an integer `peer_id`.
 - `_loam_dormant_state` is a `STRICT, WITHOUT ROWID` table keyed by `(collection_id, doc_id)`. It holds full `DocState` blobs only for tombstoned Documents and incomplete `NOT NULL` Documents, keeping zero rows for live Documents.

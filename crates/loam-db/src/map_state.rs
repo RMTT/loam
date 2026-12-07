@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 
-use loam_core::codec::{BinaryReader, decode_value, encode_value, put_len, put_str};
-use loam_core::{CoreError, Hlc, LoamMap, LwwStamp, MAX_MAP_DEPTH, MapDelta, MapOp, NodeId, Value};
+use loam_core::codec::{
+    BinaryReader, decode_map_key, decode_value, encode_map_key, encode_value, put_len,
+};
+use loam_core::{
+    CoreError, Hlc, LoamMap, LwwStamp, MAX_MAP_DEPTH, MapDelta, MapKey, MapOp, NodeId, Value,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::bitpack::{put_varint, read_varint};
@@ -53,7 +57,7 @@ pub struct MapStampNode {
     /// Existence stamp of this map itself (inherited by untouched uniform child keys).
     pub map_stamp: Option<FieldStamp>,
     /// Recursive child key stamp nodes.
-    pub entries: BTreeMap<String, Self>,
+    pub entries: BTreeMap<MapKey, Self>,
 }
 
 impl MapStampNode {
@@ -105,7 +109,7 @@ impl MapStampNode {
     /// # Examples
     ///
     /// ```
-    /// use loam_core::{Hlc, LwwStamp, MapDelta, NodeId};
+    /// use loam_core::{Hlc, LwwStamp, MapDelta, MapKey, NodeId};
     /// use loam_db::doc_state::{FieldStamp, MapStampNode};
     ///
     /// let mut node = MapStampNode::default();
@@ -114,7 +118,7 @@ impl MapStampNode {
     ///     is_stable: false,
     /// };
     /// assert!(node.apply_delta(&MapDelta::new().remove("old_key"), fs));
-    /// assert_eq!(node.entries["old_key"].tombstone, Some(fs));
+    /// assert_eq!(node.entries[&MapKey::from("old_key")].tombstone, Some(fs));
     /// ```
     pub fn apply_delta(&mut self, delta: &MapDelta, incoming: FieldStamp) -> bool {
         self.apply_delta_with_old(delta, None, incoming)
@@ -223,7 +227,7 @@ impl MapStampNode {
 /// # Examples
 ///
 /// ```
-/// use loam_core::{Hlc, LwwStamp, MapDelta, NodeId, Value};
+/// use loam_core::{Hlc, LwwStamp, MapDelta, MapKey, NodeId, Value};
 /// use loam_db::doc_state::{FieldStamp, MapEntryState, MapState};
 ///
 /// let mut entry = MapEntryState::default();
@@ -234,7 +238,7 @@ impl MapStampNode {
 /// entry.apply_delta(&MapDelta::new().set("theme", "dark"), fs);
 /// let nested: &MapState = entry.nested.as_ref().unwrap();
 /// assert_eq!(
-///     nested.entries["theme"].resolve(None),
+///     nested.entries[&MapKey::from("theme")].resolve(None),
 ///     Some(Value::Text("dark".to_string()))
 /// );
 /// ```
@@ -244,7 +248,7 @@ pub struct MapState {
     /// tombstones and remain live).
     pub stamp: Option<FieldStamp>,
     /// Per-key recursive CRDT entry states.
-    pub entries: BTreeMap<String, MapEntryState>,
+    pub entries: BTreeMap<MapKey, MapEntryState>,
 }
 
 impl MapState {
@@ -267,7 +271,7 @@ impl MapState {
 /// # Examples
 ///
 /// ```
-/// use loam_core::{Hlc, LoamMap, LwwStamp, MapDelta, NodeId, Value};
+/// use loam_core::{Hlc, LoamMap, LwwStamp, MapDelta, MapKey, NodeId, Value};
 /// use loam_db::doc_state::{FieldStamp, MapEntryState};
 ///
 /// let mut entry = MapEntryState::default();
@@ -283,7 +287,10 @@ impl MapState {
 /// entry.apply_delta(&MapDelta::new().set("b", 2_i64), s2);
 /// assert_eq!(
 ///     entry.resolve(None),
-///     Some(Value::Map(LoamMap::new().set("a", 1_i64).set("b", 2_i64)))
+///     Some(Value::Map(LoamMap::from([
+///         (MapKey::from("a"), Value::from(1_i64)),
+///         (MapKey::from("b"), Value::from(2_i64)),
+///     ])))
 /// );
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -621,7 +628,7 @@ where
     if !node.entries.is_empty() {
         put_varint(buf, node.entries.len() as u64);
         for (key, child) in &node.entries {
-            put_str(buf, key)?;
+            encode_map_key(buf, key)?;
             encode_map_stamp_node(buf, base_hlc, child, intern_peer, depth + 1)?;
         }
     }
@@ -675,7 +682,7 @@ where
             CoreError::InvalidEncoding("MapStampNode entry count exceeds usize::MAX".to_string())
         })?;
         for _ in 0..count {
-            let key = reader.read_str()?;
+            let key = decode_map_key(reader)?;
             let child = decode_map_stamp_node(reader, base_hlc, resolve_peer, depth + 1)?;
             entries.insert(key, child);
         }
@@ -716,7 +723,7 @@ pub(crate) fn encode_map_entry_state(
         if !nested.entries.is_empty() {
             put_len(buf, nested.entries.len())?;
             for (k, child) in &nested.entries {
-                put_str(buf, k)?;
+                encode_map_key(buf, k)?;
                 encode_map_entry_state(buf, child, depth + 1)?;
             }
         }
@@ -757,7 +764,7 @@ pub(crate) fn decode_map_entry_state(
     if (mask & MAP_NODE_HAS_ENTRIES) != 0 {
         let count = reader.read_u32()? as usize;
         for _ in 0..count {
-            let key = reader.read_str()?;
+            let key = decode_map_key(reader)?;
             let child = decode_map_entry_state(reader, depth + 1)?;
             entries.insert(key, child);
         }

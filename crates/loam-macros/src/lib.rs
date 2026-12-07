@@ -331,11 +331,13 @@ fn impl_document(
             }
         }
 
-        impl #impl_generics #rt::Document for #struct_name #ty_generics #where_clause {
+        impl #impl_generics #rt::CollectionName for #struct_name #ty_generics #where_clause {
             fn collection_name() -> &'static str {
                 #collection_name
             }
+        }
 
+        impl #impl_generics #rt::Document for #struct_name #ty_generics #where_clause {
             fn is_replicated() -> bool {
                 #replicated
             }
@@ -370,7 +372,7 @@ enum FieldKind<'a> {
     Bool,
     F64,
     Bytes,
-    Map,
+    Map(&'a Type),
     TypedId(&'a Type),
 }
 
@@ -409,7 +411,19 @@ fn parse_field_kind(ty: &Type) -> Option<FieldKind<'_>> {
         "i32" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::I32),
         "bool" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::Bool),
         "f64" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::F64),
-        "LoamMap" if matches!(last.arguments, PathArguments::None) => Some(FieldKind::Map),
+        "LoamMap" => match &last.arguments {
+            PathArguments::None => Some(FieldKind::Map(ty)),
+            PathArguments::AngleBracketed(bracketed)
+                if (1..=2).contains(&bracketed.args.len())
+                    && bracketed
+                        .args
+                        .iter()
+                        .all(|arg| matches!(arg, GenericArgument::Type(_))) =>
+            {
+                Some(FieldKind::Map(ty))
+            }
+            _ => None,
+        },
         "Id" => single_type_arg(&last.arguments).map(FieldKind::TypedId),
         "Vec" => {
             if let Some(Type::Path(inner_tp)) = single_type_arg(&last.arguments)
@@ -445,7 +459,7 @@ fn classify_field_type(
     let Some(kind) = parse_field_kind(inner_ty) else {
         return Err(syn::Error::new_spanned(
             ty,
-            "unsupported field type in #[collection] (supported: String, i64, i32, bool, f64, Vec<u8>, LoamMap, Id<T>, Option<T>)",
+            "unsupported field type in #[collection] (supported: String, i64, i32, bool, f64, Vec<u8>, LoamMap / LoamMap<K, V>, Id<T>, Option<T>)",
         ));
     };
 
@@ -455,7 +469,7 @@ fn classify_field_type(
         FieldKind::Bool => quote!(#rt::FieldType::Bool),
         FieldKind::F64 => quote!(#rt::FieldType::Real),
         FieldKind::Bytes => quote!(#rt::FieldType::Bytes),
-        FieldKind::Map => quote!(#rt::FieldType::Map),
+        FieldKind::Map(_) => quote!(#rt::FieldType::Map),
     };
 
     let val_ident = Ident::new("__loam_val", Span::call_site());
@@ -466,7 +480,7 @@ fn classify_field_type(
         FieldKind::Bool => quote!(#rt::Value::Bool(*#val_ident)),
         FieldKind::F64 => quote!(#rt::Value::Real(*#val_ident)),
         FieldKind::Bytes => quote!(#rt::Value::Bytes(#val_ident.clone())),
-        FieldKind::Map => quote!(#rt::Value::Map(#val_ident.clone())),
+        FieldKind::Map(_) => quote!(#rt::Value::Map(#rt::LoamMap::to_untyped(#val_ident))),
         FieldKind::TypedId(_) => quote!(#rt::Value::Text(#val_ident.as_str().to_owned())),
     };
 
@@ -484,15 +498,17 @@ fn classify_field_type(
         }}
     };
 
-    let parse_map_json = quote! {
-        |__loam_json: ::std::string::String| {
-            #rt::LoamMap::from_json(&__loam_json).map_err(|e| {
-                #rt::rusqlite::Error::FromSqlConversionFailure(
-                    #col_idx,
-                    #rt::rusqlite::types::Type::Text,
-                    ::std::boxed::Box::new(e),
-                )
-            })
+    let parse_map_bytes = |map_ty: &Type| {
+        quote! {
+            |__loam_blob: ::std::vec::Vec<u8>| {
+                <#map_ty>::from_bytes(&__loam_blob).map_err(|e| {
+                    #rt::rusqlite::Error::FromSqlConversionFailure(
+                        #col_idx,
+                        #rt::rusqlite::types::Type::Blob,
+                        ::std::boxed::Box::new(e),
+                    )
+                })
+            }
         }
     };
     let from_row = match (&kind, is_option) {
@@ -500,11 +516,13 @@ fn classify_field_type(
         (FieldKind::Bool, true) => {
             quote!(row.get::<_, ::std::option::Option<i64>>(#col_idx)?.map(|v| v != 0))
         }
-        (FieldKind::Map, false) => {
-            quote!((#parse_map_json)(row.get::<_, ::std::string::String>(#col_idx)?)?)
+        (FieldKind::Map(map_ty), false) => {
+            let parser = parse_map_bytes(map_ty);
+            quote!((#parser)(row.get::<_, ::std::vec::Vec<u8>>(#col_idx)?)?)
         }
-        (FieldKind::Map, true) => {
-            quote!(row.get::<_, ::std::option::Option<::std::string::String>>(#col_idx)?.map(#parse_map_json).transpose()?)
+        (FieldKind::Map(map_ty), true) => {
+            let parser = parse_map_bytes(map_ty);
+            quote!(row.get::<_, ::std::option::Option<::std::vec::Vec<u8>>>(#col_idx)?.map(#parser).transpose()?)
         }
         (FieldKind::TypedId(target_ty), false) => {
             quote!(<#target_ty as #rt::Document>::id(row.get::<_, ::std::string::String>(#col_idx)?))

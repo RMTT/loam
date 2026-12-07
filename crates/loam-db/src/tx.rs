@@ -366,6 +366,6 @@ pub(crate) fn value_to_sql(val: &Value) -> Result<ToSqlOutput<'_>, LoamError> {
         Value::Real(f) => ToSqlOutput::Borrowed(ValueRef::Real(*f)),
         Value::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
         Value::Bytes(b) => ToSqlOutput::Borrowed(ValueRef::Blob(b.as_slice())),
-        Value::Map(m) => ToSqlOutput::Owned(rusqlite::types::Value::Text(m.to_json()?)),
+        Value::Map(m) => ToSqlOutput::Owned(rusqlite::types::Value::Blob(m.to_bytes()?)),
     })
 }

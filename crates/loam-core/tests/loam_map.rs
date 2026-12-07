@@ -4,168 +4,214 @@ use loam_core::codec::{
     BinaryReader, decode_mutations, decode_value, encode_mutations, encode_value,
 };
 use loam_core::{
-    CoreError, DocOp, EventBlock, FieldType, Hlc, Id, LoamMap, MapDelta, MapOp, NodeId, Value,
+    CollectionName, CoreError, DocOp, EventBlock, FieldType, Hlc, Id, LoamMap, MapDelta, MapKey,
+    MapOp, NodeId, Value,
 };
 
-#[test]
-fn loam_map_key_and_path_operations_work_recursively() {
-    let mut map = LoamMap::new()
-        .set("theme", "light")
-        .set("retries", 3_i64)
-        .set("enabled", true);
+struct Tag;
 
-    assert_eq!(map.get("theme"), Some(&Value::Text("light".to_string())));
-    assert_eq!(map.get("retries"), Some(&Value::Integer(3)));
-    assert_eq!(map.get("enabled"), Some(&Value::Bool(true)));
+impl CollectionName for Tag {
+    fn collection_name() -> &'static str {
+        "tags"
+    }
+}
 
-    map.set_path(&["ui", "sidebar", "width"], 240_i64).unwrap();
-    map.set_path(&["ui", "sidebar", "collapsed"], false)
-        .unwrap();
-    map.set_path(&["ui", "density"], "compact").unwrap();
-
-    assert_eq!(
-        map.get_path(&["ui", "sidebar", "width"]),
-        Some(&Value::Integer(240))
-    );
-    assert_eq!(
-        map.get_path(&["ui", "density"]),
-        Some(&Value::Text("compact".to_string()))
-    );
-    assert_eq!(map.get_path(&["ui", "missing"]), None);
-    assert_eq!(map.get_path(&[]), None);
-
-    // Setting through a scalar key overwrites intermediate scalar with a nested map.
-    map.set_path(&["theme", "primary"], "#112233").unwrap();
-    assert_eq!(
-        map.get_path(&["theme", "primary"]),
-        Some(&Value::Text("#112233".to_string()))
-    );
-
-    // Empty path on set_path returns an error.
-    assert!(matches!(
-        map.set_path(&[], "bad"),
-        Err(CoreError::InvalidEncoding(_))
-    ));
-
-    // Removing nested path leaves sibling keys untouched.
-    let removed = map.remove_path(&["ui", "sidebar", "collapsed"]);
-    assert_eq!(removed, Some(Value::Bool(false)));
-    assert_eq!(map.get_path(&["ui", "sidebar", "collapsed"]), None);
-    assert_eq!(
-        map.get_path(&["ui", "sidebar", "width"]),
-        Some(&Value::Integer(240))
-    );
-    assert_eq!(map.remove_path(&["ui", "missing"]), None);
+fn dyn_map<const N: usize>(entries: [(MapKey, Value); N]) -> LoamMap {
+    LoamMap::from(entries)
 }
 
 #[test]
-fn loam_map_diff_computes_minimal_recursive_deltas() {
-    let mut old = LoamMap::new()
-        .set("keep", "same")
-        .set("drop_me", 10_i64)
-        .set("change_me", 1_i64);
-    old.set_path(&["nested", "stay"], true).unwrap();
-    old.set_path(&["nested", "edit"], "v1").unwrap();
-    old.set_path(&["nested", "gone"], 99_i64).unwrap();
-    old.set_path(&["unchanged_sub", "a"], 1_i64).unwrap();
+fn typed_and_untyped_loam_map_behave_like_standard_maps() {
+    // Untyped LoamMap<MapKey, Value> supports heterogeneous keys without stringification.
+    let mut dynamic: LoamMap = LoamMap::new();
+    dynamic.insert(MapKey::from("theme"), Value::from("light"));
+    dynamic.insert(MapKey::from(42_i64), Value::from(true));
+    dynamic.insert(MapKey::from(true), Value::from("flag"));
+    dynamic.insert(
+        MapKey::from(b"\x00\xff".as_slice()),
+        Value::from(vec![0xde_u8, 0xad]),
+    );
+
+    assert_eq!(
+        dynamic.get(&MapKey::from("theme")),
+        Some(&Value::Text("light".to_string()))
+    );
+    assert_eq!(dynamic.get(&MapKey::Integer(42)), Some(&Value::Bool(true)));
+    assert_eq!(
+        dynamic.get(&MapKey::Bool(true)),
+        Some(&Value::Text("flag".to_string()))
+    );
+    assert_eq!(
+        dynamic.get(&MapKey::Bytes(vec![0x00, 0xff])),
+        Some(&Value::Bytes(vec![0xde, 0xad]))
+    );
+
+    // Typed LoamMap<K, V> exposes standard BTreeMap<K, V> ergonomics via Deref/DerefMut.
+    let mut scores: LoamMap<i64, String> = LoamMap::from([(1, "gold".to_string())]);
+    scores.insert(2, "silver".to_string());
+    assert_eq!(scores.get(&1).map(String::as_str), Some("gold"));
+    assert_eq!(scores.remove(&2).as_deref(), Some("silver"));
+    scores.extend([(3, "bronze".to_string())]);
+    assert_eq!(scores.len(), 2);
+
+    // Typed nested map with Id<T> keys and Vec<u8> keys/values.
+    let tag_a: Id<Tag> = Id::from_parts("tags", "t-1");
+    let mut nested: LoamMap<Id<Tag>, LoamMap<Vec<u8>, Option<u32>>> = LoamMap::new();
+    nested
+        .entry(tag_a.clone())
+        .or_default()
+        .insert(vec![1, 2], Some(99));
+    nested
+        .entry(tag_a.clone())
+        .or_default()
+        .insert(vec![3], None);
+
+    let untyped = nested.to_untyped();
+    let round_tripped =
+        LoamMap::<Id<Tag>, LoamMap<Vec<u8>, Option<u32>>>::from_untyped(untyped).unwrap();
+    assert_eq!(round_tripped, nested);
+    assert_eq!(round_tripped[&tag_a][&vec![1, 2]], Some(99));
+    assert_eq!(round_tripped[&tag_a][&vec![3]], None);
+
+    // Collecting pairs directly into a typed LoamMap works via FromIterator.
+    let flags: LoamMap<bool, i32> = [(false, -1), (true, 7)].into_iter().collect();
+    assert_eq!(flags.get(&false), Some(&-1));
+    assert_eq!(flags.get(&true), Some(&7));
+}
+
+#[test]
+fn loam_map_diff_computes_minimal_recursive_deltas_across_key_types() {
+    let old = dyn_map([
+        (MapKey::from("keep"), Value::from("same")),
+        (MapKey::from(1_i64), Value::from(10_i64)),
+        (MapKey::from(2_i64), Value::from(1_i64)),
+        (
+            MapKey::from("nested"),
+            Value::from(dyn_map([
+                (MapKey::from(true), Value::from("stay")),
+                (MapKey::from(10_i64), Value::from("v1")),
+                (MapKey::from(b"gone".as_slice()), Value::from(99_i64)),
+            ])),
+        ),
+        (
+            MapKey::from("unchanged_sub"),
+            Value::from(dyn_map([(MapKey::from("a"), Value::from(1_i64))])),
+        ),
+    ]);
 
     // Identical maps produce no delta.
     assert_eq!(LoamMap::diff(&old, &old), None);
 
     let mut new = old.clone();
-    new.remove("drop_me");
-    new.insert_value("change_me", 2_i64);
-    new.insert_value("added", "hello");
-    new.set_path(&["nested", "edit"], "v2").unwrap();
-    new.remove_path(&["nested", "gone"]);
-    new.set_path(&["nested", "added_child"], 3.5_f64).unwrap();
+    new.remove(&MapKey::Integer(1));
+    new.insert(MapKey::Integer(2), Value::from(2_i64));
+    new.insert(MapKey::from(b"added".as_slice()), Value::from("hello"));
+    if let Some(Value::Map(nested)) = new.get_mut(&MapKey::from("nested")) {
+        nested.insert(MapKey::Integer(10), Value::from("v2"));
+        nested.remove(&MapKey::Bytes(b"gone".to_vec()));
+        nested.insert(MapKey::from("added_child"), Value::from(3.5_f64));
+    }
 
     let delta = LoamMap::diff(&old, &new).expect("expected minimal delta");
-    assert!(!delta.ops.contains_key("keep"));
-    assert!(!delta.ops.contains_key("unchanged_sub"));
-    assert_eq!(delta.ops.get("drop_me"), Some(&MapOp::Remove));
+    assert!(!delta.ops.contains_key(&MapKey::from("keep")));
+    assert!(!delta.ops.contains_key(&MapKey::from("unchanged_sub")));
+    assert_eq!(delta.ops.get(&MapKey::Integer(1)), Some(&MapOp::Remove));
     assert_eq!(
-        delta.ops.get("change_me"),
+        delta.ops.get(&MapKey::Integer(2)),
         Some(&MapOp::Set(Value::Integer(2)))
     );
     assert_eq!(
-        delta.ops.get("added"),
+        delta.ops.get(&MapKey::Bytes(b"added".to_vec())),
         Some(&MapOp::Set(Value::Text("hello".to_string())))
     );
 
-    let Some(MapOp::Patch(nested_delta)) = delta.ops.get("nested") else {
+    let Some(MapOp::Patch(nested_delta)) = delta.ops.get(&MapKey::from("nested")) else {
         panic!(
             "expected recursive Patch for nested map, got {:?}",
-            delta.ops.get("nested")
+            delta.ops.get(&MapKey::from("nested"))
         );
     };
-    assert!(!nested_delta.ops.contains_key("stay"));
+    assert!(!nested_delta.ops.contains_key(&MapKey::Bool(true)));
     assert_eq!(
-        nested_delta.ops.get("edit"),
+        nested_delta.ops.get(&MapKey::Integer(10)),
         Some(&MapOp::Set(Value::Text("v2".to_string())))
     );
-    assert_eq!(nested_delta.ops.get("gone"), Some(&MapOp::Remove));
     assert_eq!(
-        nested_delta.ops.get("added_child"),
+        nested_delta.ops.get(&MapKey::Bytes(b"gone".to_vec())),
+        Some(&MapOp::Remove)
+    );
+    assert_eq!(
+        nested_delta.ops.get(&MapKey::from("added_child")),
         Some(&MapOp::Set(Value::Real(3.5)))
     );
 }
 
 #[test]
-fn loam_map_json_round_trip_is_canonical_and_rejects_invalid_values() {
-    let mut map = LoamMap::new()
-        .set("z_null", Value::Null)
-        .set("a_bool", true)
-        .set("b_int", -42_i64)
-        .set("c_float", 2.0_f64)
-        .set("d_str", "line1\n\"quoted\"\\😀");
-    map.set_path(&["e_nested", "k"], 7_i64).unwrap();
-    map.insert_value("empty_nested", LoamMap::new());
+fn loam_map_binary_blob_round_trip_is_canonical_and_validates_types() {
+    let map = dyn_map([
+        (MapKey::from(false), Value::Null),
+        (
+            MapKey::from(-42_i64),
+            Value::from(vec![0x00_u8, 0x7f, 0xff]),
+        ),
+        (MapKey::from("float_neg_zero"), Value::from(-0.0_f64)),
+        (MapKey::from("float_nan"), Value::from(f64::NAN)),
+        (
+            MapKey::from(b"\x01\x02".as_slice()),
+            Value::from(dyn_map([(MapKey::from(7_i64), Value::from("nested"))])),
+        ),
+        (MapKey::from("empty_nested"), Value::Map(LoamMap::new())),
+    ]);
 
-    let json = map.to_json().expect("serialize json");
-    // Keys are deterministic (BTreeMap order) and integer-valued float preserves `.0`.
+    let bytes = map.to_bytes().expect("encode binary blob");
+    let decoded = <LoamMap>::from_bytes(&bytes).expect("decode binary blob");
+    assert_eq!(decoded, map);
+
+    // Canonicalization: `-0.0` and `+0.0` encode to byte-identical blobs.
+    let pos_zero = LoamMap::from([("z".to_string(), 0.0_f64)])
+        .to_bytes()
+        .unwrap();
+    let neg_zero = LoamMap::from([("z".to_string(), -0.0_f64)])
+        .to_bytes()
+        .unwrap();
+    assert_eq!(pos_zero, neg_zero);
+
+    // Typed round-trip and type-mismatch rejection.
+    let typed: LoamMap<i64, Vec<u8>> = [(1, vec![1, 2]), (2, vec![3])].into_iter().collect();
+    let typed_bytes = typed.to_bytes().expect("encode typed blob");
     assert_eq!(
-        json,
-        r#"{"a_bool":true,"b_int":-42,"c_float":2.0,"d_str":"line1\n\"quoted\"\\😀","e_nested":{"k":7},"empty_nested":{},"z_null":null}"#
+        LoamMap::<i64, Vec<u8>>::from_bytes(&typed_bytes).expect("decode typed blob"),
+        typed
     );
-
-    let parsed = LoamMap::from_json(&json).expect("parse json");
-    assert_eq!(parsed, map);
-    assert_eq!(parsed.get("c_float"), Some(&Value::Real(2.0)));
-    assert_eq!(parsed.get("b_int"), Some(&Value::Integer(-42)));
-
-    // Rejects Bytes and non-finite f64 on JSON projection.
-    let with_bytes = LoamMap::new().set("raw", vec![1_u8, 2, 3]);
     assert!(matches!(
-        with_bytes.to_json(),
+        LoamMap::<String, Vec<u8>>::from_bytes(&typed_bytes),
         Err(CoreError::InvalidEncoding(_))
     ));
-    let with_nan = LoamMap::new().set("bad", f64::NAN);
     assert!(matches!(
-        with_nan.to_json(),
-        Err(CoreError::InvalidEncoding(_))
-    ));
-    let with_inf = LoamMap::new().set("bad", f64::INFINITY);
-    assert!(matches!(
-        with_inf.to_json(),
+        LoamMap::<i64, String>::from_bytes(&typed_bytes),
         Err(CoreError::InvalidEncoding(_))
     ));
 
-    // Rejects non-object JSON, malformed JSON, non-ASCII \u escapes (no panic), and signed \u+001.
-    assert!(LoamMap::from_json("[1,2,3]").is_err());
-    assert!(LoamMap::from_json(r#"{"a":1} trailing"#).is_err());
-    assert!(LoamMap::from_json(r#"{"a":}"#).is_err());
-    assert!(LoamMap::from_json("{\"a\":\"\\uéé\"}").is_err());
-    assert!(LoamMap::from_json(r#"{"a":"\u+001"}"#).is_err());
+    // Rejects wrong version, truncated blob, and trailing bytes.
+    assert!(<LoamMap>::from_bytes(&[]).is_err());
+    assert!(<LoamMap>::from_bytes(&[99, 0, 0, 0, 0]).is_err());
+    let mut with_trailing = bytes;
+    with_trailing.push(0x00);
+    assert!(<LoamMap>::from_bytes(&with_trailing).is_err());
 }
 
 #[test]
 fn value_map_and_doc_op_patch_binary_codec_and_event_block_cid_round_trip() {
-    assert_eq!(FieldType::Map.sql_type_name(), "TEXT");
+    assert_eq!(FieldType::Map.sql_type_name(), "BLOB");
 
-    let mut nested = LoamMap::new().set("x", 1_i64);
-    nested.set_path(&["deep", "flag"], true).unwrap();
-    let val = Value::Map(nested.clone());
+    let nested = dyn_map([
+        (MapKey::from(1_i64), Value::from(vec![10_u8, 20])),
+        (
+            MapKey::from("deep"),
+            Value::from(dyn_map([(MapKey::from(true), Value::from("ok"))])),
+        ),
+    ]);
+    let val = Value::Map(nested);
 
     let mut val_buf = Vec::new();
     encode_value(&mut val_buf, &val).expect("encode Value::Map");
@@ -174,20 +220,14 @@ fn value_map_and_doc_op_patch_binary_codec_and_event_block_cid_round_trip() {
     assert!(reader.is_empty());
     assert_eq!(decoded_val, val);
 
-    let mut inner_delta = MapDelta::new();
-    inner_delta.ops.insert("flag".to_string(), MapOp::Remove);
-    inner_delta.ops.insert(
-        "label".to_string(),
-        MapOp::Set(Value::Text("ok".to_string())),
-    );
+    let inner_delta = MapDelta::new()
+        .remove(true)
+        .set(b"raw_k".as_slice(), vec![0xab_u8]);
 
-    let mut root_delta = MapDelta::new().with_ensure_map(true);
-    root_delta
-        .ops
-        .insert("deep".to_string(), MapOp::Patch(inner_delta));
-    root_delta
-        .ops
-        .insert("count".to_string(), MapOp::Set(Value::Integer(5)));
+    let root_delta = MapDelta::new()
+        .with_ensure_map(true)
+        .patch("deep", inner_delta)
+        .set(99_i64, 5_i64);
 
     let mutations = BTreeMap::from([(
         Id::raw("profiles", "p1"),

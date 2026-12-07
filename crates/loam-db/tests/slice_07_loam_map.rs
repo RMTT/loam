@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use loam_core::{
-    CoreError, FieldType, Fields, Hlc, Id, LoamMap, LwwStamp, ManualClock, MapDelta, NodeId, Value,
+    CoreError, FieldType, Fields, Hlc, Id, LoamMap, LwwStamp, ManualClock, MapDelta, MapKey,
+    NodeId, Value,
 };
 use loam_db::doc_state::DocState;
 use loam_db::{CollectionSchema, DocStamps, FieldDef, LoamConfig, LoamDb, PeerId};
@@ -12,6 +13,17 @@ fn schema_with_maps() -> CollectionSchema {
         .field(FieldDef::new("name", FieldType::Text, false))
         .field(FieldDef::new("prefs", FieldType::Map, false))
         .field(FieldDef::new("extra_cfg", FieldType::Map, true))
+}
+
+fn dyn_map<const N: usize>(entries: [(MapKey, Value); N]) -> LoamMap {
+    LoamMap::from(entries)
+}
+
+fn nested_map(map: &LoamMap, key: impl Into<MapKey>) -> &LoamMap {
+    match map.get(&key.into()) {
+        Some(Value::Map(child)) => child,
+        other => panic!("expected nested Value::Map, got {other:?}"),
+    }
 }
 
 fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
@@ -61,8 +73,13 @@ fn concurrent_disjoint_nested_map_edits_survive_across_all_permutations() {
     let node_a = NodeId([1u8; 32]);
     let node_b = NodeId([2u8; 32]);
 
-    let mut base_prefs = LoamMap::new().set("theme", "light");
-    base_prefs.set_path(&["ui", "sidebar"], true).unwrap();
+    let base_prefs = dyn_map([
+        (MapKey::from("theme"), Value::from("light")),
+        (
+            MapKey::from("ui"),
+            Value::from(dyn_map([(MapKey::from(1_i64), Value::from(true))])),
+        ),
+    ]);
 
     let ops = vec![
         TestOp::Upsert(
@@ -73,34 +90,38 @@ fn concurrent_disjoint_nested_map_edits_survive_across_all_permutations() {
             LwwStamp::new(Hlc::new(100, 0), node_a),
             true,
         ),
-        // Peer A edits `prefs.theme` and `prefs.ui.font_size`
+        // Peer A edits `prefs["theme"]` and `prefs["ui"][2]`
         TestOp::MapDelta(
             "prefs".to_string(),
             MapDelta::new()
                 .set("theme", "dark")
-                .patch("ui", MapDelta::new().set("font_size", 14_i64)),
+                .patch("ui", MapDelta::new().set(2_i64, 14_i64)),
             LwwStamp::new(Hlc::new(200, 0), node_a),
             false,
         ),
-        // Peer B concurrently edits `prefs.lang` and `prefs.ui.density`
+        // Peer B concurrently edits `prefs[b"lang"]` and `prefs["ui"][3]`
         TestOp::MapDelta(
             "prefs".to_string(),
             MapDelta::new()
-                .set("lang", "en")
-                .patch("ui", MapDelta::new().set("density", "compact")),
+                .set(b"lang".as_slice(), "en")
+                .patch("ui", MapDelta::new().set(3_i64, "compact")),
             LwwStamp::new(Hlc::new(200, 0), node_b),
             false,
         ),
     ];
 
-    let mut expected_prefs = LoamMap::new().set("theme", "dark").set("lang", "en");
-    expected_prefs.set_path(&["ui", "sidebar"], true).unwrap();
-    expected_prefs
-        .set_path(&["ui", "font_size"], 14_i64)
-        .unwrap();
-    expected_prefs
-        .set_path(&["ui", "density"], "compact")
-        .unwrap();
+    let expected_prefs = dyn_map([
+        (MapKey::from("theme"), Value::from("dark")),
+        (MapKey::from(b"lang".as_slice()), Value::from("en")),
+        (
+            MapKey::from("ui"),
+            Value::from(dyn_map([
+                (MapKey::from(1_i64), Value::from(true)),
+                (MapKey::from(2_i64), Value::from(14_i64)),
+                (MapKey::from(3_i64), Value::from("compact")),
+            ])),
+        ),
+    ]);
 
     for perm in permutations(&ops) {
         let state = apply_sequence(&perm);
@@ -122,9 +143,13 @@ fn per_key_delete_reinsert_and_nested_tombstone_converge_across_permutations() {
     let node_a = NodeId([1u8; 32]);
     let node_b = NodeId([2u8; 32]);
 
-    let mut initial = LoamMap::new();
-    initial.set_path(&["group", "old_key"], "v1").unwrap();
-    initial.set_path(&["group", "stale_key"], "s1").unwrap();
+    let initial = dyn_map([(
+        MapKey::from("group"),
+        Value::from(dyn_map([
+            (MapKey::from("old_key"), Value::from("v1")),
+            (MapKey::from("stale_key"), Value::from("s1")),
+        ])),
+    )]);
 
     let ops = vec![
         TestOp::Upsert(
@@ -149,7 +174,7 @@ fn per_key_delete_reinsert_and_nested_tombstone_converge_across_permutations() {
             LwwStamp::new(Hlc::new(200, 0), node_a),
             false,
         ),
-        // Newer write into `group.revived` at t=250 revives `group` with ONLY `revived`
+        // Newer write into `group["revived"]` at t=250 revives `group` with ONLY `revived`
         TestOp::MapDelta(
             "prefs".to_string(),
             MapDelta::new().patch("group", MapDelta::new().set("revived", "yes")),
@@ -158,10 +183,10 @@ fn per_key_delete_reinsert_and_nested_tombstone_converge_across_permutations() {
         ),
     ];
 
-    let mut expected_prefs = LoamMap::new();
-    expected_prefs
-        .set_path(&["group", "revived"], "yes")
-        .unwrap();
+    let expected_prefs = dyn_map([(
+        MapKey::from("group"),
+        Value::from(dyn_map([(MapKey::from("revived"), Value::from("yes"))])),
+    )]);
 
     for perm in permutations(&ops) {
         let state = apply_sequence(&perm);
@@ -200,7 +225,7 @@ fn per_key_delete_reinsert_and_nested_tombstone_converge_across_permutations() {
         let Value::Map(resolved) = state.resolved_field("prefs").unwrap() else {
             panic!("expected Value::Map");
         };
-        assert_eq!(resolved.get("group"), None);
+        assert_eq!(resolved.get(&MapKey::from("group")), None);
     }
 
     // Document-level DeleteDoc at t=180 + concurrent newer nested map edit at t=220 revives doc identically.
@@ -210,7 +235,7 @@ fn per_key_delete_reinsert_and_nested_tombstone_converge_across_permutations() {
                 ("name".to_string(), Value::Text("Ada".to_string())),
                 (
                     "prefs".to_string(),
-                    Value::Map(LoamMap::new().set("a", 1_i64)),
+                    Value::Map(dyn_map([(MapKey::from("a"), Value::from(1_i64))])),
                 ),
             ]),
             LwwStamp::new(Hlc::new(100, 0), node_a),
@@ -229,7 +254,10 @@ fn per_key_delete_reinsert_and_nested_tombstone_converge_across_permutations() {
         assert!(state.evaluate(&schema).is_live);
         assert_eq!(
             state.resolved_field("prefs"),
-            Some(Value::Map(LoamMap::new().set("a", 1_i64).set("b", 2_i64)))
+            Some(Value::Map(dyn_map([
+                (MapKey::from("a"), Value::from(1_i64)),
+                (MapKey::from("b"), Value::from(2_i64)),
+            ])))
         );
     }
 }
@@ -240,7 +268,7 @@ fn scalar_vs_nested_map_and_null_vs_map_conflicts_converge_identically() {
     let node_a = NodeId([1u8; 32]);
     let node_b = NodeId([2u8; 32]);
 
-    // Case 1: `prefs.mode` is set to scalar at t=200, stale nested child at t=150, newer nested child at t=250.
+    // Case 1: `prefs["mode"]` is set to scalar at t=200, stale nested child at t=150, newer nested child at t=250.
     let ops_nested_wins = vec![
         TestOp::Upsert(
             BTreeMap::from([("name".to_string(), Value::Text("Ada".to_string()))]),
@@ -267,10 +295,10 @@ fn scalar_vs_nested_map_and_null_vs_map_conflicts_converge_identically() {
         ),
     ];
 
-    let mut expected_nested_wins = LoamMap::new();
-    expected_nested_wins
-        .set_path(&["mode", "advanced"], true)
-        .unwrap();
+    let expected_nested_wins = dyn_map([(
+        MapKey::from("mode"),
+        Value::from(dyn_map([(MapKey::from("advanced"), Value::from(true))])),
+    )]);
     for perm in permutations(&ops_nested_wins) {
         let state = apply_sequence(&perm);
         assert_eq!(
@@ -326,7 +354,10 @@ fn scalar_vs_nested_map_and_null_vs_map_conflicts_converge_identically() {
         assert!(state.evaluate(&schema).is_live);
         assert_eq!(
             state.resolved_field("extra_cfg"),
-            Some(Value::Map(LoamMap::new().set("k", "fresh")))
+            Some(Value::Map(dyn_map([(
+                MapKey::from("k"),
+                Value::from("fresh")
+            )])))
         );
     }
 }
@@ -338,8 +369,14 @@ fn doc_state_and_inline_meta_round_trip_nested_map_stamps_and_tombstones() {
     let node_b = NodeId([2u8; 32]);
 
     let mut state = DocState::default();
-    let mut initial = LoamMap::new().set("keep", 1_i64).set("drop", 2_i64);
-    initial.set_path(&["nested", "a"], "old").unwrap();
+    let initial = dyn_map([
+        (MapKey::from(1_i64), Value::from(1_i64)),
+        (MapKey::from(b"drop".as_slice()), Value::from(2_i64)),
+        (
+            MapKey::from("nested"),
+            Value::from(dyn_map([(MapKey::from(true), Value::from("old"))])),
+        ),
+    ]);
     state.apply_upsert(
         &BTreeMap::from([
             ("name".to_string(), Value::Text("Ada".to_string())),
@@ -351,13 +388,13 @@ fn doc_state_and_inline_meta_round_trip_nested_map_stamps_and_tombstones() {
     state.apply_map_delta(
         "prefs",
         &MapDelta::new()
-            .remove("drop")
-            .patch("nested", MapDelta::new().set("a", "new")),
+            .remove(b"drop".as_slice())
+            .patch("nested", MapDelta::new().set(true, "new")),
         LwwStamp::new(Hlc::new(200, 0), node_b),
         false,
     );
 
-    // 1. DocState binary round-trip preserves full nested map state & tombstones.
+    // 1. DocState binary round-trip preserves full nested map state & tombstones across key types.
     let bytes = state.to_bytes().expect("encode DocState");
     let decoded_state = DocState::from_bytes(&bytes).expect("decode DocState");
     assert_eq!(decoded_state, state);
@@ -390,8 +427,8 @@ fn doc_state_and_inline_meta_round_trip_nested_map_stamps_and_tombstones() {
     .expect("decode InlineMetaRow");
     assert_eq!(decoded_stamps, stamps);
 
-    // 3. Rehydrating DocState from live JSON values + decoded DocStamps preserves tombstones
-    //    so a stale write to the removed key `drop` at t=150 is still rejected.
+    // 3. Rehydrating DocState from live BLOB values + decoded DocStamps preserves tombstones
+    //    so a stale write to the removed binary key `b"drop"` at t=150 is still rejected.
     let mut live_values = BTreeMap::new();
     live_values.insert("name".to_string(), Value::Text("Ada".to_string()));
     live_values.insert("prefs".to_string(), state.resolved_field("prefs").unwrap());
@@ -399,7 +436,7 @@ fn doc_state_and_inline_meta_round_trip_nested_map_stamps_and_tombstones() {
     let mut rehydrated = DocState::from_live_stamps_and_values(&decoded_stamps, &live_values);
     rehydrated.apply_map_delta(
         "prefs",
-        &MapDelta::new().set("drop", 999_i64),
+        &MapDelta::new().set(b"drop".as_slice(), 999_i64),
         LwwStamp::new(Hlc::new(150, 0), node_a),
         false,
     );
@@ -407,19 +444,19 @@ fn doc_state_and_inline_meta_round_trip_nested_map_stamps_and_tombstones() {
         panic!("expected Value::Map");
     };
     assert_eq!(
-        resolved.get("drop"),
+        resolved.get(&MapKey::Bytes(b"drop".to_vec())),
         None,
         "stale write must not beat tombstone at t=200"
     );
-    assert_eq!(resolved.get("keep"), Some(&Value::Integer(1)));
+    assert_eq!(resolved.get(&MapKey::Integer(1)), Some(&Value::Integer(1)));
     assert_eq!(
-        resolved.get_path(&["nested", "a"]),
+        nested_map(&resolved, "nested").get(&MapKey::Bool(true)),
         Some(&Value::Text("new".to_string()))
     );
 }
 
 #[test]
-fn schema_round_trip_supports_field_type_map() {
+fn schema_round_trip_supports_field_type_map_as_blob() {
     let schema = schema_with_maps();
     schema.validate().expect("validate map schema");
     let bytes = schema.to_bytes().expect("encode schema");
@@ -428,13 +465,13 @@ fn schema_round_trip_supports_field_type_map() {
 
     let ddl = schema.ddl_statements();
     assert!(
-        ddl[0].contains("\"prefs\" TEXT NOT NULL"),
-        "expected NOT NULL TEXT column for LoamMap, got: {}",
+        ddl[0].contains("\"prefs\" BLOB NOT NULL"),
+        "expected NOT NULL BLOB column for LoamMap, got: {}",
         ddl[0]
     );
     assert!(
-        ddl[0].contains("\"extra_cfg\" TEXT"),
-        "expected nullable TEXT column for Option<LoamMap>, got: {}",
+        ddl[0].contains("\"extra_cfg\" BLOB"),
+        "expected nullable BLOB column for Option<LoamMap>, got: {}",
         ddl[0]
     );
 }
@@ -450,9 +487,17 @@ fn live_row_map_delta_preserves_original_stamps_on_untouched_sibling_and_nested_
     let schema = schema_with_maps();
     db.register_collection(&schema).expect("register");
 
-    let mut initial = LoamMap::new().set("keep", 1_i64).set("edit", 1_i64);
-    initial.set_path(&["sub", "stay"], "a").unwrap();
-    initial.set_path(&["sub", "change"], "b").unwrap();
+    let initial = dyn_map([
+        (MapKey::from("keep"), Value::from(1_i64)),
+        (MapKey::from("edit"), Value::from(1_i64)),
+        (
+            MapKey::from("sub"),
+            Value::from(dyn_map([
+                (MapKey::from("stay"), Value::from("a")),
+                (MapKey::from("change"), Value::from("b")),
+            ])),
+        ),
+    ]);
 
     let id = Id::raw("profiles", "p1");
     db.put(
@@ -463,15 +508,17 @@ fn live_row_map_delta_preserves_original_stamps_on_untouched_sibling_and_nested_
     )
     .expect("put at t=100");
 
-    // Partial update at t=200 touching ONLY `edit` and `sub.change` (leaving `keep` and `sub.stay` untouched).
+    // Partial update at t=200 touching ONLY `edit` and `sub["change"]` (leaving `keep` and `sub["stay"]` untouched).
     clock.set_ms(200);
     let mut modified = initial;
-    modified.insert_value("edit", 2_i64);
-    modified.set_path(&["sub", "change"], "c").unwrap();
+    modified.insert(MapKey::from("edit"), Value::from(2_i64));
+    if let Some(Value::Map(sub)) = modified.get_mut(&MapKey::from("sub")) {
+        sub.insert(MapKey::from("change"), Value::from("c"));
+    }
     db.patch(&id, Fields::new().set("prefs", modified))
         .expect("patch at t=200");
 
-    // Delete at t=300 so `seal_local_mutations` rehydrates live InlineMetaRow + JSON into `_loam_dormant_state`.
+    // Delete at t=300 so `seal_local_mutations` rehydrates live InlineMetaRow + BLOB into `_loam_dormant_state`.
     clock.set_ms(300);
     assert!(db.delete(&id).expect("delete at t=300"));
 
@@ -485,7 +532,7 @@ fn live_row_map_delta_preserves_original_stamps_on_untouched_sibling_and_nested_
         .expect("dormant row");
     let mut dormant = DocState::from_bytes(&blob).expect("decode dormant");
 
-    // Concurrent remote edit at t=150 targeting untouched `keep` and `sub.stay` MUST beat t=100!
+    // Concurrent remote edit at t=150 targeting untouched `keep` and `sub["stay"]` MUST beat t=100!
     let remote_stamp = LwwStamp::new(Hlc::new(150, 0), node_b);
     dormant.apply_map_delta(
         "prefs",
@@ -507,22 +554,22 @@ fn live_row_map_delta_preserves_original_stamps_on_untouched_sibling_and_nested_
         panic!("expected Value::Map");
     };
     assert_eq!(
-        resolved.get("keep"),
+        resolved.get(&MapKey::from("keep")),
         Some(&Value::Integer(99)),
         "untouched top-level sibling must keep original t=100 stamp so t=150 wins"
     );
     assert_eq!(
-        resolved.get_path(&["sub", "stay"]),
+        nested_map(&resolved, "sub").get(&MapKey::from("stay")),
         Some(&Value::Text("remote_150".to_string())),
         "untouched nested sibling must keep original t=100 stamp so t=150 wins"
     );
     assert_eq!(
-        resolved.get("edit"),
+        resolved.get(&MapKey::from("edit")),
         Some(&Value::Integer(2)),
         "edited key at t=200 must reject stale t=150"
     );
     assert_eq!(
-        resolved.get_path(&["sub", "change"]),
+        nested_map(&resolved, "sub").get(&MapKey::from("change")),
         Some(&Value::Text("c".to_string()))
     );
 }
@@ -550,7 +597,7 @@ fn shadowed_scalar_patch_created_submap_and_empty_map_match_across_rehydration_a
 
     // 1. Scalar `"simple"` at t=100 shadowed by `Patch("k", Set("a", true))` at t=200, then
     //    `Patch("k", Remove("a"))` at t=300 -> must resolve to `{"k": {}}` in direct DocState,
-    //    across all 6 permutations, AND after live-row InlineMetaRow rehydration.
+    //    across all 24 permutations, AND after live-row InlineMetaRow rehydration.
     let shadowed_ops = vec![
         TestOp::Upsert(
             BTreeMap::from([("name".to_string(), Value::Text("Ada".to_string()))]),
@@ -577,7 +624,7 @@ fn shadowed_scalar_patch_created_submap_and_empty_map_match_across_rehydration_a
         ),
     ];
 
-    let expected_empty_k = LoamMap::new().set("k", LoamMap::new());
+    let expected_empty_k = dyn_map([(MapKey::from("k"), Value::Map(LoamMap::new()))]);
     for perm in permutations(&shadowed_ops) {
         let state = apply_sequence(&perm);
         assert_eq!(
@@ -586,7 +633,7 @@ fn shadowed_scalar_patch_created_submap_and_empty_map_match_across_rehydration_a
         );
     }
 
-    // Rehydrate mid-flight (after t=200) via InlineMetaRow and then apply Remove("k.a") at t=300.
+    // Rehydrate mid-flight (after t=200) via InlineMetaRow and then apply Remove("k" -> "a") at t=300.
     let mut before_remove = apply_sequence(&shadowed_ops[..3]);
     let stamps = before_remove.to_live_stamps(&schema);
     let peers = [node_a, node_b];
@@ -616,7 +663,7 @@ fn shadowed_scalar_patch_created_submap_and_empty_map_match_across_rehydration_a
             .nested
             .as_ref()
             .unwrap()
-            .entries["k"]
+            .entries[&MapKey::from("k")]
             .nested
             .as_ref()
             .unwrap()
@@ -664,7 +711,7 @@ fn shadowed_scalar_patch_created_submap_and_empty_map_match_across_rehydration_a
             false,
         ),
     ];
-    let expected_empty_g = LoamMap::new().set("g", LoamMap::new());
+    let expected_empty_g = dyn_map([(MapKey::from("g"), Value::Map(LoamMap::new()))]);
     for perm in permutations(&revived_empty_ops) {
         let state = apply_sequence(&perm);
         assert_eq!(
@@ -688,17 +735,25 @@ fn live_row_nested_scalar_to_map_preserves_scalar_cutoff_without_false_cutoff_on
     let id = Id::raw("profiles", "p1");
     db.put(
         &id,
-        &Fields::new()
-            .set("name", "Ada")
-            .set("prefs", LoamMap::new().set("ui", "simple")),
+        &Fields::new().set("name", "Ada").set(
+            "prefs",
+            dyn_map([(MapKey::from("ui"), Value::from("simple"))]),
+        ),
     )
     .expect("put at t=100");
 
     // At t=200, replace scalar `ui` with a nested map AND add a brand-new nested map `fresh_sub`.
     clock.set_ms(200);
-    let mut next_prefs = LoamMap::new();
-    next_prefs.set_path(&["ui", "theme"], "dark").unwrap();
-    next_prefs.set_path(&["fresh_sub", "k"], 1_i64).unwrap();
+    let next_prefs = dyn_map([
+        (
+            MapKey::from("ui"),
+            Value::from(dyn_map([(MapKey::from("theme"), Value::from("dark"))])),
+        ),
+        (
+            MapKey::from("fresh_sub"),
+            Value::from(dyn_map([(MapKey::from("k"), Value::from(1_i64))])),
+        ),
+    ]);
     db.patch(&id, Fields::new().set("prefs", next_prefs))
         .expect("patch at t=200");
 
@@ -739,12 +794,12 @@ fn live_row_nested_scalar_to_map_preserves_scalar_cutoff_without_false_cutoff_on
         panic!("expected Value::Map");
     };
     assert_eq!(
-        resolved.get_path(&["ui", "stale"]),
+        nested_map(&resolved, "ui").get(&MapKey::from("stale")),
         None,
         "scalar at t=100 must suppress stale nested write at t=50"
     );
     assert_eq!(
-        resolved.get_path(&["fresh_sub", "early_ok"]),
+        nested_map(&resolved, "fresh_sub").get(&MapKey::from("early_ok")),
         Some(&Value::Integer(2)),
         "brand-new submap key must not invent a false scalar cutoff"
     );
@@ -766,8 +821,11 @@ fn dormant_revival_to_empty_map_preserves_revival_stamp_against_older_null() {
         &id,
         &Fields::new()
             .set("name", "Ada")
-            .set("prefs", LoamMap::new())
-            .set("extra_cfg", LoamMap::new().set("a", 1_i64)),
+            .set("prefs", Value::Map(LoamMap::new()))
+            .set(
+                "extra_cfg",
+                dyn_map([(MapKey::from("a"), Value::from(1_i64))]),
+            ),
     )
     .expect("put at t=100");
 
@@ -780,8 +838,8 @@ fn dormant_revival_to_empty_map_preserves_revival_stamp_against_older_null() {
         &id,
         &Fields::new()
             .set("name", "Ada")
-            .set("prefs", LoamMap::new())
-            .set("extra_cfg", LoamMap::new()),
+            .set("prefs", Value::Map(LoamMap::new()))
+            .set("extra_cfg", Value::Map(LoamMap::new())),
     )
     .expect("revive with empty map at t=300");
 
@@ -805,7 +863,7 @@ fn dormant_revival_to_empty_map_preserves_revival_stamp_against_older_null() {
                 ("prefs".to_string(), Value::Map(LoamMap::new())),
                 (
                     "extra_cfg".to_string(),
-                    Value::Map(LoamMap::new().set("a", 1_i64)),
+                    Value::Map(dyn_map([(MapKey::from("a"), Value::from(1_i64))])),
                 ),
             ]),
             LwwStamp::new(Hlc::new(100, 0), node_a),
