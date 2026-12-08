@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::clock::{Hlc, NodeId};
 use crate::codec::{decode_mutations, decode_parents, encode_mutations, encode_parents};
 use crate::error::CoreError;
-use crate::map::{LoamKey, LoamMap, LoamValue, MapDelta};
+use crate::map::{LoamMap, LoamMapKey, LoamValue, MapDelta};
 
 /// 32-byte SHA-256 content identifier for an [`EventBlock`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -192,7 +192,7 @@ impl From<&[u8]> for Value {
     }
 }
 
-impl<K: LoamKey, V: LoamValue> From<LoamMap<K, V>> for Value {
+impl<K: LoamMapKey, V: LoamValue> From<LoamMap<K, V>> for Value {
     fn from(v: LoamMap<K, V>) -> Self {
         Self::Map(v.to_untyped())
     }
@@ -308,7 +308,7 @@ impl<K: Into<String>, V: Into<Value>> FromIterator<(K, V)> for Fields {
 /// Static **Collection** name metadata implemented automatically by `#[collection]`.
 ///
 /// Serves as the supertrait of `loam_db::Document` and enables typed [`Id<T>`] values to
-/// round-trip as [`crate::LoamKey`] and [`crate::LoamValue`] inside typed
+/// round-trip as [`crate::LoamMapKey`] and [`crate::LoamValue`] inside typed
 /// [`crate::LoamMap<K, V>`] fields without depending on `loam-db`.
 pub trait CollectionName {
     /// Returns the static SQLite **Present Table** / **Collection** name for this document type.

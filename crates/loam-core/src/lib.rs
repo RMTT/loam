@@ -15,7 +15,7 @@ pub mod mst;
 
 pub use clock::{Clock, Hlc, LwwStamp, ManualClock, NodeId, SystemClock};
 pub use error::CoreError;
-pub use map::{LoamKey, LoamMap, LoamValue, MAX_MAP_DEPTH, MapDelta, MapKey, MapOp};
+pub use map::{LoamMap, LoamMapKey, LoamValue, MAX_MAP_DEPTH, MapDelta, MapKey, MapOp};
 pub use model::{Cid, CollectionName, DocOp, EventBlock, FieldType, Fields, Id, Value};
 pub use mst::{
     EMPTY_ROOT_HASH, Mst, MstFlushDelta, MstKey, MstMeta, MstNode, MstNodeId, MstNodeRef,

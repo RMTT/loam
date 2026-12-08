@@ -108,7 +108,7 @@ impl<T: CollectionName> From<&Id<T>> for MapKey {
 }
 
 /// Trait for key types supported inside a typed [`LoamMap<K, V>`].
-pub trait LoamKey: Ord + Clone {
+pub trait LoamMapKey: Ord + Clone {
     /// Converts this typed key into a canonical [`MapKey`].
     fn to_map_key(&self) -> MapKey;
 
@@ -121,10 +121,10 @@ pub trait LoamKey: Ord + Clone {
     fn from_map_key(key: MapKey) -> Result<Self, CoreError>;
 }
 
-macro_rules! impl_direct_loam_key {
+macro_rules! impl_direct_loam_map_key {
     ($($ty:ty => $variant:ident),+ $(,)?) => {
         $(
-            impl LoamKey for $ty {
+            impl LoamMapKey for $ty {
                 fn to_map_key(&self) -> MapKey {
                     MapKey::from(self.clone())
                 }
@@ -143,10 +143,10 @@ macro_rules! impl_direct_loam_key {
     };
 }
 
-macro_rules! impl_narrow_int_loam_key {
+macro_rules! impl_narrow_int_loam_map_key {
     ($($ty:ty),+ $(,)?) => {
         $(
-            impl LoamKey for $ty {
+            impl LoamMapKey for $ty {
                 fn to_map_key(&self) -> MapKey {
                     MapKey::from(*self)
                 }
@@ -170,7 +170,7 @@ macro_rules! impl_narrow_int_loam_key {
     };
 }
 
-impl LoamKey for MapKey {
+impl LoamMapKey for MapKey {
     fn to_map_key(&self) -> MapKey {
         self.clone()
     }
@@ -180,15 +180,15 @@ impl LoamKey for MapKey {
     }
 }
 
-impl_direct_loam_key!(
+impl_direct_loam_map_key!(
     bool => Bool,
     i64 => Integer,
     String => Text,
     Vec<u8> => Bytes,
 );
-impl_narrow_int_loam_key!(i32, u32);
+impl_narrow_int_loam_map_key!(i32, u32);
 
-impl<T: CollectionName> LoamKey for Id<T> {
+impl<T: CollectionName> LoamMapKey for Id<T> {
     fn to_map_key(&self) -> MapKey {
         MapKey::from(self)
     }
@@ -341,7 +341,7 @@ impl<T: CollectionName> LoamValue for Option<Id<T>> {
     }
 }
 
-impl<K: LoamKey, V: LoamValue> LoamValue for LoamMap<K, V> {
+impl<K: LoamMapKey, V: LoamValue> LoamValue for LoamMap<K, V> {
     fn into_loam_value(self) -> Value {
         Value::from(self)
     }
@@ -356,7 +356,7 @@ impl<K: LoamKey, V: LoamValue> LoamValue for LoamMap<K, V> {
     }
 }
 
-impl<K: LoamKey, V: LoamValue> LoamValue for Option<LoamMap<K, V>> {
+impl<K: LoamMapKey, V: LoamValue> LoamValue for Option<LoamMap<K, V>> {
     fn into_loam_value(self) -> Value {
         opt_into_loam_value(self)
     }
@@ -419,7 +419,7 @@ impl<K, V> LoamMap<K, V> {
     }
 }
 
-impl<K: LoamKey, V: LoamValue> LoamMap<K, V> {
+impl<K: LoamMapKey, V: LoamValue> LoamMap<K, V> {
     /// Converts this map into an untyped canonical [`LoamMap`] (`LoamMap<MapKey, Value>`).
     #[must_use]
     pub fn to_untyped(&self) -> LoamMap {

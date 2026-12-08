@@ -1,7 +1,7 @@
 //! Embedded SQLite engine, CRDT **Document** runtime, and C preupdate hooks for Loam.
 
 pub use loam_core::{
-    CollectionName, FieldType, Fields, Id, LoamKey, LoamMap, LoamValue, MapDelta, MapKey, MapOp,
+    CollectionName, FieldType, Fields, Id, LoamMap, LoamMapKey, LoamValue, MapDelta, MapKey, MapOp,
     Value,
 };
 pub use rusqlite;
