@@ -22,8 +22,11 @@ pub const MST_KEY_LEN: usize = 42;
 /// Maximum number of non-pinned clean nodes kept in the [`Mst`] LRU cache.
 pub const MAX_LRU_NODES: usize = 512;
 
-/// Node-ID sentinel denoting an empty inter-key subtree in packed binary bytes and `_mst_meta`.
+/// Node-ID sentinel denoting an empty inter-key subtree in packed binary bytes and [`MstMeta`].
 pub const EMPTY_CHILD_ID: MstNodeId = 0;
+
+/// Binary encoding version for packed [`MstMeta`] blobs in `_loam_meta['mst_meta']`.
+const MST_META_BLOB_VERSION: u8 = 1;
 
 /// Canonical 32-byte SHA-256 root hash for an empty **MST**.
 pub const EMPTY_ROOT_HASH: [u8; 32] = [0u8; 32];
@@ -453,7 +456,23 @@ pub trait MstStore {
     fn load_node(&mut self, id: MstNodeId) -> Result<Option<MstNode>, CoreError>;
 }
 
-/// Persisted **MST** header metadata corresponding to `_mst_meta`.
+/// Persisted **MST** header metadata stored as a packed binary blob in `_loam_meta['mst_meta']`.
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::Hlc;
+/// use loam_core::mst::MstMeta;
+///
+/// let meta = MstMeta {
+///     root_id: 3,
+///     root_hash: [7u8; 32],
+///     entry_count: 12,
+///     max_hlc: Some(Hlc::new(1_700_000_000_000, 1)),
+///     next_id: 4,
+/// };
+/// assert_eq!(MstMeta::from_bytes(&meta.to_bytes()).unwrap(), meta);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MstMeta {
     /// Current root `_mst_nodes.id` (`0` when empty).
@@ -480,8 +499,72 @@ impl Default for MstMeta {
     }
 }
 
+impl MstMeta {
+    /// Serializes this [`MstMeta`] into a compact deterministic binary blob for
+    /// `_loam_meta['mst_meta']`:
+    /// `version: u8 | root_id: u64 | root_hash: [u8; 32] | entry_count: u64 | next_id: u64 | has_max_hlc: u8 [| max_hlc: [u8; 10]]`.
+    #[must_use]
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(if self.max_hlc.is_some() { 68 } else { 58 });
+        buf.push(MST_META_BLOB_VERSION);
+        put_u64(&mut buf, self.root_id);
+        buf.extend_from_slice(&self.root_hash);
+        put_u64(&mut buf, self.entry_count);
+        put_u64(&mut buf, self.next_id);
+        match self.max_hlc {
+            None => buf.push(0),
+            Some(hlc) => {
+                buf.push(1);
+                buf.extend_from_slice(&hlc.to_bytes());
+            }
+        }
+        buf
+    }
+
+    /// Deserializes an [`MstMeta`] from packed `_loam_meta['mst_meta']` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidEncoding`] if the version, tag, length, or trailing bytes are
+    /// invalid.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
+        let mut reader = BinaryReader::new(bytes);
+        let version = reader.read_u8()?;
+        if version != MST_META_BLOB_VERSION {
+            return Err(CoreError::InvalidEncoding(format!(
+                "unsupported mst_meta version {version}"
+            )));
+        }
+        let root_id = reader.read_u64()?;
+        let root_hash = reader.read_array::<32>()?;
+        let entry_count = reader.read_u64()?;
+        let next_id = reader.read_u64()?;
+        let max_hlc = match reader.read_u8()? {
+            0 => None,
+            1 => Some(Hlc::from_bytes(reader.read_array::<10>()?)),
+            other => {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "invalid mst_meta max_hlc tag {other}"
+                )));
+            }
+        };
+        if !reader.is_empty() {
+            return Err(CoreError::InvalidEncoding(
+                "trailing bytes in mst_meta blob".to_string(),
+            ));
+        }
+        Ok(Self {
+            root_id,
+            root_hash,
+            entry_count,
+            max_hlc,
+            next_id,
+        })
+    }
+}
+
 /// Dirty node delta emitted by [`Mst::flush_dirty`] or [`Mst::rebuild_sorted`] for atomic
-/// persistence into `_mst_nodes` and `_mst_meta`.
+/// persistence into `_mst_nodes` and `_loam_meta['mst_meta']`.
 #[derive(Debug, Clone, Default)]
 pub struct MstFlushDelta {
     /// Nodes to `INSERT OR REPLACE` into `_mst_nodes`.
@@ -490,7 +573,7 @@ pub struct MstFlushDelta {
     pub deleted_nodes: BTreeSet<MstNodeId>,
     /// Whether this delta replaces all existing `_mst_nodes` rows (from `rebuild_sorted`).
     pub full_replace: bool,
-    /// Updated **MST** header metadata for `_mst_meta`.
+    /// Updated **MST** header metadata for `_loam_meta['mst_meta']`.
     pub meta: MstMeta,
 }
 
@@ -727,12 +810,12 @@ impl Mst {
             if meta.entry_count != 0 || meta.root_hash != EMPTY_ROOT_HASH || meta.max_hlc.is_some()
             {
                 return Err(CoreError::InvalidEncoding(
-                    "empty _mst_meta root_id conflicts with non-empty metadata".to_string(),
+                    "empty mst_meta root_id conflicts with non-empty metadata".to_string(),
                 ));
             }
         } else if meta.entry_count == 0 {
             return Err(CoreError::InvalidEncoding(
-                "non-zero _mst_meta root_id conflicts with zero entry_count".to_string(),
+                "non-zero mst_meta root_id conflicts with zero entry_count".to_string(),
             ));
         }
 
@@ -744,7 +827,7 @@ impl Mst {
         let rightmost_hlc = mst.cache.refresh_right_spine(store, mst.root_ref())?;
         if rightmost_hlc != meta.max_hlc {
             return Err(CoreError::InvalidEncoding(
-                "rightmost MST key Hlc disagrees with _mst_meta.max_hlc".to_string(),
+                "rightmost MST key Hlc disagrees with mst_meta.max_hlc".to_string(),
             ));
         }
         Ok(mst)

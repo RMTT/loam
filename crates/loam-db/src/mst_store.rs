@@ -1,5 +1,5 @@
-//! Safe SQLite persistence for the **MST** backed by normal `_mst_nodes` and `_mst_meta`
-//! tables (zero `unsafe` FFI, zero virtual-table triggers).
+//! Safe SQLite persistence for the **MST** backed by `_mst_nodes` and `_loam_meta['mst_meta']`
+//! (zero `unsafe` FFI, zero virtual-table triggers).
 
 use loam_core::mst::{
     EMPTY_ROOT_HASH, Mst, MstFlushDelta, MstKey, MstMeta, MstNode, MstNodeId, MstRangeEntry,
@@ -9,6 +9,8 @@ use loam_core::{Cid, CoreError, Hlc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::LoamError;
+
+const MST_META_KEY: &str = "mst_meta";
 
 /// Read-only backing page loader for [`Mst`] backed by the SQLite `_mst_nodes` table.
 pub(crate) struct SqliteMstStore<'a> {
@@ -49,38 +51,34 @@ impl MstStore for SqliteMstStore<'_> {
     }
 }
 
-/// Initializes the normal `_mst_nodes` and `_mst_meta` SQLite tables (idempotent).
+/// Initializes `_mst_nodes` and ensures the packed `'mst_meta'` entry exists in `_loam_meta`
+/// (idempotent).
 pub(crate) fn init_mst_tables(conn: &Connection) -> Result<(), LoamError> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _mst_nodes (
+        "CREATE TABLE IF NOT EXISTS _loam_meta (
+            key TEXT PRIMARY KEY NOT NULL,
+            value BLOB NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS _mst_nodes (
             id INTEGER PRIMARY KEY,
             level INTEGER NOT NULL,
             hash BLOB NOT NULL,
             data BLOB NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS _mst_meta (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            root_id INTEGER NOT NULL,
-            root_hash BLOB NOT NULL,
-            entry_count INTEGER NOT NULL,
-            max_hlc BLOB,
-            next_id INTEGER NOT NULL
         );",
     )?;
     conn.execute(
-        "INSERT OR IGNORE INTO _mst_meta
-         (id, root_id, root_hash, entry_count, max_hlc, next_id)
-         VALUES (1, 0, ?1, 0, NULL, 1)",
-        params![EMPTY_ROOT_HASH.as_slice()],
+        "INSERT OR IGNORE INTO _loam_meta (key, value) VALUES (?1, ?2)",
+        params![MST_META_KEY, MstMeta::default().to_bytes()],
     )?;
     Ok(())
 }
 
-/// Verifies `_mst_meta` and `_mst_nodes` against `_loam_history_log` in a single pass on open.
+/// Verifies `_loam_meta['mst_meta']` and `_mst_nodes` against `_loam_history_log` in a single pass
+/// on open.
 ///
 /// If healthy, returns the rehydrated [`Mst`] with its right spine already pinned (zero
 /// rebuild). On any metadata mismatch or node corruption, atomically rebuilds `_mst_nodes` and
-/// `_mst_meta` in $O(n)$ sorted right-spine order.
+/// `_loam_meta['mst_meta']` in $O(n)$ sorted right-spine order.
 pub(crate) fn load_or_heal_mst(conn: &Connection) -> Result<Mst, LoamError> {
     if let Some(mst) = try_load_healthy_mst(conn)? {
         return Ok(mst);
@@ -88,16 +86,16 @@ pub(crate) fn load_or_heal_mst(conn: &Connection) -> Result<Mst, LoamError> {
     rebuild_mst_tx(conn)
 }
 
-/// Rehydrates [`Mst`] from `_mst_meta` and pins its right spine from `_mst_nodes`.
+/// Rehydrates [`Mst`] from `_loam_meta['mst_meta']` and pins its right spine from `_mst_nodes`.
 pub(crate) fn reload_mst(conn: &Connection) -> Result<Mst, LoamError> {
     let meta = load_meta_row(conn)?.unwrap_or_default();
     let mut store = SqliteMstStore::new(conn);
     Ok(Mst::from_persisted(&mut store, meta)?)
 }
 
-/// Atomically rebuilds `_mst_nodes` and `_mst_meta` in $O(n)$ time and $O(\log_{16} n)$ memory
-/// by streaming sorted keys from `_loam_history_log` and persisting each finalized node directly
-/// into `_mst_nodes` inside a `BEGIN IMMEDIATE ... COMMIT` transaction.
+/// Atomically rebuilds `_mst_nodes` and `_loam_meta['mst_meta']` in $O(n)$ time and
+/// $O(\log_{16} n)$ memory by streaming sorted keys from `_loam_history_log` and persisting each
+/// finalized node directly into `_mst_nodes` inside a `BEGIN IMMEDIATE ... COMMIT` transaction.
 pub(crate) fn rebuild_mst_tx(conn: &Connection) -> Result<Mst, LoamError> {
     crate::storage::with_immediate_tx(conn, |conn| {
         conn.execute("DELETE FROM _mst_nodes", [])?;
@@ -134,7 +132,7 @@ pub(crate) fn rebuild_mst_tx(conn: &Connection) -> Result<Mst, LoamError> {
 }
 
 /// Inserts a single 42-byte [`MstKey`] into `mst` and flushes dirty `_mst_nodes` pages and
-/// `_mst_meta` once inside the caller's active SQLite transaction.
+/// `_loam_meta['mst_meta']` once inside the caller's active SQLite transaction.
 pub(crate) fn insert_mst_key_in_tx(
     conn: &Connection,
     mst: &mut Mst,
@@ -144,7 +142,7 @@ pub(crate) fn insert_mst_key_in_tx(
 }
 
 /// Inserts a batch of 42-byte [`MstKey`]s into `mst` and flushes dirty `_mst_nodes` pages and
-/// `_mst_meta` once inside the caller's active SQLite transaction.
+/// `_loam_meta['mst_meta']` once inside the caller's active SQLite transaction.
 pub(crate) fn insert_mst_keys_in_tx(
     conn: &Connection,
     mst: &mut Mst,
@@ -163,19 +161,9 @@ pub(crate) fn insert_mst_keys_in_tx(
     Ok(())
 }
 
-/// Reads the committed 32-byte **MST** root hash from `_mst_meta`.
+/// Reads the committed 32-byte **MST** root hash from `_loam_meta['mst_meta']`.
 pub(crate) fn read_sync_root_hash(conn: &Connection) -> Result<[u8; 32], LoamError> {
-    let mut stmt = conn.prepare_cached("SELECT root_hash FROM _mst_meta WHERE id = 1")?;
-    let raw: Option<Vec<u8>> = stmt.query_row([], |r| r.get(0)).optional()?;
-    match raw {
-        None => Ok(EMPTY_ROOT_HASH),
-        Some(bytes) => Ok(bytes.try_into().map_err(|v: Vec<u8>| {
-            CoreError::InvalidEncoding(format!(
-                "expected 32-byte _mst_meta.root_hash, got {}",
-                v.len()
-            ))
-        })?),
-    }
+    Ok(load_meta_row(conn)?.map_or(EMPTY_ROOT_HASH, |meta| meta.root_hash))
 }
 
 /// Executes a snapshot-consistent **MST** range query on a read-only WAL connection.
@@ -201,7 +189,8 @@ pub(crate) fn read_mst_range_snapshot(
     Ok(rows)
 }
 
-/// Persists an [`MstFlushDelta`] into `_mst_nodes` and `_mst_meta` inside the active transaction.
+/// Persists an [`MstFlushDelta`] into `_mst_nodes` and `_loam_meta['mst_meta']` inside the active
+/// transaction.
 pub(crate) fn persist_flush_delta(
     conn: &Connection,
     delta: &MstFlushDelta,
@@ -238,24 +227,11 @@ pub(crate) fn persist_flush_delta(
 }
 
 fn persist_meta(conn: &Connection, meta: MstMeta) -> Result<(), LoamError> {
-    let max_hlc_bytes = meta.max_hlc.map(Hlc::to_bytes);
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO _mst_meta (id, root_id, root_hash, entry_count, max_hlc, next_id)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET
-             root_id = excluded.root_id,
-             root_hash = excluded.root_hash,
-             entry_count = excluded.entry_count,
-             max_hlc = excluded.max_hlc,
-             next_id = excluded.next_id",
+        "INSERT INTO _loam_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     )?;
-    stmt.execute(params![
-        to_i64(meta.root_id, "root_id")?,
-        meta.root_hash.as_slice(),
-        to_i64(meta.entry_count, "entry_count")?,
-        max_hlc_bytes.as_ref().map(|b| b.as_slice()),
-        to_i64(meta.next_id, "next_id")?,
-    ])?;
+    stmt.execute(params![MST_META_KEY, meta.to_bytes()])?;
     Ok(())
 }
 
@@ -303,47 +279,17 @@ fn try_load_healthy_mst(conn: &Connection) -> Result<Option<Mst>, LoamError> {
 }
 
 fn load_meta_row(conn: &Connection) -> Result<Option<MstMeta>, LoamError> {
-    let Some(parsed) = conn
-        .query_row(
-            "SELECT root_id, root_hash, entry_count, max_hlc, next_id
-             FROM _mst_meta WHERE id = 1",
-            [],
-            |r| {
-                let root_id: i64 = r.get(0)?;
-                let root_hash: Vec<u8> = r.get(1)?;
-                let entry_count: i64 = r.get(2)?;
-                let max_hlc: Option<Vec<u8>> = r.get(3)?;
-                let next_id: i64 = r.get(4)?;
-                Ok((root_id, root_hash, entry_count, max_hlc, next_id))
-            },
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
-
-    let (root_id_i64, root_hash_bytes, entry_count_i64, max_hlc_blob, next_id_i64) = parsed;
-    Ok(Some(MstMeta {
-        root_id: to_u64(root_id_i64, "_mst_meta.root_id")?,
-        root_hash: root_hash_bytes.try_into().map_err(|v: Vec<u8>| {
-            CoreError::InvalidEncoding(format!(
-                "expected 32-byte _mst_meta.root_hash, got {}",
-                v.len()
-            ))
-        })?,
-        entry_count: to_u64(entry_count_i64, "_mst_meta.entry_count")?,
-        max_hlc: max_hlc_blob.as_deref().map(Hlc::from_slice).transpose()?,
-        next_id: to_u64(next_id_i64, "_mst_meta.next_id")?,
-    }))
+    let mut stmt = conn.prepare_cached("SELECT value FROM _loam_meta WHERE key = ?1")?;
+    let raw: Option<Vec<u8>> = stmt
+        .query_row(params![MST_META_KEY], |r| r.get(0))
+        .optional()?;
+    raw.map(|bytes| MstMeta::from_bytes(&bytes).map_err(LoamError::from))
+        .transpose()
 }
 
 fn to_i64(val: u64, field: &str) -> Result<i64, CoreError> {
     i64::try_from(val)
         .map_err(|_| CoreError::InvalidEncoding(format!("{field} {val} overflows i64")))
-}
-
-fn to_u64(val: i64, field: &str) -> Result<u64, CoreError> {
-    u64::try_from(val).map_err(|_| CoreError::InvalidEncoding(format!("negative {field}")))
 }
 
 #[cfg(test)]

@@ -118,6 +118,34 @@ fn mst_key_42_byte_order_and_node_pack_round_trip() {
         Err(CoreError::InvalidEncoding(_))
     ));
 
+    // MstMeta binary round-trip and malformed-blob rejection.
+    let empty_meta = MstMeta::default();
+    assert_eq!(
+        MstMeta::from_bytes(&empty_meta.to_bytes()).unwrap(),
+        empty_meta
+    );
+    let full_meta = MstMeta {
+        root_id: 1,
+        root_hash: leaf.hash,
+        entry_count: 2,
+        max_hlc: Some(k2.hlc_ts()),
+        next_id: 2,
+    };
+    let full_bytes = full_meta.to_bytes();
+    assert_eq!(MstMeta::from_bytes(&full_bytes).unwrap(), full_meta);
+    let mut bad_ver = full_bytes.clone();
+    bad_ver[0] = 99;
+    assert!(matches!(
+        MstMeta::from_bytes(&bad_ver),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+    let mut trailing_meta = full_bytes;
+    trailing_meta.push(0);
+    assert!(matches!(
+        MstMeta::from_bytes(&trailing_meta),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
     // Mst::from_persisted rejects inconsistent root_hash / entry_count.
     let mut store = MemoryMstStore::default();
     store.nodes.insert(1, leaf.clone());

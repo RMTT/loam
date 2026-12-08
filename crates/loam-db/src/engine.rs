@@ -1015,7 +1015,8 @@ impl LoamDb {
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if `_mst_meta` cannot be queried or contains malformed metadata.
+    /// Returns [`LoamError`] if `_loam_meta['mst_meta']` cannot be queried or contains malformed
+    /// metadata.
     pub fn sync_root_hash(&self) -> Result<[u8; 32], LoamError> {
         read_sync_root_hash(&self.conn)
     }
@@ -1053,7 +1054,8 @@ impl LoamDb {
         Ok(mst.range_with_node_meta(&mut store, lower, upper)?)
     }
 
-    /// Reconstructs `_mst_nodes` and `_mst_meta` in $O(n)$ linear time from `_loam_history_log`
+    /// Reconstructs `_mst_nodes` and `_loam_meta['mst_meta']` in $O(n)$ linear time from
+    /// `_loam_history_log`
     /// via a sorted right-spine pass and returns the resulting canonical 32-byte `sync_root_hash`.
     ///
     /// # Examples

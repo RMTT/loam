@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use loam_core::mst::{EMPTY_ROOT_HASH, Mst, MstKey, MstNode, MstNodeId, MstStore};
+use loam_core::mst::{EMPTY_ROOT_HASH, Mst, MstKey, MstMeta, MstNode, MstNodeId, MstStore};
 use loam_core::{
     Cid, CoreError, DocOp, EventBlock, FieldType, Fields, Hlc, Id, ManualClock, NodeId, Value,
 };
@@ -242,13 +242,20 @@ fn rebuild_mst_and_startup_self_healing_recover_from_drift() {
         db.sync_root_hash().unwrap()
     };
 
-    // 1. Corrupt `_mst_meta` and wipe `_mst_nodes` out of band -> `LoamDb::open` self-heals.
+    // 1. Corrupt `_loam_meta['mst_meta']` and wipe `_mst_nodes` out of band -> `LoamDb::open` self-heals.
     {
         let raw = Connection::open(&path).expect("raw");
         raw.execute("DELETE FROM _mst_nodes", []).unwrap();
+        let bad_meta = MstMeta {
+            root_id: 0,
+            root_hash: [0xAAu8; 32],
+            entry_count: 0,
+            max_hlc: None,
+            next_id: 1,
+        };
         raw.execute(
-            "UPDATE _mst_meta SET root_id = 0, root_hash = ?1, entry_count = 0, max_hlc = NULL WHERE id = 1",
-            params![[0xAAu8; 32].as_slice()],
+            "UPDATE _loam_meta SET value = ?1 WHERE key = 'mst_meta'",
+            params![bad_meta.to_bytes()],
         )
         .unwrap();
     }
@@ -275,8 +282,20 @@ fn rebuild_mst_and_startup_self_healing_recover_from_drift() {
             [],
         )
         .unwrap();
-        raw.execute("UPDATE _mst_meta SET next_id = 1 WHERE id = 1", [])
+        let raw_meta: Vec<u8> = raw
+            .query_row(
+                "SELECT value FROM _loam_meta WHERE key = 'mst_meta'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
+        let mut stale_meta = MstMeta::from_bytes(&raw_meta).unwrap();
+        stale_meta.next_id = 1;
+        raw.execute(
+            "UPDATE _loam_meta SET value = ?1 WHERE key = 'mst_meta'",
+            params![stale_meta.to_bytes()],
+        )
+        .unwrap();
         insert_raw_history_block(&raw, &extra);
     }
     let mut db = LoamDb::open(&path, NodeId([4u8; 32])).expect("healed open 2");

@@ -82,7 +82,8 @@ impl LoamReader {
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if `_mst_meta` cannot be queried or contains malformed metadata.
+    /// Returns [`LoamError`] if `_loam_meta['mst_meta']` cannot be queried or contains malformed
+    /// metadata.
     pub fn sync_root_hash(&self) -> Result<[u8; 32], LoamError> {
         read_sync_root_hash(&self.conn)
     }
@@ -104,7 +105,8 @@ impl LoamReader {
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if `_mst_meta` or `_mst_nodes` cannot be read or fails verification.
+    /// Returns [`LoamError`] if `_loam_meta['mst_meta']` or `_mst_nodes` cannot be read or fails
+    /// verification.
     pub fn mst_range(
         &self,
         lower: Option<MstKey>,
