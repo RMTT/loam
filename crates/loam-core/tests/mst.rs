@@ -13,8 +13,8 @@ struct MemoryMstStore {
 }
 
 impl MstStore for MemoryMstStore {
-    fn load_node(&mut self, node_id: MstNodeId) -> Result<Option<MstNode>, loam_core::CoreError> {
-        Ok(self.nodes.get(&node_id).cloned())
+    fn load_node(&mut self, id: MstNodeId) -> Result<Option<MstNode>, loam_core::CoreError> {
+        Ok(self.nodes.get(&id).cloned())
     }
 }
 
@@ -56,13 +56,13 @@ fn mst_key_42_byte_order_and_node_pack_round_trip() {
         vec![l1_a, l1_b],
         vec![
             Some(MstNodeRef {
-                node_id: 10,
+                id: 10,
                 hash: [1u8; 32],
                 subtree_count: 2,
             }),
             None,
             Some(MstNodeRef {
-                node_id: 20,
+                id: 20,
                 hash: [2u8; 32],
                 subtree_count: 1,
             }),
@@ -129,7 +129,7 @@ fn mst_key_42_byte_order_and_node_pack_round_trip() {
                 root_hash: [0xAAu8; 32],
                 entry_count: 2,
                 max_hlc: Some(k2.hlc_ts()),
-                next_node_id: 2,
+                next_id: 2,
             },
         ),
         Err(CoreError::CidMismatch)
@@ -142,7 +142,7 @@ fn mst_key_42_byte_order_and_node_pack_round_trip() {
                 root_hash: leaf.hash,
                 entry_count: 99,
                 max_hlc: Some(k2.hlc_ts()),
-                next_node_id: 2,
+                next_id: 2,
             },
         ),
         Err(CoreError::InvalidEncoding(_))

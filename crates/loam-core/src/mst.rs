@@ -125,12 +125,12 @@ impl fmt::Debug for MstKey {
     }
 }
 
-/// Reference to a persisted [`MstNode`] carrying its local `node_id` alongside its canonical
+/// Reference to a persisted [`MstNode`] carrying its local `id` alongside its canonical
 /// SHA-256 `hash` and `subtree_count`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MstNodeRef {
-    /// Target `_mst_nodes.node_id` (non-zero).
-    pub node_id: MstNodeId,
+    /// Target `_mst_nodes.id` (non-zero).
+    pub id: MstNodeId,
     /// Target node's 32-byte canonical SHA-256 hash.
     pub hash: [u8; 32],
     /// Total number of keys inside the referenced subtree.
@@ -157,7 +157,7 @@ pub struct MstNode {
     pub level: u32,
     /// Total number of keys in this subtree (including `entries.len()`).
     pub subtree_count: u64,
-    /// Canonical 32-byte SHA-256 digest (independent of local `node_id` allocations).
+    /// Canonical 32-byte SHA-256 digest (independent of local [`MstNodeId`] allocations).
     pub hash: [u8; 32],
     /// Strictly ascending 42-byte keys at `level`.
     pub entries: Vec<MstKey>,
@@ -208,11 +208,11 @@ impl MstNode {
         self.children.iter().all(Option::is_none)
     }
 
-    /// Builds a [`MstNodeRef`] pointing to this node at `node_id`.
+    /// Builds a [`MstNodeRef`] pointing to this node at `id`.
     #[must_use]
-    const fn as_node_ref(&self, node_id: MstNodeId) -> MstNodeRef {
+    const fn as_node_ref(&self, id: MstNodeId) -> MstNodeRef {
         MstNodeRef {
-            node_id,
+            id,
             hash: self.hash,
             subtree_count: self.subtree_count,
         }
@@ -223,7 +223,7 @@ impl MstNode {
     /// Only one bit of flags is used now actually, u16 is reserved for future usage.
     ///
     /// For leaf nodes (`FLAG_IS_LEAF`), child pointers are omitted. For non-leaf nodes, each of
-    /// the `entry_count + 1` slots encodes either an 8-byte `0` sentinel or `(node_id: u64,
+    /// the `entry_count + 1` slots encodes either an 8-byte `0` sentinel or `(id: u64,
     /// hash: [u8; 32], subtree_count: u64)`.
     ///
     /// # Errors
@@ -263,7 +263,7 @@ impl MstNode {
                 match child {
                     None => put_u64(&mut buf, EMPTY_CHILD_ID),
                     Some(c) => {
-                        put_u64(&mut buf, c.node_id);
+                        put_u64(&mut buf, c.id);
                         buf.extend_from_slice(&c.hash);
                         put_u64(&mut buf, c.subtree_count);
                     }
@@ -328,8 +328,8 @@ impl MstNode {
             children.resize(entry_count + 1, None);
         } else {
             for _ in 0..=entry_count {
-                let node_id = reader.read_u64()?;
-                if node_id == EMPTY_CHILD_ID {
+                let id = reader.read_u64()?;
+                if id == EMPTY_CHILD_ID {
                     children.push(None);
                 } else {
                     let hash = reader.read_array::<32>()?;
@@ -340,7 +340,7 @@ impl MstNode {
                         ));
                     }
                     children.push(Some(MstNodeRef {
-                        node_id,
+                        id,
                         hash,
                         subtree_count: count,
                     }));
@@ -445,18 +445,18 @@ fn compute_node_hash(
 
 /// Backing page loader for [`Mst`] (implemented by SQLite `_mst_nodes` or in-memory tests).
 pub trait MstStore {
-    /// Loads the packed node identified by `node_id`, or `Ok(None)` if absent.
+    /// Loads the packed node identified by `id`, or `Ok(None)` if absent.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] if reading or decoding the backing node fails.
-    fn load_node(&mut self, node_id: MstNodeId) -> Result<Option<MstNode>, CoreError>;
+    fn load_node(&mut self, id: MstNodeId) -> Result<Option<MstNode>, CoreError>;
 }
 
 /// Persisted **MST** header metadata corresponding to `_mst_meta`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MstMeta {
-    /// Current root `node_id` (`0` when empty).
+    /// Current root `_mst_nodes.id` (`0` when empty).
     pub root_id: MstNodeId,
     /// Current 32-byte canonical SHA-256 root hash (`EMPTY_ROOT_HASH` when empty).
     pub root_hash: [u8; 32],
@@ -464,8 +464,8 @@ pub struct MstMeta {
     pub entry_count: u64,
     /// Current maximum [`Hlc`] across all keys (`None` when empty).
     pub max_hlc: Option<Hlc>,
-    /// Next unallocated `node_id`.
-    pub next_node_id: MstNodeId,
+    /// Next unallocated `_mst_nodes.id`.
+    pub next_id: MstNodeId,
 }
 
 impl Default for MstMeta {
@@ -475,7 +475,7 @@ impl Default for MstMeta {
             root_hash: EMPTY_ROOT_HASH,
             entry_count: 0,
             max_hlc: None,
-            next_node_id: 1,
+            next_id: 1,
         }
     }
 }
@@ -486,7 +486,7 @@ impl Default for MstMeta {
 pub struct MstFlushDelta {
     /// Nodes to `INSERT OR REPLACE` into `_mst_nodes`.
     pub dirty_nodes: BTreeMap<MstNodeId, MstNode>,
-    /// Orphaned `node_id`s to `DELETE` from `_mst_nodes`.
+    /// Orphaned `_mst_nodes.id` values to `DELETE` from `_mst_nodes`.
     pub deleted_nodes: BTreeSet<MstNodeId>,
     /// Whether this delta replaces all existing `_mst_nodes` rows (from `rebuild_sorted`).
     pub full_replace: bool,
@@ -521,9 +521,9 @@ struct NodeCache {
 }
 
 impl NodeCache {
-    fn alloc(&mut self, next_node_id: &mut MstNodeId, node: MstNode) -> MstNodeRef {
-        let id = *next_node_id;
-        *next_node_id += 1;
+    fn alloc(&mut self, next_id: &mut MstNodeId, node: MstNode) -> MstNodeRef {
+        let id = *next_id;
+        *next_id += 1;
         let child_ref = node.as_node_ref(id);
         self.dirty.insert(id, node);
         self.created_in_tx.insert(id);
@@ -566,7 +566,7 @@ impl NodeCache {
             return Ok(node);
         }
         let loaded = store.load_node(id)?.ok_or_else(|| {
-            CoreError::InvalidEncoding(format!("missing MST node_id {id} in backing store"))
+            CoreError::InvalidEncoding(format!("missing MST node {id} in backing store"))
         })?;
         self.insert_lru(id, loaded.clone());
         Ok(loaded)
@@ -618,21 +618,21 @@ impl NodeCache {
                     "MST right spine exceeded maximum depth (65)".to_string(),
                 ));
             }
-            let node = self.get_cloned(store, expected.node_id)?;
+            let node = self.get_cloned(store, expected.id)?;
             if node.hash != expected.hash {
                 return Err(CoreError::CidMismatch);
             }
             if node.subtree_count != expected.subtree_count {
                 return Err(CoreError::InvalidEncoding(format!(
                     "node {} subtree_count {} disagrees with parent {}",
-                    expected.node_id, node.subtree_count, expected.subtree_count
+                    expected.id, node.subtree_count, expected.subtree_count
                 )));
             }
             let next = node.children.last().copied().flatten();
             if next.is_none() {
                 rightmost_hlc = node.entries.last().map(MstKey::hlc_ts);
             }
-            new_spine.insert(expected.node_id, node);
+            new_spine.insert(expected.id, node);
             cur = next;
         }
 
@@ -736,7 +736,7 @@ impl Mst {
             ));
         }
 
-        meta.next_node_id = meta.next_node_id.max(1);
+        meta.next_id = meta.next_id.max(1);
         let mut mst = Self {
             meta,
             cache: NodeCache::default(),
@@ -756,7 +756,7 @@ impl Mst {
         self.meta
     }
 
-    /// Returns the root `node_id` (`0` when empty).
+    /// Returns the root `_mst_nodes.id` (`0` when empty).
     #[must_use]
     pub const fn root_id(&self) -> MstNodeId {
         self.meta.root_id
@@ -780,10 +780,10 @@ impl Mst {
         self.meta.max_hlc
     }
 
-    /// Returns the next unallocated `node_id`.
+    /// Returns the next unallocated `_mst_nodes.id`.
     #[must_use]
-    pub const fn next_node_id(&self) -> MstNodeId {
-        self.meta.next_node_id
+    pub const fn next_id(&self) -> MstNodeId {
+        self.meta.next_id
     }
 
     /// Returns the number of clean non-pinned nodes currently held in the LRU cache (`<= 512`).
@@ -803,7 +803,7 @@ impl Mst {
             None
         } else {
             Some(MstNodeRef {
-                node_id: self.meta.root_id,
+                id: self.meta.root_id,
                 hash: self.meta.root_hash,
                 subtree_count: self.meta.entry_count,
             })
@@ -823,7 +823,7 @@ impl Mst {
             return Ok(false);
         }
         let root = new_root.expect("non-empty root after insert");
-        self.meta.root_id = root.node_id;
+        self.meta.root_id = root.id;
         self.meta.root_hash = root.hash;
         self.meta.entry_count = root.subtree_count;
         self.meta.max_hlc = self.cache.refresh_right_spine(store, Some(root))?;
@@ -851,7 +851,7 @@ impl Mst {
                 self.cache.pinned_right_spine.clear();
             }
             Some(root) => {
-                self.meta.root_id = root.node_id;
+                self.meta.root_id = root.id;
                 self.meta.root_hash = root.hash;
                 self.meta.entry_count = root.subtree_count;
                 self.meta.max_hlc = self.cache.refresh_right_spine(store, Some(root))?;
@@ -996,11 +996,11 @@ impl Mst {
 
         self.meta = match root_ref {
             Some(r) => MstMeta {
-                root_id: r.node_id,
+                root_id: r.id,
                 root_hash: r.hash,
                 entry_count: r.subtree_count,
                 max_hlc: prev_key.as_ref().map(MstKey::hlc_ts),
-                next_node_id: next_id,
+                next_id,
             },
             None => MstMeta::default(),
         };
@@ -1052,7 +1052,7 @@ impl Mst {
         let Some(r) = node_ref else {
             return Ok((None, None));
         };
-        let node = self.cache.get_cloned(store, r.node_id)?;
+        let node = self.cache.get_cloned(store, r.id)?;
         let pos = node.entries.partition_point(|e| *e < pivot);
         let (mid_left, mid_right) = self.split_subtree(store, node.children[pos], pivot)?;
 
@@ -1065,7 +1065,7 @@ impl Mst {
             let mut left_children = node.children[..pos].to_vec();
             left_children.push(mid_left);
             Some(self.cache.alloc(
-                &mut self.meta.next_node_id,
+                &mut self.meta.next_id,
                 MstNode::from_parts(node.level, left_entries, left_children),
             ))
         };
@@ -1077,12 +1077,12 @@ impl Mst {
             right_children.push(mid_right);
             right_children.extend_from_slice(&node.children[pos + 1..]);
             Some(self.cache.alloc(
-                &mut self.meta.next_node_id,
+                &mut self.meta.next_id,
                 MstNode::from_parts(node.level, right_entries, right_children),
             ))
         };
 
-        self.cache.free(r.node_id);
+        self.cache.free(r.id);
         Ok((left, right))
     }
 
@@ -1095,8 +1095,8 @@ impl Mst {
         let (Some(l_ref), Some(r_ref)) = (left_ref, right_ref) else {
             return Ok(left_ref.or(right_ref));
         };
-        let mut left = self.cache.get_cloned(store, l_ref.node_id)?;
-        let mut right = self.cache.get_cloned(store, r_ref.node_id)?;
+        let mut left = self.cache.get_cloned(store, l_ref.id)?;
+        let mut right = self.cache.get_cloned(store, r_ref.id)?;
 
         match left.level.cmp(&right.level) {
             Ordering::Equal => {
@@ -1109,8 +1109,8 @@ impl Mst {
                 left.children.extend(right.children);
                 left.recompute();
 
-                self.cache.free(r_ref.node_id);
-                Ok(Some(self.cache.write_dirty(l_ref.node_id, left)))
+                self.cache.free(r_ref.id);
+                Ok(Some(self.cache.write_dirty(l_ref.id, left)))
             }
             Ordering::Greater => {
                 let l_last = left.children.last().copied().flatten();
@@ -1119,13 +1119,13 @@ impl Mst {
                     *slot = merged;
                 }
                 left.recompute();
-                Ok(Some(self.cache.write_dirty(l_ref.node_id, left)))
+                Ok(Some(self.cache.write_dirty(l_ref.id, left)))
             }
             Ordering::Less => {
                 let merged = self.merge_subtrees(store, Some(l_ref), right.children[0])?;
                 right.children[0] = merged;
                 right.recompute();
-                Ok(Some(self.cache.write_dirty(r_ref.node_id, right)))
+                Ok(Some(self.cache.write_dirty(r_ref.id, right)))
             }
         }
     }
@@ -1139,17 +1139,17 @@ impl Mst {
         let k_level = key.level();
         let Some(r) = node_ref else {
             let created = self.cache.alloc(
-                &mut self.meta.next_node_id,
+                &mut self.meta.next_id,
                 MstNode::from_entries(k_level, vec![key]),
             );
             return Ok((Some(created), true));
         };
-        let mut node = self.cache.get_cloned(store, r.node_id)?;
+        let mut node = self.cache.get_cloned(store, r.id)?;
         match k_level.cmp(&node.level) {
             Ordering::Greater => {
                 let (left, right) = self.split_subtree(store, Some(r), key)?;
                 let created = self.cache.alloc(
-                    &mut self.meta.next_node_id,
+                    &mut self.meta.next_id,
                     MstNode::from_parts(k_level, vec![key], vec![left, right]),
                 );
                 Ok((Some(created), true))
@@ -1162,7 +1162,7 @@ impl Mst {
                     node.children[pos] = left;
                     node.children.insert(pos + 1, right);
                     node.recompute();
-                    Ok((Some(self.cache.write_dirty(r.node_id, node)), true))
+                    Ok((Some(self.cache.write_dirty(r.id, node)), true))
                 }
             },
             Ordering::Less => {
@@ -1173,7 +1173,7 @@ impl Mst {
                 }
                 node.children[pos] = new_child;
                 node.recompute();
-                Ok((Some(self.cache.write_dirty(r.node_id, node)), true))
+                Ok((Some(self.cache.write_dirty(r.id, node)), true))
             }
         }
     }
@@ -1187,7 +1187,7 @@ impl Mst {
         let Some(r) = node_ref else {
             return Ok((None, false));
         };
-        let mut node = self.cache.get_cloned(store, r.node_id)?;
+        let mut node = self.cache.get_cloned(store, r.id)?;
         match key.level().cmp(&node.level) {
             Ordering::Greater => Ok((Some(r), false)),
             Ordering::Equal => match node.entries.binary_search(&key) {
@@ -1199,11 +1199,11 @@ impl Mst {
                     node.children[pos] = merged;
                     node.children.remove(pos + 1);
                     if node.entries.is_empty() {
-                        self.cache.free(r.node_id);
+                        self.cache.free(r.id);
                         Ok((merged, true))
                     } else {
                         node.recompute();
-                        Ok((Some(self.cache.write_dirty(r.node_id, node)), true))
+                        Ok((Some(self.cache.write_dirty(r.id, node)), true))
                     }
                 }
             },
@@ -1215,7 +1215,7 @@ impl Mst {
                 }
                 node.children[pos] = new_child;
                 node.recompute();
-                Ok((Some(self.cache.write_dirty(r.node_id, node)), true))
+                Ok((Some(self.cache.write_dirty(r.id, node)), true))
             }
         }
     }
@@ -1231,7 +1231,7 @@ impl Mst {
         let Some(r) = node_ref else {
             return Ok(());
         };
-        let node = self.cache.get_cloned(store, r.node_id)?;
+        let node = self.cache.get_cloned(store, r.id)?;
         for (idx, &entry) in node.entries.iter().enumerate() {
             if lower.is_none_or(|lo| lo < entry) {
                 self.collect_range_meta(store, node.children[idx], lower, upper, out)?;
@@ -1268,9 +1268,9 @@ mod tests {
     }
 
     impl MstStore for CountingStore {
-        fn load_node(&mut self, node_id: MstNodeId) -> Result<Option<MstNode>, CoreError> {
+        fn load_node(&mut self, id: MstNodeId) -> Result<Option<MstNode>, CoreError> {
             self.loads += 1;
-            Ok(self.nodes.get(&node_id).cloned())
+            Ok(self.nodes.get(&id).cloned())
         }
     }
 

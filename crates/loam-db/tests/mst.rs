@@ -256,7 +256,7 @@ fn rebuild_mst_and_startup_self_healing_recover_from_drift() {
     assert_eq!(db.sync_root_hash().unwrap(), canonical);
     assert_eq!(db.mst_range(None, None).unwrap().len(), 32);
 
-    // 2. Corrupt a node payload & next_node_id + inject external history row -> open heals all drift.
+    // 2. Corrupt a node payload & next_id + inject external history row -> open heals all drift.
     drop(db);
     let extra = EventBlock::new(
         vec![],
@@ -270,9 +270,12 @@ fn rebuild_mst_and_startup_self_healing_recover_from_drift() {
     .expect("extra block");
     {
         let raw = Connection::open(&path).expect("raw 2");
-        raw.execute("UPDATE _mst_nodes SET data = X'DEADBEEF' WHERE node_id = (SELECT MIN(node_id) FROM _mst_nodes)", [])
-            .unwrap();
-        raw.execute("UPDATE _mst_meta SET next_node_id = 1 WHERE id = 1", [])
+        raw.execute(
+            "UPDATE _mst_nodes SET data = X'DEADBEEF' WHERE id = (SELECT MIN(id) FROM _mst_nodes)",
+            [],
+        )
+        .unwrap();
+        raw.execute("UPDATE _mst_meta SET next_id = 1 WHERE id = 1", [])
             .unwrap();
         insert_raw_history_block(&raw, &extra);
     }

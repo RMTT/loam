@@ -23,10 +23,10 @@ impl<'a> SqliteMstStore<'a> {
 
 impl MstStore for SqliteMstStore<'_> {
     fn load_node(&mut self, id: MstNodeId) -> Result<Option<MstNode>, CoreError> {
-        let id_i64 = to_i64(id, "node_id")?;
+        let id_i64 = to_i64(id, "id")?;
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT level, hash, data FROM _mst_nodes WHERE node_id = ?1")
+            .prepare_cached("SELECT level, hash, data FROM _mst_nodes WHERE id = ?1")
             .map_err(|e| CoreError::InvalidEncoding(format!("prepare _mst_nodes failed: {e}")))?;
         let row: Option<(i64, Vec<u8>, Vec<u8>)> = stmt
             .query_row(params![id_i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -41,7 +41,7 @@ impl MstStore for SqliteMstStore<'_> {
         })?;
         let expected_hash: [u8; 32] = hash_bytes.try_into().map_err(|v: Vec<u8>| {
             CoreError::InvalidEncoding(format!(
-                "expected 32-byte _mst_nodes.hash for node_id {id}, got {}",
+                "expected 32-byte _mst_nodes.hash for id {id}, got {}",
                 v.len()
             ))
         })?;
@@ -53,7 +53,7 @@ impl MstStore for SqliteMstStore<'_> {
 pub(crate) fn init_mst_tables(conn: &Connection) -> Result<(), LoamError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _mst_nodes (
-            node_id INTEGER PRIMARY KEY,
+            id INTEGER PRIMARY KEY,
             level INTEGER NOT NULL,
             hash BLOB NOT NULL,
             data BLOB NOT NULL
@@ -64,12 +64,12 @@ pub(crate) fn init_mst_tables(conn: &Connection) -> Result<(), LoamError> {
             root_hash BLOB NOT NULL,
             entry_count INTEGER NOT NULL,
             max_hlc BLOB,
-            next_node_id INTEGER NOT NULL
+            next_id INTEGER NOT NULL
         );",
     )?;
     conn.execute(
         "INSERT OR IGNORE INTO _mst_meta
-         (id, root_id, root_hash, entry_count, max_hlc, next_node_id)
+         (id, root_id, root_hash, entry_count, max_hlc, next_id)
          VALUES (1, 0, ?1, 0, NULL, 1)",
         params![EMPTY_ROOT_HASH.as_slice()],
     )?;
@@ -102,7 +102,7 @@ pub(crate) fn rebuild_mst_tx(conn: &Connection) -> Result<Mst, LoamError> {
     crate::storage::with_immediate_tx(conn, |conn| {
         conn.execute("DELETE FROM _mst_nodes", [])?;
         let mut insert_node = conn.prepare_cached(
-            "INSERT INTO _mst_nodes (node_id, level, hash, data) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO _mst_nodes (id, level, hash, data) VALUES (?1, ?2, ?3, ?4)",
         )?;
         let mut scan =
             conn.prepare("SELECT hlc_ts, cid FROM _loam_history_log ORDER BY hlc_ts ASC, cid ASC")?;
@@ -119,9 +119,9 @@ pub(crate) fn rebuild_mst_tx(conn: &Connection) -> Result<Mst, LoamError> {
             });
 
         let mut mst = Mst::new();
-        let meta = mst.rebuild_sorted_streaming(key_stream, |node_id, node| {
+        let meta = mst.rebuild_sorted_streaming(key_stream, |id, node| {
             insert_node.execute(params![
-                to_i64(node_id, "node_id")?,
+                to_i64(id, "id")?,
                 i64::from(node.level),
                 node.hash.as_slice(),
                 node.pack()?,
@@ -209,24 +209,24 @@ pub(crate) fn persist_flush_delta(
     if delta.full_replace {
         conn.execute("DELETE FROM _mst_nodes", [])?;
     } else if !delta.deleted_nodes.is_empty() {
-        let mut del = conn.prepare_cached("DELETE FROM _mst_nodes WHERE node_id = ?1")?;
-        for &node_id in &delta.deleted_nodes {
-            del.execute(params![to_i64(node_id, "node_id")?])?;
+        let mut del = conn.prepare_cached("DELETE FROM _mst_nodes WHERE id = ?1")?;
+        for &id in &delta.deleted_nodes {
+            del.execute(params![to_i64(id, "id")?])?;
         }
     }
 
     if !delta.dirty_nodes.is_empty() {
         let mut upsert = conn.prepare_cached(
-            "INSERT INTO _mst_nodes (node_id, level, hash, data)
+            "INSERT INTO _mst_nodes (id, level, hash, data)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(node_id) DO UPDATE SET
+             ON CONFLICT(id) DO UPDATE SET
                  level = excluded.level,
                  hash = excluded.hash,
                  data = excluded.data",
         )?;
-        for (&node_id, node) in &delta.dirty_nodes {
+        for (&id, node) in &delta.dirty_nodes {
             upsert.execute(params![
-                to_i64(node_id, "node_id")?,
+                to_i64(id, "id")?,
                 i64::from(node.level),
                 node.hash.as_slice(),
                 node.pack()?,
@@ -240,21 +240,21 @@ pub(crate) fn persist_flush_delta(
 fn persist_meta(conn: &Connection, meta: MstMeta) -> Result<(), LoamError> {
     let max_hlc_bytes = meta.max_hlc.map(Hlc::to_bytes);
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO _mst_meta (id, root_id, root_hash, entry_count, max_hlc, next_node_id)
+        "INSERT INTO _mst_meta (id, root_id, root_hash, entry_count, max_hlc, next_id)
          VALUES (1, ?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
              root_id = excluded.root_id,
              root_hash = excluded.root_hash,
              entry_count = excluded.entry_count,
              max_hlc = excluded.max_hlc,
-             next_node_id = excluded.next_node_id",
+             next_id = excluded.next_id",
     )?;
     stmt.execute(params![
         to_i64(meta.root_id, "root_id")?,
         meta.root_hash.as_slice(),
         to_i64(meta.entry_count, "entry_count")?,
         max_hlc_bytes.as_ref().map(|b| b.as_slice()),
-        to_i64(meta.next_node_id, "next_node_id")?,
+        to_i64(meta.next_id, "next_id")?,
     ])?;
     Ok(())
 }
@@ -283,15 +283,15 @@ fn try_load_healthy_mst(conn: &Connection) -> Result<Option<Mst>, LoamError> {
         return Ok(None);
     }
 
-    let (max_node_id_i64, node_rows): (i64, i64) = conn.query_row(
-        "SELECT COALESCE(MAX(node_id), 0), COUNT(*) FROM _mst_nodes",
+    let (max_id_i64, node_rows): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM _mst_nodes",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let Ok(max_node_id) = u64::try_from(max_node_id_i64) else {
+    let Ok(max_id) = u64::try_from(max_id_i64) else {
         return Ok(None);
     };
-    if meta.next_node_id == 0 || max_node_id >= meta.next_node_id {
+    if meta.next_id == 0 || max_id >= meta.next_id {
         return Ok(None);
     }
     if log_count == 0 && node_rows != 0 {
@@ -305,7 +305,7 @@ fn try_load_healthy_mst(conn: &Connection) -> Result<Option<Mst>, LoamError> {
 fn load_meta_row(conn: &Connection) -> Result<Option<MstMeta>, LoamError> {
     let Some(parsed) = conn
         .query_row(
-            "SELECT root_id, root_hash, entry_count, max_hlc, next_node_id
+            "SELECT root_id, root_hash, entry_count, max_hlc, next_id
              FROM _mst_meta WHERE id = 1",
             [],
             |r| {
@@ -313,8 +313,8 @@ fn load_meta_row(conn: &Connection) -> Result<Option<MstMeta>, LoamError> {
                 let root_hash: Vec<u8> = r.get(1)?;
                 let entry_count: i64 = r.get(2)?;
                 let max_hlc: Option<Vec<u8>> = r.get(3)?;
-                let next_node_id: i64 = r.get(4)?;
-                Ok((root_id, root_hash, entry_count, max_hlc, next_node_id))
+                let next_id: i64 = r.get(4)?;
+                Ok((root_id, root_hash, entry_count, max_hlc, next_id))
             },
         )
         .optional()?
@@ -322,7 +322,7 @@ fn load_meta_row(conn: &Connection) -> Result<Option<MstMeta>, LoamError> {
         return Ok(None);
     };
 
-    let (root_id_i64, root_hash_bytes, entry_count_i64, max_hlc_blob, next_node_id_i64) = parsed;
+    let (root_id_i64, root_hash_bytes, entry_count_i64, max_hlc_blob, next_id_i64) = parsed;
     Ok(Some(MstMeta {
         root_id: to_u64(root_id_i64, "_mst_meta.root_id")?,
         root_hash: root_hash_bytes.try_into().map_err(|v: Vec<u8>| {
@@ -333,7 +333,7 @@ fn load_meta_row(conn: &Connection) -> Result<Option<MstMeta>, LoamError> {
         })?,
         entry_count: to_u64(entry_count_i64, "_mst_meta.entry_count")?,
         max_hlc: max_hlc_blob.as_deref().map(Hlc::from_slice).transpose()?,
-        next_node_id: to_u64(next_node_id_i64, "_mst_meta.next_node_id")?,
+        next_id: to_u64(next_id_i64, "_mst_meta.next_id")?,
     }))
 }
 

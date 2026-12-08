@@ -135,8 +135,8 @@ The database contains nine table and view structures:
 - `_loam_history_log` is a `STRICT` table keyed by 32-byte `cid`. It stores `parents_blob`, size-guarded `ops_blob` tagged with `0x00` for raw bytes or `0x01` for zstd, 10-byte `hlc_ts`, interned `peer_id`, `is_stable`, and `is_materialized`. It defines a covering index on `(hlc_ts, cid)` and a partial index on `hlc_ts` where `is_materialized = 0`.
 - `_loam_collections` is a `STRICT` table that assigns a stable integer `collection_id` and stores the serialized `CollectionSchema` for each Collection.
 - `_loam_meta` is a `STRICT` key-value table that stores `storage_format_version` and `materialized_frontier`.
-- `_mst_nodes` is a normal SQLite table keyed by `node_id`. Each row stores `level`, `hash`, and packed base-16 node `data` kept under 4096 bytes.
-- `_mst_meta` is a normal single-row table where `id = 1`. It stores `root_id`, `root_hash`, `entry_count`, `max_hlc`, and `next_node_id`.
+- `_mst_nodes` is a normal SQLite table keyed by `id`. Each row stores `level`, `hash`, and packed base-16 node `data` kept under 4096 bytes.
+- `_mst_meta` is a normal single-row table where `id = 1`. It stores `root_id`, `root_hash`, `entry_count`, `max_hlc`, and `next_id`.
 
 ### 4.2. In-memory runtime caches
 
