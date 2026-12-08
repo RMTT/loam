@@ -18,8 +18,8 @@ loam/
 │   ├── loam-core/           # Pure CRDT and causal types with no SQLite dependency
 │   │   ├── src/             # Clocks, Document and EventBlock models, LoamMap, MST, and binary codecs
 │   │   └── tests/           # Property and unit tests for MST and LoamMap
-│   └── loam-db/             # Embedded SQLite runtime, C hooks, CRDT state, and query layer
-│       ├── src/             # Engine, transactions, WAL reader, hooks, CRDT state, MST store, query and SQL guard
+│   └── loam-db/             # Embedded SQLite runtime, C hooks, CRDT state, causal reactor, and query layer
+│       ├── src/             # Engine, transactions, WAL reader, hooks, CRDT state, causal reactor, MST store, query and SQL guard
 │       └── tests/           # Engine integration test slices
 ├── docs/
 │   └── adr/                 # Architecture decision records 0001 through 0007
@@ -95,12 +95,13 @@ It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order m
 
 The `loam-db` crate implements the stateful replica engine using Rust, `rusqlite` with bundled SQLite, `zstd`, `uuid`, and `thiserror`. It connects SQLite `STRICT` Present Tables to CRDT metadata, C change-capture hooks, compressed history storage, persistent MST tables, and SQL queries.
 
-Its internal modules divide into six areas:
+Its internal modules divide into seven areas:
 
 - `engine.rs`, `tx.rs`, `reader.rs`, and `ops.rs` implement `LoamDb`, `LoamTx`, and concurrent read-only `LoamReader` with key-addressed read and write methods plus the sealed `Reader` and `Writer` traits.
 - `schema.rs` and `document.rs` create `STRICT` Present Tables, non-unique B-tree indexes, and `<collection>_meta` views, and apply additive `ALTER TABLE ADD COLUMN` and `CREATE INDEX` changes when `register()` runs.
 - `hooks.rs` connects SQLite's C preupdate and rollback callbacks to Rust without holding mutex guards across SQLite calls.
 - `doc_state.rs`, `map_state.rs`, `bitpack.rs`, and `storage.rs` manage inline `DocStamps`, value-free `MapStampNode` trees under `FLAG_HAS_MAP_META`, dormant `DocState` records for tombstones and incomplete `NOT NULL` Documents, `PeerCache` interning, and size-guarded zstd history framing.
+- `reactor.rs` implements the Pipelined Causal Reactor (`ingest_blocks`, `materialize_step`, `flush_reactor`, startup `PendingPool` rehydration, per-column and recursive `LoamMap` LWW materialization, `NOT NULL`-safe delete/revival and partial-root withholding, and the optional `std::thread` background WAL worker with 50-block / 25ms micro-batching).
 - `mst_store.rs` stores base-16 MST nodes in normal SQLite tables with a 512-node LRU cache, pinned right-spine ancestors, and linear startup verification and rebuild.
 - `query.rs` and `sql.rs` provide the typed and raw `Query` builder, a re-entrant `PRAGMA query_only = ON` guard, and a single-pass SQL tokenizer that blocks mutations to `_loam_*` columns, internal tables, and transaction-control statements.
 
@@ -115,6 +116,8 @@ Its internal modules divide into six areas:
 | `meta(&id)` | Off | `<collection>` joined with `_loam_peers`, falling back to `_loam_dormant_state`. |
 | `sync_root_hash`, `mst_range`, and `rebuild_mst` | Off | `_mst_meta` and `_mst_nodes`, plus `_loam_history_log` during rebuild. |
 | `export_blocks` | Off | `_loam_history_log` ordered by `(hlc_ts, cid)`. |
+| `ingest_blocks` | Off | `_loam_peers`, `_loam_history_log` (`is_materialized = 0`), `_mst_nodes`, and `_mst_meta`. |
+| `materialize_step`, `flush_reactor`, and background WAL worker | Off | `<collection>` inline `_loam_*` and domain columns, `_loam_peers`, `_loam_dormant_state`, `_loam_history_log` (`is_materialized = 1`), and `_loam_meta`. |
 
 ## 4. Data stores
 

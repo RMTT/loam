@@ -35,6 +35,9 @@ pub(crate) struct CollectionId(pub(crate) i64);
 pub(crate) struct CatalogEntry {
     pub(crate) id: CollectionId,
     pub(crate) update_inline_meta_sql: String,
+    pub(crate) select_live_doc_sql: String,
+    pub(crate) upsert_live_doc_sql: String,
+    pub(crate) delete_live_doc_sql: String,
     pub(crate) field_indices: HashMap<String, usize>,
 }
 
@@ -46,6 +49,50 @@ impl CatalogEntry {
              SET \"{LOAM_HLC_COLUMN}\" = ?1, \"{LOAM_PEER_COLUMN}\" = ?2, \"{LOAM_FLAGS_COLUMN}\" = ?3, \"{LOAM_DELTAS_COLUMN}\" = ?4
              WHERE \"{DOC_ID_COLUMN}\" = ?5",
         );
+
+        let mut select_cols = vec![
+            format!("\"{LOAM_HLC_COLUMN}\""),
+            format!("\"{LOAM_PEER_COLUMN}\""),
+            format!("\"{LOAM_FLAGS_COLUMN}\""),
+            format!("\"{LOAM_DELTAS_COLUMN}\""),
+        ];
+        for f in &schema.fields {
+            select_cols.push(format!("\"{}\"", f.name));
+        }
+        let select_live_doc_sql = format!(
+            "SELECT {} FROM \"{table_name}\" WHERE \"{DOC_ID_COLUMN}\" = ?1",
+            select_cols.join(", ")
+        );
+
+        let mut insert_cols = vec![
+            format!("\"{DOC_ID_COLUMN}\""),
+            format!("\"{LOAM_HLC_COLUMN}\""),
+            format!("\"{LOAM_PEER_COLUMN}\""),
+            format!("\"{LOAM_FLAGS_COLUMN}\""),
+            format!("\"{LOAM_DELTAS_COLUMN}\""),
+        ];
+        let mut update_sets = vec![
+            format!("\"{LOAM_HLC_COLUMN}\" = excluded.\"{LOAM_HLC_COLUMN}\""),
+            format!("\"{LOAM_PEER_COLUMN}\" = excluded.\"{LOAM_PEER_COLUMN}\""),
+            format!("\"{LOAM_FLAGS_COLUMN}\" = excluded.\"{LOAM_FLAGS_COLUMN}\""),
+            format!("\"{LOAM_DELTAS_COLUMN}\" = excluded.\"{LOAM_DELTAS_COLUMN}\""),
+        ];
+        for f in &schema.fields {
+            insert_cols.push(format!("\"{}\"", f.name));
+            update_sets.push(format!("\"{name}\" = excluded.\"{name}\"", name = f.name));
+        }
+        let placeholders: Vec<String> = (1..=insert_cols.len()).map(|i| format!("?{i}")).collect();
+        let upsert_live_doc_sql = format!(
+            "INSERT INTO \"{table_name}\" ({cols}) VALUES ({vals})
+             ON CONFLICT(\"{DOC_ID_COLUMN}\") DO UPDATE SET {sets}",
+            cols = insert_cols.join(", "),
+            vals = placeholders.join(", "),
+            sets = update_sets.join(", "),
+        );
+
+        let delete_live_doc_sql =
+            format!("DELETE FROM \"{table_name}\" WHERE \"{DOC_ID_COLUMN}\" = ?1");
+
         let field_indices = schema
             .fields
             .iter()
@@ -55,6 +102,9 @@ impl CatalogEntry {
         Self {
             id,
             update_inline_meta_sql,
+            select_live_doc_sql,
+            upsert_live_doc_sql,
+            delete_live_doc_sql,
             field_indices,
         }
     }
@@ -62,7 +112,7 @@ impl CatalogEntry {
 
 /// Bundled in-memory catalog pairing shared [`CollectionSchema`] definitions with their integer
 /// `_loam_collections.collection_id` primary keys and precomputed SQL templates.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CollectionCatalog {
     schemas: Arc<HashMap<String, CollectionSchema>>,
     entries: HashMap<String, CatalogEntry>,
@@ -782,6 +832,7 @@ pub(crate) fn insert_history_block(
     compressor: &mut zstd::bulk::Compressor<'_>,
     block: &EventBlock,
     peer_id: PeerId,
+    is_materialized: bool,
 ) -> Result<(), LoamError> {
     let parents_blob = block.encode_parents_blob()?;
     let raw_ops_blob = block.encode_ops_blob()?;
@@ -789,7 +840,7 @@ pub(crate) fn insert_history_block(
     let mut stmt = conn.prepare_cached(
         "INSERT INTO _loam_history_log
          (cid, parents_blob, ops_blob, hlc_ts, peer_id, is_stable, is_materialized)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
     )?;
     stmt.execute(params![
         block.cid.0.as_slice(),
@@ -797,41 +848,92 @@ pub(crate) fn insert_history_block(
         stored_ops_blob,
         block.hlc_ts.to_bytes().as_slice(),
         peer_id.0,
+        i64::from(is_materialized),
     ])?;
+    Ok(())
+}
+
+struct StoredHistoryRow {
+    cid_vec: Vec<u8>,
+    parents_blob: Vec<u8>,
+    stored_ops_blob: Vec<u8>,
+    hlc_blob: Vec<u8>,
+    node_vec: Vec<u8>,
+    is_stable: i64,
+}
+
+fn decode_history_row(row: StoredHistoryRow) -> Result<(EventBlock, bool), LoamError> {
+    let cid = Cid::from_slice(&row.cid_vec)?;
+    let node_id = NodeId::from_slice(&row.node_vec)?;
+    let hlc_ts = Hlc::from_slice(&row.hlc_blob)?;
+    let raw_ops_blob = decode_stored_ops_blob(&row.stored_ops_blob)?;
+    let block =
+        EventBlock::from_stored_parts(cid, &row.parents_blob, &raw_ops_blob, hlc_ts, node_id)?;
+    Ok((block, row.is_stable != 0))
+}
+
+pub(crate) fn load_history_block_by_cid(
+    conn: &Connection,
+    cid: Cid,
+) -> Result<(EventBlock, bool), LoamError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+         FROM _loam_history_log h
+         JOIN _loam_peers p ON p.peer_id = h.peer_id
+         WHERE h.cid = ?1",
+    )?;
+    let row = stmt
+        .query_row(params![cid.0.as_slice()], |r| {
+            Ok(StoredHistoryRow {
+                cid_vec: r.get(0)?,
+                parents_blob: r.get(1)?,
+                stored_ops_blob: r.get(2)?,
+                hlc_blob: r.get(3)?,
+                node_vec: r.get(4)?,
+                is_stable: r.get(5)?,
+            })
+        })
+        .optional()?;
+    let Some(row) = row else {
+        return Err(LoamError::Internal(format!(
+            "missing EventBlock {cid} in _loam_history_log"
+        )));
+    };
+    decode_history_row(row)
+}
+
+pub(crate) fn mark_history_block_materialized(
+    conn: &Connection,
+    cid: Cid,
+) -> Result<(), LoamError> {
+    let mut stmt =
+        conn.prepare_cached("UPDATE _loam_history_log SET is_materialized = 1 WHERE cid = ?1")?;
+    stmt.execute(params![cid.0.as_slice()])?;
     Ok(())
 }
 
 pub(crate) fn load_history_blocks(conn: &Connection) -> Result<Vec<EventBlock>, LoamError> {
     let mut stmt = conn.prepare(
-        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
          FROM _loam_history_log h
          JOIN _loam_peers p ON p.peer_id = h.peer_id
          ORDER BY h.hlc_ts ASC, h.cid ASC",
     )?;
     let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, Vec<u8>>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, Vec<u8>>(2)?,
-            row.get::<_, Vec<u8>>(3)?,
-            row.get::<_, Vec<u8>>(4)?,
-        ))
+        Ok(StoredHistoryRow {
+            cid_vec: row.get(0)?,
+            parents_blob: row.get(1)?,
+            stored_ops_blob: row.get(2)?,
+            hlc_blob: row.get(3)?,
+            node_vec: row.get(4)?,
+            is_stable: row.get(5)?,
+        })
     })?;
 
     let mut blocks = Vec::new();
     for item in rows {
-        let (cid_vec, parents_blob, stored_ops_blob, hlc_blob, node_vec) = item?;
-        let cid = Cid::from_slice(&cid_vec)?;
-        let node_id = NodeId::from_slice(&node_vec)?;
-        let hlc_ts = Hlc::from_slice(&hlc_blob)?;
-        let raw_ops_blob = decode_stored_ops_blob(&stored_ops_blob)?;
-        blocks.push(EventBlock::from_stored_parts(
-            cid,
-            &parents_blob,
-            &raw_ops_blob,
-            hlc_ts,
-            node_id,
-        )?);
+        let (block, _) = decode_history_row(item?)?;
+        blocks.push(block);
     }
     Ok(blocks)
 }

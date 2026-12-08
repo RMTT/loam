@@ -140,10 +140,27 @@ pub(crate) fn insert_mst_key_in_tx(
     mst: &mut Mst,
     key: MstKey,
 ) -> Result<(), LoamError> {
+    insert_mst_keys_in_tx(conn, mst, [key])
+}
+
+/// Inserts a batch of 42-byte [`MstKey`]s into `mst` and flushes dirty `_mst_nodes` pages and
+/// `_mst_meta` once inside the caller's active SQLite transaction.
+pub(crate) fn insert_mst_keys_in_tx(
+    conn: &Connection,
+    mst: &mut Mst,
+    keys: impl IntoIterator<Item = MstKey>,
+) -> Result<(), LoamError> {
     let mut store = SqliteMstStore::new(conn);
-    mst.insert(&mut store, key)?;
-    let delta = mst.flush_dirty();
-    persist_flush_delta(conn, &delta)
+    let mut inserted_any = false;
+    for key in keys {
+        mst.insert(&mut store, key)?;
+        inserted_any = true;
+    }
+    if inserted_any {
+        let delta = mst.flush_dirty();
+        persist_flush_delta(conn, &delta)?;
+    }
+    Ok(())
 }
 
 /// Reads the committed 32-byte **MST** root hash from `_mst_meta`.

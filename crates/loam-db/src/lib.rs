@@ -22,6 +22,8 @@ pub(crate) mod mst_store;
 pub mod ops;
 /// Fluent [`Query`] builder and [`QueryParams`] parameter bindings.
 pub mod query;
+/// Pipelined causal materialization reactor types and state machine.
+pub mod reactor;
 /// Concurrent read-only WAL [`LoamReader`] connection.
 pub mod reader;
 /// Declarative **Collection** schema registration and **Present Table** DDL projection.
@@ -40,6 +42,10 @@ pub use engine::{
 pub use error::LoamError;
 pub use ops::{DocTarget, Reader, Writer};
 pub use query::{Query, QueryParams};
+pub use reactor::{
+    DEFAULT_REACTOR_BATCH_BLOCKS, DEFAULT_REACTOR_BATCH_WAIT, IngestReport, ReactorStatus,
+    ReactorWorkerConfig,
+};
 pub use reader::LoamReader;
 pub use schema::{CollectionSchema, DOC_ID_COLUMN, FieldDef, IndexDef};
 pub use tx::LoamTx;

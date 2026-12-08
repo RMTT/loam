@@ -28,6 +28,10 @@ pub enum LoamError {
     #[error("reader connection unavailable: {0}")]
     ReaderUnavailable(String),
 
+    /// Background reactor worker is unavailable (e.g. unnamed in-memory database without file backing).
+    #[error("background reactor worker unavailable: {0}")]
+    WorkerUnavailable(String),
+
     /// Read-only SQL primitive was given a mutating, DDL, or transaction-control statement.
     #[error("read-only query violation: {0}")]
     ReadOnly(String),
@@ -40,6 +44,10 @@ pub enum LoamError {
     /// Database file uses an unsupported on-disk storage format version.
     #[error("incompatible storage format: {0}")]
     IncompatibleStorageFormat(String),
+
+    /// Incoming **EventBlock** violated causal clock monotonicity (`parent.hlc_ts < child.hlc_ts`).
+    #[error("causal invariant violation: {0}")]
+    CausalViolation(String),
 
     /// Internal synchronization primitive was poisoned or worker failed.
     #[error("internal state error: {0}")]
