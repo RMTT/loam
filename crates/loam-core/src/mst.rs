@@ -12,7 +12,7 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::clock::Hlc;
-use crate::codec::{BinaryReader, put_u64};
+use crate::codec::{BinaryReader, put_u32, put_u64};
 use crate::error::CoreError;
 use crate::model::Cid;
 
@@ -219,7 +219,7 @@ impl MstNode {
     }
 
     /// Packs this node into compact binary bytes for `_mst_nodes.data`:
-    /// `entry_count: u16 | flags: u16 | subtree_count: u64 | entries (42B * N) | children`.
+    /// `entry_count: u32 | flags: u16 | subtree_count: u64 | entries (42B * N) | children`.
     ///
     /// For leaf nodes (`FLAG_IS_LEAF`), child pointers are omitted. For non-leaf nodes, each of
     /// the `entry_count + 1` slots encodes either an 8-byte `0` sentinel or `(node_id: u64,
@@ -227,7 +227,7 @@ impl MstNode {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidEncoding`] if `entries` is empty, exceeds `u16::MAX`, or
+    /// Returns [`CoreError::InvalidEncoding`] if `entries` is empty, exceeds `u32::MAX`, or
     /// `children.len() != entries.len() + 1`.
     pub fn pack(&self) -> Result<Vec<u8>, CoreError> {
         if self.entries.is_empty() {
@@ -242,16 +242,16 @@ impl MstNode {
                 self.entries.len() + 1
             )));
         }
-        let entry_count = u16::try_from(self.entries.len()).map_err(|_| {
+        let entry_count = u32::try_from(self.entries.len()).map_err(|_| {
             CoreError::InvalidEncoding(format!(
-                "MST node entry_count {} exceeds u16::MAX",
+                "MST node entry_count {} exceeds u32::MAX",
                 self.entries.len()
             ))
         })?;
         let is_leaf = self.is_leaf();
         let flags = if is_leaf { FLAG_IS_LEAF } else { 0 };
-        let mut buf = Vec::with_capacity(12 + self.entries.len() * MST_KEY_LEN);
-        buf.extend_from_slice(&entry_count.to_be_bytes());
+        let mut buf = Vec::with_capacity(14 + self.entries.len() * MST_KEY_LEN);
+        put_u32(&mut buf, entry_count);
         buf.extend_from_slice(&flags.to_be_bytes());
         put_u64(&mut buf, self.subtree_count);
         for key in &self.entries {
@@ -282,7 +282,9 @@ impl MstNode {
     /// with `expected_hash`.
     pub fn unpack(level: u32, expected_hash: [u8; 32], bytes: &[u8]) -> Result<Self, CoreError> {
         let mut reader = BinaryReader::new(bytes);
-        let entry_count = u16::from_be_bytes(reader.read_array::<2>()?) as usize;
+        let entry_count = usize::try_from(reader.read_u32()?).map_err(|_| {
+            CoreError::InvalidEncoding("MST node entry_count exceeds usize::MAX".to_string())
+        })?;
         if entry_count == 0 {
             return Err(CoreError::InvalidEncoding(
                 "MST node cannot have entry_count == 0".to_string(),

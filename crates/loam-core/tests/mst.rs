@@ -89,15 +89,22 @@ fn mst_key_42_byte_order_and_node_pack_round_trip() {
         Err(CoreError::InvalidEncoding(_))
     ));
     let mut bad_flags = leaf_bytes.clone();
-    bad_flags[2] = 0x80;
+    bad_flags[4] = 0x80;
     assert!(matches!(
         MstNode::unpack(0, leaf.hash, &bad_flags),
         Err(CoreError::InvalidEncoding(_))
     ));
-    let mut zero_entries = vec![0u8; 12];
-    zero_entries[3] = 1;
+    let mut zero_entries = vec![0u8; 14];
+    zero_entries[5] = 1;
     assert!(matches!(
         MstNode::unpack(0, leaf.hash, &zero_entries),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+    let mut oversized_entries = vec![0u8; 14];
+    oversized_entries[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+    oversized_entries[5] = 1;
+    assert!(matches!(
+        MstNode::unpack(0, leaf.hash, &oversized_entries),
         Err(CoreError::InvalidEncoding(_))
     ));
     assert!(matches!(
@@ -105,7 +112,7 @@ fn mst_key_42_byte_order_and_node_pack_round_trip() {
         Err(CoreError::InvalidEncoding(_))
     ));
     let mut bad_count = leaf_bytes.clone();
-    bad_count[11] = 99;
+    bad_count[13] = 99;
     assert!(matches!(
         MstNode::unpack(0, leaf.hash, &bad_count),
         Err(CoreError::InvalidEncoding(_))
