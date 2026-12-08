@@ -1,44 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Loam Logo">
   <defs>
     <clipPath id="loam-hex">
-      <path d="M 110.7 30.0
-               Q 128.0 20.0 145.3 30.0
-               L 204.7 64.0
-               Q 222.0 74.0 222.0 94.0
-               L 222.0 162.0
-               Q 222.0 182.0 204.7 192.0
-               L 145.3 226.0
-               Q 128.0 236.0 110.7 226.0
-               L 51.3 192.0
-               Q 34.0 182.0 34.0 162.0
-               L 34.0 94.0
-               Q 34.0 74.0 51.3 64.0
+      <path d="M 116.5 26.2
+               Q 128.0 20.0 139.5 26.2
+               L 209.5 63.8
+               Q 221.0 70.0 221.0 83.0
+               L 221.0 173.0
+               Q 221.0 186.0 209.5 192.2
+               L 139.5 229.8
+               Q 128.0 236.0 116.5 229.8
+               L 46.5 192.2
+               Q 35.0 186.0 35.0 173.0
+               L 35.0 83.0
+               Q 35.0 70.0 46.5 63.8
                Z" />
     </clipPath>
   </defs>
 
   <g clip-path="url(#loam-hex)">
-    <!-- Base surface: sage green (Present Table) -->
-    <rect x="28" y="16" width="200" height="224" fill="#4D9165" />
+    <!-- Top plane: sage green (Present Table) -->
+    <rect x="30" y="16" width="196" height="224" fill="#569367" />
 
-    <!-- Stratum 1: terracotta clay -->
-    <polygon points="28,70.5 128,128 228,70.5 228,244 28,244" fill="#BA6439" />
+    <!-- Stratum 1: warm terracotta clay -->
+    <polygon points="30,65.3 128,120.4 226,65.3 226,244 30,244" fill="#CA7B4B" />
 
-    <!-- Stratum 2: warm umber -->
-    <polygon points="28,106.5 128,164 228,106.5 228,244 28,244" fill="#5A3A24" />
+    <!-- Stratum 2: rich sienna -->
+    <polygon points="30,105.3 128,160.4 226,105.3 226,244 30,244" fill="#8F5634" />
 
-    <!-- Stratum 3: deep espresso loam -->
-    <polygon points="28,142.5 128,200 228,142.5 228,244 28,244" fill="#251B15" />
+    <!-- Stratum 3: warm walnut -->
+    <polygon points="30,144.9 128,200.0 226,144.9 226,244 30,244" fill="#5B3D2B" />
 
     <!-- Merkle Search Tree / root mark -->
-    <g stroke="#F6F2E9" stroke-width="10" stroke-linecap="round">
-      <line x1="128" y1="150" x2="92" y2="192" />
-      <line x1="128" y1="150" x2="164" y2="192" />
+    <g stroke="#F4EFE2" stroke-width="5.6" stroke-linecap="round">
+      <line x1="128.0" y1="144.7" x2="91.8" y2="186.7" />
+      <line x1="128.0" y1="144.7" x2="164.2" y2="186.7" />
     </g>
-    <g fill="#F6F2E9">
-      <circle cx="128" cy="150" r="15.5" />
-      <circle cx="92" cy="192" r="15.5" />
-      <circle cx="164" cy="192" r="15.5" />
+    <g fill="#F4EFE2">
+      <circle cx="128.0" cy="144.7" r="14.3" />
+      <circle cx="91.8" cy="186.7" r="14.3" />
+      <circle cx="164.2" cy="186.7" r="14.3" />
     </g>
   </g>
 </svg>
