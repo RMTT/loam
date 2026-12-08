@@ -1340,3 +1340,68 @@ fn register_and_ingest_after_worker_commit_preserve_materialized_frontier_and_do
 
     db.stop_reactor_worker().expect("stop worker");
 }
+
+#[test]
+fn background_worker_flushes_50_block_causal_chain_immediately_without_waiting_timer() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("chain_flush.db");
+    let (mut db, _) = open_file_replica(&path, 0x98, 1_000);
+    db.start_reactor_worker_with_config(ReactorWorkerConfig {
+        max_batch_blocks: 50,
+        max_batch_wait: Duration::from_secs(10),
+    })
+    .expect("start worker");
+
+    // Build a 50-block linear causal chain (`b0 -> b1 -> ... -> b49`) so `ready_queue` only ever
+    // holds 1 root (`b0`) while `b1..b49` sit in `pending_pool` awaiting cascade.
+    let mut chain = Vec::with_capacity(50);
+    let mut prev: Option<Cid> = None;
+    for i in 0..50u64 {
+        let block = EventBlock::new(
+            prev.into_iter().collect(),
+            BTreeMap::from([(
+                Task::id(format!("chain-{i}")).untyped(),
+                DocOp::Upsert(BTreeMap::from([
+                    ("title".to_string(), Value::Text(format!("C{i}"))),
+                    ("owner".to_string(), Value::Text("Chain".to_string())),
+                ])),
+            )]),
+            Hlc::new(30_000 + i, 0),
+            NodeId([0x99; 32]),
+        )
+        .expect("chain block");
+        prev = Some(block.cid);
+        chain.push(block);
+    }
+
+    // Ingest in two incremental chunks so the worker wakes when the remaining pending descendants
+    // extend the already-ready root to 50 cascadable blocks.
+    let started = Instant::now();
+    db.ingest_blocks(chain[..20].iter().cloned())
+        .expect("ingest first 20");
+    std::thread::sleep(Duration::from_millis(10));
+    db.ingest_blocks(chain[20..].iter().cloned())
+        .expect("ingest remaining 30");
+
+    let flushed = wait_until(Duration::from_secs(2), || {
+        db.reactor_status()
+            == ReactorStatus {
+                ready: 0,
+                pending: 0,
+            }
+    });
+    assert!(
+        flushed && started.elapsed() < Duration::from_secs(2),
+        "50-block causal chain must flush immediately without waiting for the 10s batch timer"
+    );
+    assert_eq!(
+        db.get(&Task::id("chain-49"))
+            .expect("get chain-49")
+            .expect("live")
+            .title,
+        "C49"
+    );
+    assert_eq!(db.materialized_frontier(), vec![chain[49].cid]);
+
+    db.stop_reactor_worker().expect("stop worker");
+}

@@ -226,17 +226,34 @@ pub struct LoamDb {
     conn: Connection,
     db_path: Option<PathBuf>,
     config: LoamConfig,
-    hlc: Hlc,
     hook_state: Arc<Mutex<HookState>>,
     catalog: CollectionCatalog,
-    doc_meta: RollbackCache<DocMetaStore>,
+    cache: ReplicaCache,
     zstd_compressor: zstd::bulk::Compressor<'static>,
-    frontier: BTreeSet<Cid>,
     mst: RollbackCache<Mst>,
     reactor: Arc<ReactorShared>,
-    seen_meta_gen: u64,
     worker: Option<ReactorWorkerHandle>,
     query_only_depth: Cell<usize>,
+}
+
+struct ReplicaCache {
+    doc_meta: RollbackCache<DocMetaStore>,
+    frontier: BTreeSet<Cid>,
+    hlc: Hlc,
+    seen_commit_gen: u64,
+}
+
+impl ReplicaCache {
+    fn sync_in_tx(&mut self, conn: &Connection, reactor: &ReactorShared) -> Result<(), LoamError> {
+        let current_gen = reactor.commit_gen()?;
+        if current_gen != self.seen_commit_gen {
+            self.doc_meta.replace(DocMetaStore::load(conn)?);
+            self.frontier = load_frontier(conn)?;
+            self.hlc.observe(load_max_history_hlc(conn)?);
+            self.seen_commit_gen = current_gen;
+        }
+        Ok(())
+    }
 }
 
 impl LoamDb {
@@ -322,15 +339,17 @@ impl LoamDb {
             conn,
             db_path,
             config,
-            hlc,
             hook_state,
             catalog,
-            doc_meta: RollbackCache::new(doc_meta),
+            cache: ReplicaCache {
+                doc_meta: RollbackCache::new(doc_meta),
+                frontier,
+                hlc,
+                seen_commit_gen: 0,
+            },
             zstd_compressor,
-            frontier,
             mst: RollbackCache::new(mst),
             reactor,
-            seen_meta_gen: 0,
             worker: None,
             query_only_depth: Cell::new(0),
         })
@@ -409,20 +428,10 @@ impl LoamDb {
         let reactor = Arc::clone(&self.reactor);
         let _write_guard = reactor.lock_write();
         let conn = &self.conn;
-        let doc_meta_ref = &mut self.doc_meta;
-        let frontier_ref = &mut self.frontier;
-        let hlc_ref = &mut self.hlc;
-        let seen_gen_ref = &mut self.seen_meta_gen;
+        let cache = &mut self.cache;
         let apply_res = with_immediate_tx(conn, |conn| {
-            sync_foreground_caches_in_tx(
-                conn,
-                &reactor,
-                doc_meta_ref,
-                frontier_ref,
-                hlc_ref,
-                seen_gen_ref,
-            )?;
-            let doc_meta = doc_meta_ref.ensure_loaded(|| DocMetaStore::load(conn))?;
+            cache.sync_in_tx(conn, &reactor)?;
+            let doc_meta = cache.doc_meta.ensure_loaded(|| DocMetaStore::load(conn))?;
             for ddl in &ddl_statements {
                 conn.execute_batch(ddl)?;
             }
@@ -434,14 +443,15 @@ impl LoamDb {
         let col_id = match apply_res {
             Ok(id) => id,
             Err(err) => {
-                self.doc_meta
+                self.cache
+                    .doc_meta
                     .reload_best_effort(|| DocMetaStore::load(&self.conn));
                 return Err(err);
             }
         };
 
         let shared = self.catalog.upsert(target_schema, col_id);
-        self.seen_meta_gen = reactor.record_catalog_update(self.catalog.clone())?;
+        self.cache.seen_commit_gen = reactor.record_catalog_update(self.catalog.clone())?;
         let mut guard = self
             .hook_state
             .lock()
@@ -539,8 +549,8 @@ impl LoamDb {
                 if let Err(e) = self.conn.execute_batch("COMMIT;") {
                     return Err(self.abort_tx(LoamError::Sqlite(e)));
                 }
-                self.frontier = next_frontier.clone();
-                self.seen_meta_gen =
+                self.cache.frontier = next_frontier.clone();
+                self.cache.seen_commit_gen =
                     reactor.record_local_tx_commit(block_cid, block_hlc, next_frontier)?;
                 Ok(out)
             }
@@ -571,20 +581,14 @@ impl LoamDb {
     }
 
     fn sync_from_worker_in_tx(&mut self) -> Result<(), LoamError> {
-        sync_foreground_caches_in_tx(
-            &self.conn,
-            &self.reactor,
-            &mut self.doc_meta,
-            &mut self.frontier,
-            &mut self.hlc,
-            &mut self.seen_meta_gen,
-        )
+        self.cache.sync_in_tx(&self.conn, &self.reactor)
     }
 
     fn recover_after_rollback(&mut self) {
         let conn = &self.conn;
         self.mst.reload_best_effort(|| reload_mst(conn));
-        self.doc_meta
+        self.cache
+            .doc_meta
             .reload_best_effort(|| DocMetaStore::load(conn));
     }
 
@@ -594,7 +598,10 @@ impl LoamDb {
     ) -> Result<(BTreeSet<Cid>, Cid, Hlc), LoamError> {
         let conn = &self.conn;
         let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
-        let doc_meta = self.doc_meta.ensure_loaded(|| DocMetaStore::load(conn))?;
+        let doc_meta = self
+            .cache
+            .doc_meta
+            .ensure_loaded(|| DocMetaStore::load(conn))?;
 
         let mut mutations = coalesced.mutations;
         let mut revived_dormant: HashMap<Id, DocState> = HashMap::new();
@@ -610,8 +617,8 @@ impl LoamDb {
             }
         }
 
-        let hlc = self.hlc.tick(self.config.clock.now_ms())?;
-        let parents: Vec<Cid> = self.frontier.iter().copied().collect();
+        let hlc = self.cache.hlc.tick(self.config.clock.now_ms())?;
+        let parents: Vec<Cid> = self.cache.frontier.iter().copied().collect();
         let block = EventBlock::new(parents, mutations, hlc, self.config.node_id)?;
         let stamp = LwwStamp::new(block.hlc_ts, block.node_id);
         let local_peer_id = doc_meta.intern_peer(conn, block.node_id)?;
@@ -702,7 +709,7 @@ impl LoamDb {
     pub fn materialized_frontier(&self) -> Vec<Cid> {
         self.reactor
             .frontier()
-            .unwrap_or_else(|| self.frontier.iter().copied().collect())
+            .unwrap_or_else(|| self.cache.frontier.iter().copied().collect())
     }
 
     /// Returns the current counts of causally ready and pending unmaterialized **EventBlock**s in
@@ -799,7 +806,7 @@ impl LoamDb {
         worker_conn.pragma_update(None, "busy_timeout", 5000)?;
         configure_wal_pragmas(&worker_conn, &self.config, false)?;
 
-        let initial_gen = self.reactor.meta_gen()?;
+        let initial_gen = self.reactor.commit_gen()?;
         let handle = ReactorWorkerHandle::spawn(
             worker_conn,
             Arc::clone(&self.reactor),
@@ -882,7 +889,10 @@ impl LoamDb {
         let persist_res = (|| -> Result<(), LoamError> {
             let conn = &self.conn;
             let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
-            let doc_meta = self.doc_meta.ensure_loaded(|| DocMetaStore::load(conn))?;
+            let doc_meta = self
+                .cache
+                .doc_meta
+                .ensure_loaded(|| DocMetaStore::load(conn))?;
 
             for block in &new_blocks {
                 let peer_id = doc_meta.intern_peer(conn, block.node_id)?;
@@ -904,10 +914,10 @@ impl LoamDb {
         }
 
         for block in &new_blocks {
-            self.hlc.observe(block.hlc_ts);
+            self.cache.hlc.observe(block.hlc_ts);
         }
         let (ready, pending, next_gen) = reactor.register_ingested_batch(&new_blocks)?;
-        self.seen_meta_gen = next_gen;
+        self.cache.seen_commit_gen = next_gen;
 
         Ok(IngestReport {
             ready,
@@ -947,14 +957,14 @@ impl LoamDb {
         let Some((applied, next_frontier)) = reactor.execute_materialization_batch(
             &self.conn,
             Some(&self.catalog),
-            &mut self.doc_meta,
-            &mut self.seen_meta_gen,
+            &mut self.cache.doc_meta,
+            &mut self.cache.seen_commit_gen,
             max_blocks,
         )?
         else {
             return Ok(0);
         };
-        self.frontier = next_frontier;
+        self.cache.frontier = next_frontier;
         Ok(applied)
     }
 
@@ -1198,24 +1208,6 @@ fn configure_wal_pragmas(
     conn.pragma_update(None, "synchronous", config.synchronous.pragma_str())?;
     let clamped_ckpt = i32::try_from(config.wal_autocheckpoint).unwrap_or(i32::MAX);
     conn.pragma_update(None, "wal_autocheckpoint", clamped_ckpt)?;
-    Ok(())
-}
-
-fn sync_foreground_caches_in_tx(
-    conn: &Connection,
-    reactor: &ReactorShared,
-    doc_meta: &mut RollbackCache<DocMetaStore>,
-    frontier: &mut BTreeSet<Cid>,
-    hlc: &mut Hlc,
-    seen_meta_gen: &mut u64,
-) -> Result<(), LoamError> {
-    let current_gen = reactor.meta_gen()?;
-    if current_gen != *seen_meta_gen {
-        doc_meta.replace(DocMetaStore::load(conn)?);
-        *frontier = load_frontier(conn)?;
-        hlc.observe(load_max_history_hlc(conn)?);
-        *seen_meta_gen = current_gen;
-    }
     Ok(())
 }
 

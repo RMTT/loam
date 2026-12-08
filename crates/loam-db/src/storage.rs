@@ -1,16 +1,18 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 use std::sync::Arc;
 
 use loam_core::codec::{decode_parents, encode_parents};
-use loam_core::{Cid, CoreError, DocOp, EventBlock, Hlc, LwwStamp, NodeId};
+use loam_core::{Cid, CoreError, DocOp, EventBlock, Hlc, LwwStamp, NodeId, Value};
 use rusqlite::types::{ToSqlOutput, ValueRef};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::doc_state::{DocMetaSummary, DocStamps, FieldStamp, InlineMetaRow, PeerId, PeerLookup};
+use crate::doc_state::{
+    DocMetaSummary, DocStamps, DocState, FieldStamp, InlineMetaRow, PeerId, PeerLookup,
+};
 use crate::error::LoamError;
-use crate::hooks::LiveUpdateCapture;
+use crate::hooks::{LiveUpdateCapture, value_ref_to_value};
 use crate::mst_store::init_mst_tables;
 use crate::schema::{
     CollectionSchema, DOC_ID_COLUMN, LOAM_DELTAS_COLUMN, LOAM_FLAGS_COLUMN, LOAM_HLC_COLUMN,
@@ -35,9 +37,9 @@ pub(crate) struct CollectionId(pub(crate) i64);
 pub(crate) struct CatalogEntry {
     pub(crate) id: CollectionId,
     pub(crate) update_inline_meta_sql: String,
-    pub(crate) select_live_doc_sql: String,
-    pub(crate) upsert_live_doc_sql: String,
-    pub(crate) delete_live_doc_sql: String,
+    select_live_doc_sql: String,
+    upsert_live_doc_sql: String,
+    delete_live_doc_sql: String,
     pub(crate) field_indices: HashMap<String, usize>,
 }
 
@@ -107,6 +109,98 @@ impl CatalogEntry {
             delete_live_doc_sql,
             field_indices,
         }
+    }
+
+    pub(crate) fn load_live_doc_state(
+        &self,
+        conn: &Connection,
+        doc_meta: &mut DocMetaStore,
+        schema: &CollectionSchema,
+        doc_id: &str,
+    ) -> Result<Option<DocState>, LoamError> {
+        let mut stmt = conn.prepare_cached(&self.select_live_doc_sql)?;
+        let row = stmt
+            .query_row(params![doc_id], |r| {
+                let hlc_bytes: Vec<u8> = r.get(0)?;
+                let peer_id: i64 = r.get(1)?;
+                let flags: i64 = r.get(2)?;
+                let deltas: Option<Vec<u8>> = r.get(3)?;
+                let mut decoded_vals = BTreeMap::new();
+                let mut val_err: Option<String> = None;
+                for (idx, field_def) in schema.fields.iter().enumerate() {
+                    let raw = r.get_ref(4 + idx)?;
+                    match value_ref_to_value(raw, field_def.field_type) {
+                        Ok(v) => {
+                            decoded_vals.insert(field_def.name.clone(), v);
+                        }
+                        Err(e) => {
+                            val_err =
+                                Some(format!("column '{}.{}': {e}", schema.name, field_def.name));
+                            break;
+                        }
+                    }
+                }
+                Ok((hlc_bytes, peer_id, flags, deltas, decoded_vals, val_err))
+            })
+            .optional()?;
+
+        let Some((hlc_bytes, peer_id, flags, deltas, values, val_err)) = row else {
+            return Ok(None);
+        };
+        if let Some(err) = val_err {
+            return Err(LoamError::Core(CoreError::InvalidEncoding(err)));
+        }
+        let inline = InlineMetaRow {
+            base_hlc: Hlc::from_slice(&hlc_bytes)?,
+            base_peer_id: PeerId(peer_id),
+            flags,
+            deltas,
+        };
+        let stamps = doc_meta.decode_inline_stamps(conn, &inline, schema)?;
+        Ok(Some(DocState::from_live_stamps_and_values(
+            &stamps, &values,
+        )))
+    }
+
+    pub(crate) fn upsert_live_doc(
+        &self,
+        conn: &Connection,
+        schema: &CollectionSchema,
+        doc_id: &str,
+        inline_meta: &InlineMetaRow,
+        doc_state: &DocState,
+    ) -> Result<(), LoamError> {
+        let hlc_bytes = inline_meta.base_hlc.to_bytes();
+        let resolved_vals: Vec<Value> = schema
+            .fields
+            .iter()
+            .map(|f| doc_state.resolved_field(&f.name).unwrap_or(Value::Null))
+            .collect();
+
+        let mut params_vec: Vec<ToSqlOutput<'_>> = Vec::with_capacity(5 + resolved_vals.len());
+        params_vec.push(ToSqlOutput::Borrowed(ValueRef::Text(doc_id.as_bytes())));
+        params_vec.push(ToSqlOutput::Borrowed(ValueRef::Blob(&hlc_bytes)));
+        params_vec.push(ToSqlOutput::Borrowed(ValueRef::Integer(
+            inline_meta.base_peer_id.0,
+        )));
+        params_vec.push(ToSqlOutput::Borrowed(ValueRef::Integer(inline_meta.flags)));
+        params_vec.push(match inline_meta.deltas.as_deref() {
+            Some(bytes) => ToSqlOutput::Borrowed(ValueRef::Blob(bytes)),
+            None => ToSqlOutput::Borrowed(ValueRef::Null),
+        });
+        for val in &resolved_vals {
+            params_vec.push(value_to_sql(val)?);
+        }
+
+        let mut stmt = conn.prepare_cached(&self.upsert_live_doc_sql)?;
+        stmt.execute(rusqlite::params_from_iter(params_vec))?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_live_doc(&self, conn: &Connection, doc_id: &str) -> Result<(), LoamError> {
+        let mut stmt = conn.prepare_cached(&self.delete_live_doc_sql)?;
+        stmt.execute(params![doc_id])?;
+        Ok(())
     }
 }
 
@@ -862,6 +956,19 @@ struct StoredHistoryRow {
     is_stable: i64,
 }
 
+impl StoredHistoryRow {
+    fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            cid_vec: r.get(0)?,
+            parents_blob: r.get(1)?,
+            stored_ops_blob: r.get(2)?,
+            hlc_blob: r.get(3)?,
+            node_vec: r.get(4)?,
+            is_stable: r.get(5)?,
+        })
+    }
+}
+
 fn decode_history_row(row: StoredHistoryRow) -> Result<(EventBlock, bool), LoamError> {
     let cid = Cid::from_slice(&row.cid_vec)?;
     let node_id = NodeId::from_slice(&row.node_vec)?;
@@ -883,16 +990,7 @@ pub(crate) fn load_history_block_by_cid(
          WHERE h.cid = ?1",
     )?;
     let row = stmt
-        .query_row(params![cid.0.as_slice()], |r| {
-            Ok(StoredHistoryRow {
-                cid_vec: r.get(0)?,
-                parents_blob: r.get(1)?,
-                stored_ops_blob: r.get(2)?,
-                hlc_blob: r.get(3)?,
-                node_vec: r.get(4)?,
-                is_stable: r.get(5)?,
-            })
-        })
+        .query_row(params![cid.0.as_slice()], StoredHistoryRow::from_row)
         .optional()?;
     let Some(row) = row else {
         return Err(LoamError::Internal(format!(
@@ -919,16 +1017,7 @@ pub(crate) fn load_history_blocks(conn: &Connection) -> Result<Vec<EventBlock>, 
          JOIN _loam_peers p ON p.peer_id = h.peer_id
          ORDER BY h.hlc_ts ASC, h.cid ASC",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(StoredHistoryRow {
-            cid_vec: row.get(0)?,
-            parents_blob: row.get(1)?,
-            stored_ops_blob: row.get(2)?,
-            hlc_blob: row.get(3)?,
-            node_vec: row.get(4)?,
-            is_stable: row.get(5)?,
-        })
-    })?;
+    let rows = stmt.query_map([], StoredHistoryRow::from_row)?;
 
     let mut blocks = Vec::new();
     for item in rows {
