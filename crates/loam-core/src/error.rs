@@ -1,3 +1,5 @@
+use std::convert::Infallible;
+
 use thiserror::Error;
 
 /// Errors produced by `loam-core` codecs and Hybrid Logical Clocks.
@@ -14,4 +16,10 @@ pub enum CoreError {
     /// Hybrid Logical Clock value overflowed or violated bit-layout invariants.
     #[error("invalid HLC timestamp: {0}")]
     InvalidHlc(String),
+}
+
+impl From<Infallible> for CoreError {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
 }

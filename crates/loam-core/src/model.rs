@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::clock::{Hlc, NodeId};
 use crate::codec::{decode_mutations, decode_parents, encode_mutations, encode_parents};
 use crate::error::CoreError;
-use crate::map::{LoamMap, LoamMapKey, LoamValue, MapDelta};
+use crate::map::{LoamMap, MapDelta, MapKey};
 
 /// 32-byte SHA-256 content identifier for an [`EventBlock`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -192,9 +192,9 @@ impl From<&[u8]> for Value {
     }
 }
 
-impl<K: LoamMapKey, V: LoamValue> From<LoamMap<K, V>> for Value {
+impl<K: Into<MapKey>, V: Into<Value>> From<LoamMap<K, V>> for Value {
     fn from(v: LoamMap<K, V>) -> Self {
-        Self::Map(v.to_untyped())
+        Self::Map(v.into_untyped())
     }
 }
 
@@ -215,6 +215,106 @@ impl<T: Into<Self>> From<Option<T>> for Value {
         match v {
             Some(inner) => inner.into(),
             None => Self::Null,
+        }
+    }
+}
+
+macro_rules! impl_direct_try_from_value {
+    ($($ty:ty => $variant:ident),+ $(,)?) => {
+        $(
+            impl TryFrom<Value> for $ty {
+                type Error = CoreError;
+
+                fn try_from(value: Value) -> Result<Self, Self::Error> {
+                    match value {
+                        Value::$variant(v) => Ok(v),
+                        other => Err(CoreError::InvalidEncoding(format!(
+                            "expected {} Value, got {other:?}",
+                            stringify!($ty)
+                        ))),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_narrow_int_try_from_value {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl TryFrom<Value> for $ty {
+                type Error = CoreError;
+
+                fn try_from(value: Value) -> Result<Self, Self::Error> {
+                    match value {
+                        Value::Integer(v) => Self::try_from(v).map_err(|_| {
+                            CoreError::InvalidEncoding(format!(
+                                "Value integer {v} out of {} range",
+                                stringify!($ty)
+                            ))
+                        }),
+                        other => Err(CoreError::InvalidEncoding(format!(
+                            "expected {} Value, got {other:?}",
+                            stringify!($ty)
+                        ))),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_direct_try_from_value!(
+    bool => Bool,
+    i64 => Integer,
+    f64 => Real,
+    String => Text,
+    Vec<u8> => Bytes,
+);
+impl_narrow_int_try_from_value!(i32, u32);
+
+impl<T: CollectionName> TryFrom<Value> for Id<T> {
+    type Error = CoreError;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Text(s) => Ok(Self::from_parts(T::collection_name(), s)),
+            other => Err(CoreError::InvalidEncoding(format!(
+                "expected Id Value::Text, got {other:?}"
+            ))),
+        }
+    }
+}
+
+impl<K, V> TryFrom<Value> for LoamMap<K, V>
+where
+    K: Ord + TryFrom<MapKey>,
+    K::Error: Into<CoreError>,
+    V: TryFrom<Value>,
+    V::Error: Into<CoreError>,
+{
+    type Error = CoreError;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Map(m) => Self::from_untyped(m),
+            other => Err(CoreError::InvalidEncoding(format!(
+                "expected LoamMap Value, got {other:?}"
+            ))),
+        }
+    }
+}
+
+impl<T> TryFrom<Value> for Option<T>
+where
+    T: TryFrom<Value, Error = CoreError>,
+{
+    type Error = CoreError;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Null => Ok(None),
+            other => T::try_from(other).map(Some),
         }
     }
 }
@@ -308,7 +408,7 @@ impl<K: Into<String>, V: Into<Value>> FromIterator<(K, V)> for Fields {
 /// Static **Collection** name metadata implemented automatically by `#[collection]`.
 ///
 /// Serves as the supertrait of `loam_db::Document` and enables typed [`Id<T>`] values to
-/// round-trip as [`crate::LoamMapKey`] and [`crate::LoamValue`] inside typed
+/// round-trip through [`TryFrom<MapKey>`] and [`TryFrom<Value>`] inside typed
 /// [`crate::LoamMap<K, V>`] fields without depending on `loam-db`.
 pub trait CollectionName {
     /// Returns the static SQLite **Present Table** / **Collection** name for this document type.

@@ -261,3 +261,69 @@ fn value_map_and_doc_op_patch_binary_codec_and_event_block_cid_round_trip() {
     unsorted.parents = vec![loam_core::Cid([2u8; 32]), loam_core::Cid([1u8; 32])];
     assert!(unsorted.verify().is_err());
 }
+
+#[test]
+fn std_try_from_conversions_and_custom_types_work_with_loam_map() {
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct RoleKey(String);
+
+    impl From<RoleKey> for MapKey {
+        fn from(k: RoleKey) -> Self {
+            Self::Text(k.0)
+        }
+    }
+
+    impl TryFrom<MapKey> for RoleKey {
+        type Error = CoreError;
+
+        fn try_from(key: MapKey) -> Result<Self, Self::Error> {
+            String::try_from(key).map(Self)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Score(u32);
+
+    impl From<Score> for Value {
+        fn from(s: Score) -> Self {
+            Self::from(s.0)
+        }
+    }
+
+    impl TryFrom<Value> for Score {
+        type Error = CoreError;
+
+        fn try_from(val: Value) -> Result<Self, Self::Error> {
+            u32::try_from(val).map(Self)
+        }
+    }
+
+    // Direct TryFrom<MapKey> / TryFrom<Value> conversions and error paths.
+    assert_eq!(i32::try_from(MapKey::Integer(42)).unwrap(), 42);
+    assert!(matches!(
+        u32::try_from(MapKey::Integer(-1)),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+    assert_eq!(String::try_from(Value::from("ok")).unwrap(), "ok");
+    assert_eq!(Option::<i64>::try_from(Value::Null).unwrap(), None);
+    assert_eq!(Option::<i64>::try_from(Value::Integer(7)).unwrap(), Some(7));
+    assert!(matches!(
+        u32::try_from(Value::Integer(i64::from(u32::MAX) + 1)),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    // Custom types implementing only std From/TryFrom round-trip in typed and optional LoamMaps.
+    let map: LoamMap<RoleKey, Option<Score>> = LoamMap::from([
+        (RoleKey("admin".to_string()), Some(Score(100))),
+        (RoleKey("guest".to_string()), None),
+    ]);
+    let bytes = map.to_bytes().unwrap();
+    let decoded = LoamMap::<RoleKey, Option<Score>>::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, map);
+
+    let as_val = Value::from(map.clone());
+    assert_eq!(
+        LoamMap::<RoleKey, Option<Score>>::try_from(as_val).unwrap(),
+        map
+    );
+}

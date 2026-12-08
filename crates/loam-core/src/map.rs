@@ -95,41 +95,25 @@ impl From<&[u8]> for MapKey {
     }
 }
 
-impl<T: CollectionName> From<Id<T>> for MapKey {
+impl<T> From<Id<T>> for MapKey {
     fn from(v: Id<T>) -> Self {
         Self::Text(v.as_str().to_owned())
     }
 }
 
-impl<T: CollectionName> From<&Id<T>> for MapKey {
+impl<T> From<&Id<T>> for MapKey {
     fn from(v: &Id<T>) -> Self {
         Self::Text(v.as_str().to_owned())
     }
 }
 
-/// Trait for key types supported inside a typed [`LoamMap<K, V>`].
-pub trait LoamMapKey: Ord + Clone {
-    /// Converts this typed key into a canonical [`MapKey`].
-    fn to_map_key(&self) -> MapKey;
-
-    /// Converts a canonical [`MapKey`] into this typed key.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::InvalidEncoding`] if the stored key variant or integer range does not
-    /// match `Self`.
-    fn from_map_key(key: MapKey) -> Result<Self, CoreError>;
-}
-
-macro_rules! impl_direct_loam_map_key {
+macro_rules! impl_direct_try_from_map_key {
     ($($ty:ty => $variant:ident),+ $(,)?) => {
         $(
-            impl LoamMapKey for $ty {
-                fn to_map_key(&self) -> MapKey {
-                    MapKey::from(self.clone())
-                }
+            impl TryFrom<MapKey> for $ty {
+                type Error = CoreError;
 
-                fn from_map_key(key: MapKey) -> Result<Self, CoreError> {
+                fn try_from(key: MapKey) -> Result<Self, Self::Error> {
                     match key {
                         MapKey::$variant(v) => Ok(v),
                         other => Err(CoreError::InvalidEncoding(format!(
@@ -143,15 +127,13 @@ macro_rules! impl_direct_loam_map_key {
     };
 }
 
-macro_rules! impl_narrow_int_loam_map_key {
+macro_rules! impl_narrow_int_try_from_map_key {
     ($($ty:ty),+ $(,)?) => {
         $(
-            impl LoamMapKey for $ty {
-                fn to_map_key(&self) -> MapKey {
-                    MapKey::from(*self)
-                }
+            impl TryFrom<MapKey> for $ty {
+                type Error = CoreError;
 
-                fn from_map_key(key: MapKey) -> Result<Self, CoreError> {
+                fn try_from(key: MapKey) -> Result<Self, Self::Error> {
                     match key {
                         MapKey::Integer(v) => Self::try_from(v).map_err(|_| {
                             CoreError::InvalidEncoding(format!(
@@ -170,199 +152,24 @@ macro_rules! impl_narrow_int_loam_map_key {
     };
 }
 
-impl LoamMapKey for MapKey {
-    fn to_map_key(&self) -> MapKey {
-        self.clone()
-    }
-
-    fn from_map_key(key: MapKey) -> Result<Self, CoreError> {
-        Ok(key)
-    }
-}
-
-impl_direct_loam_map_key!(
+impl_direct_try_from_map_key!(
     bool => Bool,
     i64 => Integer,
     String => Text,
     Vec<u8> => Bytes,
 );
-impl_narrow_int_loam_map_key!(i32, u32);
+impl_narrow_int_try_from_map_key!(i32, u32);
 
-impl<T: CollectionName> LoamMapKey for Id<T> {
-    fn to_map_key(&self) -> MapKey {
-        MapKey::from(self)
-    }
+impl<T: CollectionName> TryFrom<MapKey> for Id<T> {
+    type Error = CoreError;
 
-    fn from_map_key(key: MapKey) -> Result<Self, CoreError> {
+    fn try_from(key: MapKey) -> Result<Self, Self::Error> {
         match key {
             MapKey::Text(s) => Ok(Self::from_parts(T::collection_name(), s)),
             other => Err(CoreError::InvalidEncoding(format!(
                 "expected Id MapKey::Text, got {other:?}"
             ))),
         }
-    }
-}
-
-/// Trait for value types supported inside a typed [`LoamMap<K, V>`].
-pub trait LoamValue: Clone {
-    /// Converts this typed value into a canonical [`Value`].
-    fn into_loam_value(self) -> Value;
-
-    /// Converts a canonical [`Value`] into this typed value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::InvalidEncoding`] if the stored value variant, integer range, or
-    /// nested map schema does not match `Self`.
-    fn from_loam_value(value: Value) -> Result<Self, CoreError>;
-}
-
-macro_rules! impl_direct_loam_value {
-    ($($ty:ty => $variant:ident),+ $(,)?) => {
-        $(
-            impl LoamValue for $ty {
-                fn into_loam_value(self) -> Value {
-                    Value::from(self)
-                }
-
-                fn from_loam_value(value: Value) -> Result<Self, CoreError> {
-                    match value {
-                        Value::$variant(v) => Ok(v),
-                        other => Err(CoreError::InvalidEncoding(format!(
-                            "expected {} Value, got {other:?}",
-                            stringify!($ty)
-                        ))),
-                    }
-                }
-            }
-        )+
-    };
-}
-
-macro_rules! impl_narrow_int_loam_value {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl LoamValue for $ty {
-                fn into_loam_value(self) -> Value {
-                    Value::from(self)
-                }
-
-                fn from_loam_value(value: Value) -> Result<Self, CoreError> {
-                    match value {
-                        Value::Integer(v) => Self::try_from(v).map_err(|_| {
-                            CoreError::InvalidEncoding(format!(
-                                "Value integer {v} out of {} range",
-                                stringify!($ty)
-                            ))
-                        }),
-                        other => Err(CoreError::InvalidEncoding(format!(
-                            "expected {} Value, got {other:?}",
-                            stringify!($ty)
-                        ))),
-                    }
-                }
-            }
-        )+
-    };
-}
-
-fn opt_into_loam_value<V: LoamValue>(opt: Option<V>) -> Value {
-    match opt {
-        Some(v) => v.into_loam_value(),
-        None => Value::Null,
-    }
-}
-
-fn opt_from_loam_value<V: LoamValue>(value: Value) -> Result<Option<V>, CoreError> {
-    match value {
-        Value::Null => Ok(None),
-        other => Ok(Some(V::from_loam_value(other)?)),
-    }
-}
-
-macro_rules! impl_opt_loam_value {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl LoamValue for Option<$ty> {
-                fn into_loam_value(self) -> Value {
-                    opt_into_loam_value(self)
-                }
-
-                fn from_loam_value(value: Value) -> Result<Self, CoreError> {
-                    opt_from_loam_value(value)
-                }
-            }
-        )+
-    };
-}
-
-impl LoamValue for Value {
-    fn into_loam_value(self) -> Value {
-        self
-    }
-
-    fn from_loam_value(value: Value) -> Result<Self, CoreError> {
-        Ok(value)
-    }
-}
-
-impl_direct_loam_value!(
-    bool => Bool,
-    i64 => Integer,
-    f64 => Real,
-    String => Text,
-    Vec<u8> => Bytes,
-);
-impl_narrow_int_loam_value!(i32, u32);
-impl_opt_loam_value!(bool, i64, i32, u32, f64, String, Vec<u8>);
-
-impl<T: CollectionName> LoamValue for Id<T> {
-    fn into_loam_value(self) -> Value {
-        Value::from(self)
-    }
-
-    fn from_loam_value(value: Value) -> Result<Self, CoreError> {
-        match value {
-            Value::Text(s) => Ok(Self::from_parts(T::collection_name(), s)),
-            other => Err(CoreError::InvalidEncoding(format!(
-                "expected Id Value::Text, got {other:?}"
-            ))),
-        }
-    }
-}
-
-impl<T: CollectionName> LoamValue for Option<Id<T>> {
-    fn into_loam_value(self) -> Value {
-        opt_into_loam_value(self)
-    }
-
-    fn from_loam_value(value: Value) -> Result<Self, CoreError> {
-        opt_from_loam_value(value)
-    }
-}
-
-impl<K: LoamMapKey, V: LoamValue> LoamValue for LoamMap<K, V> {
-    fn into_loam_value(self) -> Value {
-        Value::from(self)
-    }
-
-    fn from_loam_value(value: Value) -> Result<Self, CoreError> {
-        match value {
-            Value::Map(m) => Self::from_untyped(m),
-            other => Err(CoreError::InvalidEncoding(format!(
-                "expected LoamMap Value, got {other:?}"
-            ))),
-        }
-    }
-}
-
-impl<K: LoamMapKey, V: LoamValue> LoamValue for Option<LoamMap<K, V>> {
-    fn into_loam_value(self) -> Value {
-        opt_into_loam_value(self)
-    }
-
-    fn from_loam_value(value: Value) -> Result<Self, CoreError> {
-        opt_from_loam_value(value)
     }
 }
 
@@ -419,31 +226,38 @@ impl<K, V> LoamMap<K, V> {
     }
 }
 
-impl<K: LoamMapKey, V: LoamValue> LoamMap<K, V> {
+impl<K, V> LoamMap<K, V>
+where
+    K: Into<MapKey>,
+    V: Into<Value>,
+{
+    /// Consumes this map and converts it into an untyped canonical [`LoamMap`]
+    /// (`LoamMap<MapKey, Value>`).
+    #[must_use]
+    pub fn into_untyped(self) -> LoamMap {
+        LoamMap(
+            self.0
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        )
+    }
+}
+
+impl<K, V> LoamMap<K, V>
+where
+    K: Clone + Into<MapKey>,
+    V: Clone + Into<Value>,
+{
     /// Converts this map into an untyped canonical [`LoamMap`] (`LoamMap<MapKey, Value>`).
     #[must_use]
     pub fn to_untyped(&self) -> LoamMap {
         LoamMap(
             self.0
                 .iter()
-                .map(|(k, v)| (k.to_map_key(), v.clone().into_loam_value()))
+                .map(|(k, v)| (k.clone().into(), v.clone().into()))
                 .collect(),
         )
-    }
-
-    /// Converts an untyped canonical [`LoamMap`] into a typed [`LoamMap<K, V>`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::InvalidEncoding`] if any key or value cannot be converted to `K` or `V`.
-    pub fn from_untyped(map: LoamMap) -> Result<Self, CoreError> {
-        let mut out = BTreeMap::new();
-        for (k, v) in map.0 {
-            let typed_k = K::from_map_key(k)?;
-            let typed_v = V::from_loam_value(v)?;
-            out.insert(typed_k, typed_v);
-        }
-        Ok(Self(out))
     }
 
     /// Serializes this [`LoamMap`] into canonical binary bytes for SQLite `BLOB` **Present Table**
@@ -455,6 +269,29 @@ impl<K: LoamMapKey, V: LoamValue> LoamMap<K, V> {
     /// or nesting depth exceeds [`MAX_MAP_DEPTH`].
     pub fn to_bytes(&self) -> Result<Vec<u8>, CoreError> {
         encode_map(&self.to_untyped())
+    }
+}
+
+impl<K, V> LoamMap<K, V>
+where
+    K: Ord + TryFrom<MapKey>,
+    K::Error: Into<CoreError>,
+    V: TryFrom<Value>,
+    V::Error: Into<CoreError>,
+{
+    /// Converts an untyped canonical [`LoamMap`] into a typed [`LoamMap<K, V>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidEncoding`] if any key or value cannot be converted to `K` or `V`.
+    pub fn from_untyped(map: LoamMap) -> Result<Self, CoreError> {
+        let mut out = BTreeMap::new();
+        for (k, v) in map.0 {
+            let typed_k = K::try_from(k).map_err(Into::into)?;
+            let typed_v = V::try_from(v).map_err(Into::into)?;
+            out.insert(typed_k, typed_v);
+        }
+        Ok(Self(out))
     }
 
     /// Decodes a [`LoamMap`] from canonical binary bytes read from a SQLite `BLOB` **Present

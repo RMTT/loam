@@ -45,8 +45,8 @@
 
 pub use loam_core::{
     Cid, Clock, CollectionName, CoreError, DocOp, EMPTY_ROOT_HASH, EventBlock, FieldType, Fields,
-    Hlc, Id, LoamMap, LoamMapKey, LoamValue, LwwStamp, ManualClock, MapDelta, MapKey, MapOp,
-    MstKey, MstRangeEntry, NodeId, SystemClock, Value,
+    Hlc, Id, LoamMap, LwwStamp, ManualClock, MapDelta, MapKey, MapOp, MstKey, MstRangeEntry,
+    NodeId, SystemClock, Value,
 };
 pub use loam_db::{
     CollectionSchema, DEFAULT_REACTOR_BATCH_BLOCKS, DEFAULT_REACTOR_BATCH_WAIT,

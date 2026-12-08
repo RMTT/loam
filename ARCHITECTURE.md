@@ -90,7 +90,7 @@ The `loam-macros` crate implements the `#[collection(...)]` procedural macro wit
 
 The `loam-core` crate implements database-independent CRDT, causal history, and synchronization types with Rust, `sha2`, `hex`, `serde`, and `thiserror`. It has zero SQLite dependencies because all persistence logic lives in `loam-db`.
 
-It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order matches `(physical_ms, counter)`, `LwwStamp`, SHA-256 `Cid`, `CollectionName`, typed `Id<T = Fields>`, and dynamic `Fields`. It provides the recursive `LoamMap<K = MapKey, V = Value>`, `MapKey`, `LoamMapKey`, `LoamValue`, `MapDelta`, and `MapOp` types together with canonical binary encoding. It also defines `DocOp`, content-addressed `EventBlock` values that exclude mutable lifecycle flags from the CID preimage, the base-16 `Mst`, and deterministic binary codecs.
+It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order matches `(physical_ms, counter)`, `LwwStamp`, SHA-256 `Cid`, `CollectionName`, typed `Id<T = Fields>`, and dynamic `Fields`. It provides the recursive `LoamMap<K = MapKey, V = Value>`, `MapKey`, `MapDelta`, and `MapOp` types together with standard `From` / `TryFrom` conversions and canonical binary encoding. It also defines `DocOp`, content-addressed `EventBlock` values that exclude mutable lifecycle flags from the CID preimage, the base-16 `Mst`, and deterministic binary codecs.
 
 ### 3.4. Embedded SQLite engine (`loam-db`)
 

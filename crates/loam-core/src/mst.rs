@@ -1019,10 +1019,13 @@ impl Mst {
         I: IntoIterator<Item = MstKey>,
     {
         let mut built_nodes = BTreeMap::new();
-        let meta = self.rebuild_sorted_streaming(sorted_keys.into_iter().map(Ok), |id, node| {
-            built_nodes.insert(id, node.clone());
-            Ok(())
-        })?;
+        let meta = self.rebuild_sorted_streaming(
+            sorted_keys.into_iter().map(Ok::<_, CoreError>),
+            |id, node| {
+                built_nodes.insert(id, node.clone());
+                Ok(())
+            },
+        )?;
         Ok(MstFlushDelta {
             dirty_nodes: built_nodes,
             deleted_nodes: BTreeSet::new(),
