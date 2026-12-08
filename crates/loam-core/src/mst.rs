@@ -220,6 +220,7 @@ impl MstNode {
 
     /// Packs this node into compact binary bytes for `_mst_nodes.data`:
     /// `entry_count: u32 | flags: u16 | subtree_count: u64 | entries (42B * N) | children`.
+    /// Only one bit of flags is used now actually, u16 is reserved for future usage.
     ///
     /// For leaf nodes (`FLAG_IS_LEAF`), child pointers are omitted. For non-leaf nodes, each of
     /// the `entry_count + 1` slots encodes either an 8-byte `0` sentinel or `(node_id: u64,
