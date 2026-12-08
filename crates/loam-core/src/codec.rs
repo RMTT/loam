@@ -581,3 +581,16 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> 
     }
     Ok(map)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::decode_parents;
+    use crate::CoreError;
+
+    #[test]
+    fn decode_parents_rejects_oversized_length_prefix_without_oom() {
+        let err = decode_parents(&u32::MAX.to_be_bytes())
+            .expect_err("truncated u32::MAX parent count must fail without allocating");
+        assert!(matches!(err, CoreError::InvalidEncoding(_)));
+    }
+}

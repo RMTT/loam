@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use loam_core::mst::{
-    EMPTY_ROOT_HASH, MAX_LRU_NODES, Mst, MstKey, MstMeta, MstNode, MstNodeId, MstNodeRef, MstStore,
+    EMPTY_ROOT_HASH, Mst, MstKey, MstMeta, MstNode, MstNodeId, MstNodeRef, MstStore,
 };
 use loam_core::{Cid, CoreError, Hlc};
 use proptest::prelude::*;
@@ -10,12 +10,10 @@ use sha2::{Digest, Sha256};
 #[derive(Default)]
 struct MemoryMstStore {
     nodes: BTreeMap<MstNodeId, MstNode>,
-    loads: usize,
 }
 
 impl MstStore for MemoryMstStore {
     fn load_node(&mut self, node_id: MstNodeId) -> Result<Option<MstNode>, loam_core::CoreError> {
-        self.loads += 1;
         Ok(self.nodes.get(&node_id).cloned())
     }
 }
@@ -233,48 +231,6 @@ fn empty_and_sorted_right_spine_bulk_build_match_incremental_inserts_and_deletes
     }
     assert_eq!(inc.entry_count(), 0);
     assert_eq!(inc.root_hash(), EMPTY_ROOT_HASH);
-}
-
-#[test]
-fn lru_cache_is_capped_at_512_and_pinned_right_spine_avoids_disk_reads_on_monotonic_appends() {
-    let mut mst = Mst::new();
-    let mut store = MemoryMstStore::default();
-
-    // Insert enough out-of-order / spread keys to create > 600 distinct nodes.
-    let initial_keys: Vec<MstKey> = (0..12_000u64)
-        .map(|i| make_key(1_700_000_000_000 + i, 0, i + 1))
-        .collect();
-    let bulk_delta = mst.rebuild_sorted(initial_keys.iter().copied()).unwrap();
-    let total_nodes = bulk_delta.dirty_nodes.len();
-    assert!(
-        total_nodes > MAX_LRU_NODES,
-        "test needs > {MAX_LRU_NODES} nodes to exercise LRU eviction (got {total_nodes})"
-    );
-    for (id, node) in bulk_delta.dirty_nodes {
-        store.nodes.insert(id, node);
-    }
-
-    // Touch every key via range scan to warm cache and trigger LRU eviction.
-    let scanned = mst.range(&mut store, None, None).unwrap();
-    assert_eq!(scanned.len(), initial_keys.len());
-    assert!(
-        mst.lru_len() <= MAX_LRU_NODES,
-        "LRU cache exceeded cap: {} > {}",
-        mst.lru_len(),
-        MAX_LRU_NODES
-    );
-    assert!(mst.pinned_right_spine_len() >= 1);
-
-    // Monotonic appends strictly past max_hlc hit pinned right-spine ancestors -> ZERO disk reads!
-    let loads_before = store.loads;
-    for i in 12_000..12_200u64 {
-        let k = make_key(1_700_000_000_000 + i, 0, i + 1);
-        mst.insert(&mut store, k).unwrap();
-    }
-    assert_eq!(
-        store.loads, loads_before,
-        "monotonic right-spine appends must incur zero disk loads"
-    );
 }
 
 proptest! {

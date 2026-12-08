@@ -570,3 +570,92 @@ pub(crate) fn skip_sql_literal_or_comment(bytes: &[u8], i: usize) -> Option<usiz
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use loam_core::FieldType;
+
+    use super::validate_exec_sql;
+    use crate::{CollectionSchema, FieldDef, LoamError};
+
+    fn test_schemas() -> HashMap<String, CollectionSchema> {
+        HashMap::from([
+            (
+                "items".to_owned(),
+                CollectionSchema::new("items").field(FieldDef::new(
+                    "title",
+                    FieldType::Text,
+                    false,
+                )),
+            ),
+            (
+                "drafts".to_owned(),
+                CollectionSchema::new("drafts")
+                    .with_replicated(false)
+                    .field(FieldDef::new("body", FieldType::Text, false)),
+            ),
+        ])
+    }
+
+    #[test]
+    fn validate_exec_sql_guards_loam_meta_clauses_tx_control_and_malformed_utf8() {
+        let schemas = test_schemas();
+
+        // Direct, tuple, ON CONFLICT, positional INSERT, IS DISTINCT FROM, and CTE-named bypasses are rejected.
+        for forbidden in [
+            "UPDATE items SET _loam_hlc = X'00'",
+            "UPDATE items SET (_loam_flags, title) = (1, 'x')",
+            "INSERT INTO items (_id, title, _loam_flags) VALUES ('a', 'x', 1)",
+            "INSERT INTO items VALUES ('a', X'00', 1, 0, NULL, 'x')",
+            "INSERT INTO items (_id, title) VALUES ('a', 'x') ON CONFLICT(_id) DO UPDATE SET title = 'y', _loam_deltas = NULL",
+            "UPDATE items SET title = (title IS DISTINCT FROM 'a'), _loam_hlc = X'00'",
+            "UPDATE items SET title = (title IS /*c*/ NOT DISTINCT FROM 'a'), _loam_flags = 1",
+            "WITH replace AS (SELECT 'a' AS id) UPDATE items SET _loam_hlc = X'00'",
+        ] {
+            let Err(err) = validate_exec_sql(forbidden, &schemas) else {
+                panic!("expected guard rejection for `{forbidden}`");
+            };
+            assert!(
+                matches!(err, LoamError::InvalidQuery(_)),
+                "expected InvalidQuery for `{forbidden}`, got {err:?}"
+            );
+        }
+
+        // Transaction control and multi-statement / leading-semicolon SQL are rejected.
+        for tx_sql in ["BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT s1", "RELEASE s1"] {
+            assert!(matches!(
+                validate_exec_sql(tx_sql, &schemas),
+                Err(LoamError::Aborted(_))
+            ));
+        }
+        for multi_sql in [
+            "; UPDATE items SET title = 'x'",
+            "UPDATE items SET title = 'a'; UPDATE items SET title = 'b'",
+        ] {
+            assert!(matches!(
+                validate_exec_sql(multi_sql, &schemas),
+                Err(LoamError::InvalidQuery(_))
+            ));
+        }
+
+        // Legitimate SQL referencing literals, bind params, WHERE filters, local positional INSERTs,
+        // IS DISTINCT FROM on domain cols, and unclosed UTF-8 quotes (left for SQLite to error) pass without panicking.
+        for allowed_by_scanner in [
+            "UPDATE items SET title = '_loam_hlc' WHERE _loam_flags = 0",
+            "UPDATE items SET title = :_loam_hlc WHERE _id = 'a'",
+            "INSERT INTO drafts VALUES ('d1', 'local')",
+            "UPDATE items SET title = CASE WHEN title IS DISTINCT FROM 'a' THEN 'b' ELSE 'c' END",
+            "WITH replace AS (SELECT 'a' AS id) INSERT INTO items (_id, title) SELECT id, 'ok' FROM replace",
+            "UPDATE items SET title = 'ok';",
+            "UPDATE items SET \"é",
+            "UPDATE items SET `é",
+            "UPDATE items SET [é",
+            "UPDATE items SET \"\"\"é",
+        ] {
+            validate_exec_sql(allowed_by_scanner, &schemas)
+                .unwrap_or_else(|e| panic!("should pass scanner: `{allowed_by_scanner}`: {e:?}"));
+        }
+    }
+}

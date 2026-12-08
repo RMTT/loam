@@ -1245,3 +1245,64 @@ impl Mst {
         self.collect_range_meta(store, node.children[node.entries.len()], lower, upper, out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use sha2::{Digest, Sha256};
+
+    use super::{MAX_LRU_NODES, Mst, MstKey, MstNode, MstNodeId, MstStore};
+    use crate::{Cid, CoreError, Hlc};
+
+    #[derive(Default)]
+    struct CountingStore {
+        nodes: BTreeMap<MstNodeId, MstNode>,
+        loads: usize,
+    }
+
+    impl MstStore for CountingStore {
+        fn load_node(&mut self, node_id: MstNodeId) -> Result<Option<MstNode>, CoreError> {
+            self.loads += 1;
+            Ok(self.nodes.get(&node_id).cloned())
+        }
+    }
+
+    fn make_key(ms: u64, seed: u64) -> MstKey {
+        let digest = Sha256::digest(seed.to_be_bytes());
+        MstKey::new(Hlc::new(ms, 0), Cid(digest.into()))
+    }
+
+    #[test]
+    fn lru_cache_caps_at_512_and_pinned_right_spine_avoids_disk_reads() {
+        let mut mst = Mst::new();
+        let mut store = CountingStore::default();
+
+        let initial_keys: Vec<MstKey> = (0..12_000u64)
+            .map(|i| make_key(1_700_000_000_000 + i, i + 1))
+            .collect();
+        let bulk_delta = mst.rebuild_sorted(initial_keys.iter().copied()).unwrap();
+        assert!(
+            bulk_delta.dirty_nodes.len() > MAX_LRU_NODES,
+            "need > {MAX_LRU_NODES} nodes to exercise LRU eviction"
+        );
+        for (id, node) in bulk_delta.dirty_nodes {
+            store.nodes.insert(id, node);
+        }
+
+        let scanned = mst.range(&mut store, None, None).unwrap();
+        assert_eq!(scanned.len(), initial_keys.len());
+        assert!(mst.lru_len() <= MAX_LRU_NODES);
+        assert!(mst.pinned_right_spine_len() >= 1);
+
+        let loads_before = store.loads;
+        for i in 12_000..12_200u64 {
+            mst.insert(&mut store, make_key(1_700_000_000_000 + i, i + 1))
+                .unwrap();
+        }
+        assert_eq!(
+            store.loads, loads_before,
+            "monotonic right-spine appends must incur zero disk loads"
+        );
+    }
+}

@@ -632,3 +632,43 @@ fn validate_ident(ident: &str, kind: &str) -> Result<(), LoamError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use loam_core::{CoreError, FieldType, codec};
+
+    use super::{CollectionSchema, FieldDef};
+    use crate::LoamError;
+
+    #[test]
+    fn from_bytes_rejects_trailing_bytes_and_oversized_counts() {
+        let mut bytes = CollectionSchema::new("items")
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .to_bytes()
+            .expect("encode schema");
+        bytes.push(0xFF);
+        assert!(matches!(
+            CollectionSchema::from_bytes(&bytes),
+            Err(LoamError::Core(CoreError::InvalidEncoding(_)))
+        ));
+
+        let mut bad_fields = Vec::new();
+        codec::put_str(&mut bad_fields, "items").unwrap();
+        bad_fields.push(1);
+        codec::put_u32(&mut bad_fields, u32::MAX);
+        assert!(matches!(
+            CollectionSchema::from_bytes(&bad_fields),
+            Err(LoamError::Core(CoreError::InvalidEncoding(_)))
+        ));
+
+        let mut bad_indexes = Vec::new();
+        codec::put_str(&mut bad_indexes, "items").unwrap();
+        bad_indexes.push(1);
+        codec::put_u32(&mut bad_indexes, 0);
+        codec::put_u32(&mut bad_indexes, u32::MAX);
+        assert!(matches!(
+            CollectionSchema::from_bytes(&bad_indexes),
+            Err(LoamError::Core(CoreError::InvalidEncoding(_)))
+        ));
+    }
+}

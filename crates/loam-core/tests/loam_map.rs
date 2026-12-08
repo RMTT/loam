@@ -255,4 +255,9 @@ fn value_map_and_doc_op_patch_binary_codec_and_event_block_cid_round_trip() {
     )
     .expect("round-trip stored EventBlock");
     assert_eq!(stored, block);
+
+    // Unsorted parents fail canonical EventBlock verification.
+    let mut unsorted = block;
+    unsorted.parents = vec![loam_core::Cid([2u8; 32]), loam_core::Cid([1u8; 32])];
+    assert!(unsorted.verify().is_err());
 }

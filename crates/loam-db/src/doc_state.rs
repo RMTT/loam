@@ -1466,3 +1466,305 @@ pub(crate) fn decode_stamp_and_stability(
     let is_stable = reader.read_u8()? != 0;
     Ok((LwwStamp::new(hlc_ts, node_id), is_stable))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use loam_core::{
+        CoreError, FieldType, Hlc, LoamMap, LwwStamp, MapDelta, MapKey, NodeId, Value,
+    };
+
+    use super::{DocStamps, DocState, FieldStamp, FieldWinner, InlineMetaRow, PeerId};
+    use crate::{CollectionSchema, FieldDef};
+
+    #[derive(Default)]
+    struct TestPeers(Vec<NodeId>);
+
+    impl TestPeers {
+        fn intern(&mut self, node: NodeId) -> Result<PeerId, CoreError> {
+            if let Some(pos) = self.0.iter().position(|n| *n == node) {
+                return Ok(PeerId((pos + 1) as i64));
+            }
+            self.0.push(node);
+            Ok(PeerId(self.0.len() as i64))
+        }
+
+        fn resolve(&self, id: PeerId) -> Result<NodeId, CoreError> {
+            let idx = usize::try_from(id.0 - 1)
+                .map_err(|_| CoreError::InvalidEncoding(format!("invalid peer_id {}", id.0)))?;
+            self.0
+                .get(idx)
+                .copied()
+                .ok_or_else(|| CoreError::InvalidEncoding(format!("unknown peer_id {}", id.0)))
+        }
+    }
+
+    #[test]
+    fn inline_meta_bitpacking_handles_additive_sparse_wide_and_tombstone_stability() {
+        let schema_v1 = CollectionSchema::new("items")
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .field(FieldDef::new("score", FieldType::Integer, false));
+        let schema_v2 = schema_v1
+            .clone()
+            .field(FieldDef::new("tag", FieldType::Text, true));
+
+        let peer_a = NodeId([0xAA; 32]);
+        let peer_b = NodeId([0xBB; 32]);
+        let stamp_100 = LwwStamp::new(Hlc::new(100, 0), peer_a);
+        let stamp_90 = LwwStamp::new(Hlc::new(90, 0), peer_b);
+        let mut peers = TestPeers::default();
+
+        // 1. Fresh live doc emits NULL deltas and leaves an additive v2 column unstamped so older remote writes win.
+        let mut stamps = DocStamps::default();
+        stamps.apply_field_stamps(["title".to_owned(), "score".to_owned()], stamp_100, false);
+        let row = stamps
+            .to_inline_meta(&schema_v1, &mut |n| peers.intern(n))
+            .expect("encode v1");
+        assert!(row.deltas.is_none());
+
+        let mut decoded =
+            DocStamps::from_inline_meta(&row, &schema_v2, &mut |id| peers.resolve(id))
+                .expect("decode under v2");
+        assert_eq!(decoded.fields.get("tag"), None);
+        assert!(decoded.apply_field_stamps(["tag".to_owned()], stamp_90, false));
+        assert_eq!(decoded.fields["tag"].stamp, stamp_90);
+
+        // 2. Empty and unknown field stamps fail validation cleanly.
+        assert!(
+            DocStamps::default()
+                .to_inline_meta(&schema_v1, &mut |n| peers.intern(n))
+                .is_err()
+        );
+        let mut unknown = DocStamps::default();
+        unknown.apply_field_stamps(["ghost".to_owned()], stamp_100, false);
+        assert!(
+            unknown
+                .to_inline_meta(&schema_v1, &mut |n| peers.intern(n))
+                .is_err()
+        );
+
+        // 3. Sparse middle-column omission round-trips losslessly.
+        let sparse_schema = CollectionSchema::new("sparse")
+            .field(FieldDef::new("f0", FieldType::Text, false))
+            .field(FieldDef::new("f1", FieldType::Text, true))
+            .field(FieldDef::new("f2", FieldType::Integer, false))
+            .field(FieldDef::new("f3", FieldType::Text, true));
+        let mut sparse = DocStamps::default();
+        sparse.apply_field_stamps(
+            ["f0".to_owned(), "f2".to_owned(), "f3".to_owned()],
+            stamp_100,
+            false,
+        );
+        let sparse_row = sparse
+            .to_inline_meta(&sparse_schema, &mut |n| peers.intern(n))
+            .expect("encode sparse");
+        assert!(sparse_row.deltas.is_some());
+        let sparse_decoded =
+            DocStamps::from_inline_meta(&sparse_row, &sparse_schema, &mut |id| peers.resolve(id))
+                .expect("decode sparse");
+        assert_eq!(sparse_decoded, sparse);
+        assert_eq!(sparse_decoded.fields.get("f1"), None);
+
+        // 4. Wide 20-column single-column patch collapses 19 untouched columns into one delta group (<= 20 B).
+        let mut wide_schema = CollectionSchema::new("wide");
+        let all_names: Vec<String> = (0..20).map(|i| format!("c{i:02}")).collect();
+        for name in &all_names {
+            wide_schema = wide_schema.field(FieldDef::new(name.clone(), FieldType::Integer, false));
+        }
+        let stamp_patch = LwwStamp::new(Hlc::new(2_500, 3), peer_a);
+        let mut wide = DocStamps::default();
+        wide.apply_field_stamps(all_names, stamp_100, false);
+        wide.apply_field_stamps(["c07".to_owned()], stamp_patch, false);
+        let wide_row = wide
+            .to_inline_meta(&wide_schema, &mut |n| peers.intern(n))
+            .expect("encode wide");
+        assert!(wide_row.deltas.as_ref().unwrap().len() <= 20);
+        assert_eq!(
+            DocStamps::from_inline_meta(&wide_row, &wide_schema, &mut |id| peers.resolve(id))
+                .expect("decode wide"),
+            wide
+        );
+
+        // 5. Revived tentative tombstone keeps is_stable == 0 until tombstone is ratified too.
+        let mut dormant = DocState::default();
+        dormant.apply_upsert(
+            &BTreeMap::from([
+                ("title".to_owned(), Value::Text("hello".to_owned())),
+                ("score".to_owned(), Value::Integer(1)),
+            ]),
+            stamp_100,
+            true,
+        );
+        dormant.apply_delete(LwwStamp::new(Hlc::new(150, 0), peer_b), false);
+        dormant.apply_upsert(
+            &BTreeMap::from([("score".to_owned(), Value::Integer(2))]),
+            LwwStamp::new(Hlc::new(200, 0), peer_a),
+            true,
+        );
+        let eval = dormant.evaluate(&schema_v1);
+        assert!(eval.is_live && !eval.is_stable);
+        let mut live_stamps = dormant.to_live_stamps(&schema_v1);
+        let revived_row = live_stamps
+            .to_inline_meta(&schema_v1, &mut |n| peers.intern(n))
+            .expect("encode revived");
+        assert_eq!(revived_row.flags & 1, 0);
+        assert_eq!(
+            DocStamps::from_inline_meta(&revived_row, &schema_v1, &mut |id| peers.resolve(id))
+                .expect("decode revived"),
+            live_stamps
+        );
+        live_stamps.tombstone.as_mut().unwrap().is_stable = true;
+        let stable_row = live_stamps
+            .to_inline_meta(&schema_v1, &mut |n| peers.intern(n))
+            .expect("encode stable");
+        assert_eq!(stable_row.flags & 1, 1);
+    }
+
+    #[test]
+    fn scalar_only_bytes_remain_v1_compatible_and_extra_fields_arbitrate_and_promote() {
+        let schema_v1 = CollectionSchema::new("items")
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .field(FieldDef::new("score", FieldType::Integer, false));
+        let schema_v2 = schema_v1
+            .clone()
+            .field(FieldDef::new("tag", FieldType::Text, true));
+        let peer_a = NodeId([0x91; 32]);
+        let peer_b = NodeId([0x92; 32]);
+        let mut peers = TestPeers::default();
+
+        // Scalar-only DocState bytes omit trailing map_count (last byte == tombstone flag 0).
+        let mut scalar = DocState::default();
+        scalar.apply_upsert(
+            &BTreeMap::from([("title".to_owned(), Value::Text("Ada".to_owned()))]),
+            LwwStamp::new(Hlc::new(100, 0), peer_a),
+            false,
+        );
+        let bytes = scalar.to_bytes().expect("encode scalar");
+        assert_eq!(bytes.last(), Some(&0));
+        assert_eq!(DocState::from_bytes(&bytes).expect("decode"), scalar);
+
+        // Incomplete NOT NULL DocState evaluates dormant (not live, no tombstone).
+        let eval = scalar.evaluate(&schema_v1);
+        assert!(!eval.is_live);
+        assert!(scalar.tombstone.is_none());
+
+        // `extra_fields` LWW arbitration resists older stamps, evicts on newer ratified stamp,
+        // and promotes directly into `fields` when decoded under schema_v2.
+        let stamp_100 = LwwStamp::new(Hlc::new(100, 0), peer_a);
+        let stamp_150 = LwwStamp::new(Hlc::new(150, 0), peer_a);
+        let stamp_200 = LwwStamp::new(Hlc::new(200, 0), peer_b);
+        let stamp_300 = LwwStamp::new(Hlc::new(300, 0), peer_a);
+
+        let mut in_mem = DocStamps::default();
+        in_mem.apply_field_stamps(["title".to_owned(), "score".to_owned()], stamp_100, true);
+        in_mem.extra_fields.insert(
+            "tag".to_owned(),
+            FieldWinner {
+                stamp: stamp_200,
+                value: Value::Text("remote-v2".to_owned()),
+                is_stable: false,
+            },
+        );
+        assert!(!in_mem.apply_field_stamps(["tag".to_owned()], stamp_150, true));
+        assert!(!in_mem.fields.contains_key("tag"));
+
+        let row_v1: InlineMetaRow = in_mem
+            .to_inline_meta(&schema_v1, &mut |n| peers.intern(n))
+            .expect("encode v1");
+        let promoted = DocStamps::from_inline_meta(&row_v1, &schema_v2, &mut |p| peers.resolve(p))
+            .expect("decode v2");
+        assert!(promoted.extra_fields.is_empty());
+        assert_eq!(
+            promoted.fields.get("tag"),
+            Some(&FieldStamp {
+                stamp: stamp_200,
+                is_stable: false,
+            })
+        );
+
+        let mut ratified = in_mem;
+        assert!(ratified.apply_field_stamps(
+            ["title".to_owned(), "score".to_owned(), "tag".to_owned()],
+            stamp_300,
+            true,
+        ));
+        assert!(ratified.extra_fields.is_empty());
+        assert_eq!(
+            ratified
+                .to_inline_meta(&schema_v2, &mut |n| peers.intern(n))
+                .expect("encode collapsed")
+                .deltas,
+            None
+        );
+    }
+
+    #[test]
+    fn shadowed_scalar_patch_created_submap_rehydrates_without_inventing_map_stamp() {
+        let schema = CollectionSchema::new("profiles")
+            .field(FieldDef::new("name", FieldType::Text, false))
+            .field(FieldDef::new("prefs", FieldType::Map, true));
+        let node_a = NodeId([1u8; 32]);
+        let node_b = NodeId([2u8; 32]);
+        let mut peers = TestPeers::default();
+
+        let mut state = DocState::default();
+        state.apply_upsert(
+            &BTreeMap::from([("name".to_owned(), Value::Text("Ada".to_owned()))]),
+            LwwStamp::new(Hlc::new(50, 0), node_a),
+            false,
+        );
+        state.apply_map_delta(
+            "prefs",
+            &MapDelta::new().set("k", "simple"),
+            LwwStamp::new(Hlc::new(100, 0), node_a),
+            false,
+        );
+        state.apply_map_delta(
+            "prefs",
+            &MapDelta::new().patch("k", MapDelta::new().set("a", true)),
+            LwwStamp::new(Hlc::new(200, 0), node_b),
+            false,
+        );
+
+        let inline = state
+            .to_live_stamps(&schema)
+            .to_inline_meta(&schema, &mut |n| peers.intern(n))
+            .expect("encode inline");
+        let decoded = DocStamps::from_inline_meta(&inline, &schema, &mut |p| peers.resolve(p))
+            .expect("decode inline");
+        let live_values = BTreeMap::from([
+            ("name".to_owned(), Value::Text("Ada".to_owned())),
+            ("prefs".to_owned(), state.resolved_field("prefs").unwrap()),
+        ]);
+        let mut rehydrated = DocState::from_live_stamps_and_values(&decoded, &live_values);
+        assert_eq!(
+            rehydrated.map_fields["prefs"]
+                .nested
+                .as_ref()
+                .unwrap()
+                .entries[&MapKey::from("k")]
+                .nested
+                .as_ref()
+                .unwrap()
+                .stamp,
+            None
+        );
+
+        let remove_delta = MapDelta::new().patch("k", MapDelta::new().remove("a"));
+        let remove_stamp = LwwStamp::new(Hlc::new(300, 0), node_b);
+        state.apply_map_delta("prefs", &remove_delta, remove_stamp, false);
+        rehydrated.apply_map_delta("prefs", &remove_delta, remove_stamp, false);
+
+        let mut expected = LoamMap::new();
+        expected.insert(MapKey::from("k"), Value::Map(LoamMap::new()));
+        assert_eq!(
+            rehydrated.resolved_field("prefs"),
+            Some(Value::Map(expected))
+        );
+        assert_eq!(
+            rehydrated.resolved_field("prefs"),
+            state.resolved_field("prefs")
+        );
+    }
+}
