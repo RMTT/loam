@@ -1,6 +1,14 @@
-# Loam
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-wordmark-light.svg" />
+    <img alt="Loam" src="assets/logo-wordmark-light.svg" height="72" />
+  </picture>
+</p>
 
-Loam is a local-first Document database and relational projection engine built on Rust and SQLite.
+<p align="center">
+  Local-first Document database and relational projection engine built on Rust and SQLite.
+</p>
 
 
 ## Capabilities

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 248 96" width="248" height="96" role="img" aria-label="Loam">
+  <defs>
+    <clipPath id="loam-hex">
+      <path d="M 110.7 30.0
+               Q 128.0 20.0 145.3 30.0
+               L 204.7 64.0
+               Q 222.0 74.0 222.0 94.0
+               L 222.0 162.0
+               Q 222.0 182.0 204.7 192.0
+               L 145.3 226.0
+               Q 128.0 236.0 110.7 226.0
+               L 51.3 192.0
+               Q 34.0 182.0 34.0 162.0
+               L 34.0 94.0
+               Q 34.0 74.0 51.3 64.0
+               Z" />
+    </clipPath>
+  </defs>
+
+  <g transform="translate(4, 4) scale(0.34375)" clip-path="url(#loam-hex)">
+    <rect x="28" y="16" width="200" height="224" fill="#4D9165" />
+    <polygon points="28,70.5 128,128 228,70.5 228,244 28,244" fill="#BA6439" />
+    <polygon points="28,106.5 128,164 228,106.5 228,244 28,244" fill="#5A3A24" />
+    <polygon points="28,142.5 128,200 228,142.5 228,244 28,244" fill="#251B15" />
+    <g stroke="#F6F2E9" stroke-width="10" stroke-linecap="round">
+      <line x1="128" y1="150" x2="92" y2="192" />
+      <line x1="128" y1="150" x2="164" y2="192" />
+    </g>
+    <g fill="#F6F2E9">
+      <circle cx="128" cy="150" r="15.5" />
+      <circle cx="92" cy="192" r="15.5" />
+      <circle cx="164" cy="192" r="15.5" />
+    </g>
+  </g>
+
+  <text
+    x="96"
+    y="66"
+    fill="#F6F2E9"
+    font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+    font-size="60"
+    font-weight="700"
+    letter-spacing="-2"
+  >loam</text>
+</svg>
