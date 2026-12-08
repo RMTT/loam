@@ -6,6 +6,27 @@ use crate::model::{Cid, DocOp, Id, Value};
 
 const MAP_BLOB_VERSION: u8 = 1;
 
+const MAP_KEY_TAG_BOOL: u8 = 0;
+const MAP_KEY_TAG_INTEGER: u8 = 1;
+const MAP_KEY_TAG_TEXT: u8 = 2;
+const MAP_KEY_TAG_BYTES: u8 = 3;
+
+const VALUE_TAG_NULL: u8 = 0;
+const VALUE_TAG_BOOL: u8 = 1;
+const VALUE_TAG_INTEGER: u8 = 2;
+const VALUE_TAG_REAL: u8 = 3;
+const VALUE_TAG_TEXT: u8 = 4;
+const VALUE_TAG_BYTES: u8 = 5;
+const VALUE_TAG_MAP: u8 = 6;
+
+const MAP_OP_TAG_REMOVE: u8 = 0;
+const MAP_OP_TAG_SET: u8 = 1;
+const MAP_OP_TAG_PATCH: u8 = 2;
+
+const DOC_OP_TAG_DELETE_DOC: u8 = 0;
+const DOC_OP_TAG_UPSERT: u8 = 1;
+const DOC_OP_TAG_PATCH: u8 = 2;
+
 /// Appends a big-endian `u32` to `buf`.
 pub fn put_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_be_bytes());
@@ -182,19 +203,19 @@ impl<'a> BinaryReader<'a> {
 pub fn encode_map_key(buf: &mut Vec<u8>, key: &MapKey) -> Result<(), CoreError> {
     match key {
         MapKey::Bool(v) => {
-            buf.push(0);
+            buf.push(MAP_KEY_TAG_BOOL);
             buf.push(u8::from(*v));
         }
         MapKey::Integer(v) => {
-            buf.push(1);
+            buf.push(MAP_KEY_TAG_INTEGER);
             buf.extend_from_slice(&v.to_be_bytes());
         }
         MapKey::Text(s) => {
-            buf.push(2);
+            buf.push(MAP_KEY_TAG_TEXT);
             put_str(buf, s)?;
         }
         MapKey::Bytes(b) => {
-            buf.push(3);
+            buf.push(MAP_KEY_TAG_BYTES);
             put_bytes(buf, b)?;
         }
     }
@@ -208,16 +229,16 @@ pub fn encode_map_key(buf: &mut Vec<u8>, key: &MapKey) -> Result<(), CoreError> 
 /// Returns [`CoreError::InvalidEncoding`] if the tag or payload is malformed.
 pub fn decode_map_key(reader: &mut BinaryReader<'_>) -> Result<MapKey, CoreError> {
     match reader.read_u8()? {
-        0 => match reader.read_u8()? {
+        MAP_KEY_TAG_BOOL => match reader.read_u8()? {
             0 => Ok(MapKey::Bool(false)),
             1 => Ok(MapKey::Bool(true)),
             other => Err(CoreError::InvalidEncoding(format!(
                 "invalid MapKey bool byte {other}"
             ))),
         },
-        1 => Ok(MapKey::Integer(reader.read_i64()?)),
-        2 => Ok(MapKey::Text(reader.read_str()?)),
-        3 => Ok(MapKey::Bytes(reader.read_vec()?)),
+        MAP_KEY_TAG_INTEGER => Ok(MapKey::Integer(reader.read_i64()?)),
+        MAP_KEY_TAG_TEXT => Ok(MapKey::Text(reader.read_str()?)),
+        MAP_KEY_TAG_BYTES => Ok(MapKey::Bytes(reader.read_vec()?)),
         tag => Err(CoreError::InvalidEncoding(format!(
             "unknown MapKey tag {tag}"
         ))),
@@ -302,29 +323,29 @@ pub fn encode_value(buf: &mut Vec<u8>, value: &Value) -> Result<(), CoreError> {
 
 fn encode_value_depth(buf: &mut Vec<u8>, value: &Value, depth: usize) -> Result<(), CoreError> {
     match value {
-        Value::Null => buf.push(0),
+        Value::Null => buf.push(VALUE_TAG_NULL),
         Value::Bool(v) => {
-            buf.push(1);
+            buf.push(VALUE_TAG_BOOL);
             buf.push(u8::from(*v));
         }
         Value::Integer(v) => {
-            buf.push(2);
+            buf.push(VALUE_TAG_INTEGER);
             buf.extend_from_slice(&v.to_be_bytes());
         }
         Value::Real(v) => {
-            buf.push(3);
+            buf.push(VALUE_TAG_REAL);
             put_u64(buf, Value::canonical_f64_bits(*v));
         }
         Value::Text(s) => {
-            buf.push(4);
+            buf.push(VALUE_TAG_TEXT);
             put_str(buf, s)?;
         }
         Value::Bytes(b) => {
-            buf.push(5);
+            buf.push(VALUE_TAG_BYTES);
             put_bytes(buf, b)?;
         }
         Value::Map(map) => {
-            buf.push(6);
+            buf.push(VALUE_TAG_MAP);
             encode_map_entries_depth(buf, map, depth)?;
         }
     }
@@ -343,19 +364,19 @@ pub fn decode_value(reader: &mut BinaryReader<'_>) -> Result<Value, CoreError> {
 
 fn decode_value_depth(reader: &mut BinaryReader<'_>, depth: usize) -> Result<Value, CoreError> {
     match reader.read_u8()? {
-        0 => Ok(Value::Null),
-        1 => match reader.read_u8()? {
+        VALUE_TAG_NULL => Ok(Value::Null),
+        VALUE_TAG_BOOL => match reader.read_u8()? {
             0 => Ok(Value::Bool(false)),
             1 => Ok(Value::Bool(true)),
             other => Err(CoreError::InvalidEncoding(format!(
                 "invalid bool byte {other}"
             ))),
         },
-        2 => Ok(Value::Integer(reader.read_i64()?)),
-        3 => Ok(Value::Real(f64::from_bits(reader.read_u64()?))),
-        4 => Ok(Value::Text(reader.read_str()?)),
-        5 => Ok(Value::Bytes(reader.read_vec()?)),
-        6 => Ok(Value::Map(decode_map_entries_depth(reader, depth)?)),
+        VALUE_TAG_INTEGER => Ok(Value::Integer(reader.read_i64()?)),
+        VALUE_TAG_REAL => Ok(Value::Real(f64::from_bits(reader.read_u64()?))),
+        VALUE_TAG_TEXT => Ok(Value::Text(reader.read_str()?)),
+        VALUE_TAG_BYTES => Ok(Value::Bytes(reader.read_vec()?)),
+        VALUE_TAG_MAP => Ok(Value::Map(decode_map_entries_depth(reader, depth)?)),
         tag => Err(CoreError::InvalidEncoding(format!(
             "unknown Value tag {tag}"
         ))),
@@ -383,13 +404,13 @@ fn encode_map_delta_depth(
     for (key, op) in &delta.ops {
         encode_map_key(buf, key)?;
         match op {
-            MapOp::Remove => buf.push(0),
+            MapOp::Remove => buf.push(MAP_OP_TAG_REMOVE),
             MapOp::Set(val) => {
-                buf.push(1);
+                buf.push(MAP_OP_TAG_SET);
                 encode_value_depth(buf, val, depth + 1)?;
             }
             MapOp::Patch(child) => {
-                buf.push(2);
+                buf.push(MAP_OP_TAG_PATCH);
                 encode_map_delta_depth(buf, child, depth + 1)?;
             }
         }
@@ -425,9 +446,9 @@ fn decode_map_delta_depth(
     for _ in 0..count {
         let key = decode_map_key(reader)?;
         let op = match reader.read_u8()? {
-            0 => MapOp::Remove,
-            1 => MapOp::Set(decode_value_depth(reader, depth + 1)?),
-            2 => MapOp::Patch(decode_map_delta_depth(reader, depth + 1)?),
+            MAP_OP_TAG_REMOVE => MapOp::Remove,
+            MAP_OP_TAG_SET => MapOp::Set(decode_value_depth(reader, depth + 1)?),
+            MAP_OP_TAG_PATCH => MapOp::Patch(decode_map_delta_depth(reader, depth + 1)?),
             tag => {
                 return Err(CoreError::InvalidEncoding(format!(
                     "unknown MapOp tag {tag}"
@@ -511,13 +532,13 @@ pub fn encode_mutations(mutations: &BTreeMap<Id, DocOp>) -> Result<Vec<u8>, Core
         put_str(&mut buf, key.collection())?;
         put_str(&mut buf, key.as_str())?;
         match op {
-            DocOp::DeleteDoc => buf.push(0),
+            DocOp::DeleteDoc => buf.push(DOC_OP_TAG_DELETE_DOC),
             DocOp::Upsert(fields) => {
-                buf.push(1);
+                buf.push(DOC_OP_TAG_UPSERT);
                 encode_fields(&mut buf, fields)?;
             }
             DocOp::Patch { fields, maps } => {
-                buf.push(2);
+                buf.push(DOC_OP_TAG_PATCH);
                 encode_fields(&mut buf, fields)?;
                 put_len(&mut buf, maps.len())?;
                 for (field_name, delta) in maps {
@@ -548,9 +569,9 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> 
         let collection = reader.read_str()?;
         let id = reader.read_str()?;
         let op = match reader.read_u8()? {
-            0 => DocOp::DeleteDoc,
-            1 => DocOp::Upsert(decode_fields(&mut reader)?),
-            2 => {
+            DOC_OP_TAG_DELETE_DOC => DocOp::DeleteDoc,
+            DOC_OP_TAG_UPSERT => DocOp::Upsert(decode_fields(&mut reader)?),
+            DOC_OP_TAG_PATCH => {
                 let fields = decode_fields(&mut reader)?;
                 let map_count = reader.read_u32()? as usize;
                 let mut maps = BTreeMap::new();
