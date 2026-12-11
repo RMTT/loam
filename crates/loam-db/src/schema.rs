@@ -13,10 +13,6 @@ pub struct FieldDef {
     pub field_type: FieldType,
     /// Whether optional `None` / SQL `NULL` values are permitted.
     pub nullable: bool,
-    /// Secondary `UNIQUE` constraint flag (rejected by [`CollectionSchema::validate`]).
-    pub is_unique: bool,
-    /// `FOREIGN KEY` reference `(target_collection, target_field)` (rejected on validation).
-    pub foreign_key: Option<(String, String)>,
 }
 
 impl FieldDef {
@@ -27,27 +23,7 @@ impl FieldDef {
             name: name.into(),
             field_type,
             nullable,
-            is_unique: false,
-            foreign_key: None,
         }
-    }
-
-    /// Marks the field with a secondary `UNIQUE` constraint (rejected on **Present Table**s).
-    #[must_use]
-    pub const fn unique(mut self) -> Self {
-        self.is_unique = true;
-        self
-    }
-
-    /// Marks the field with a `FOREIGN KEY` constraint (rejected on **Present Table**s).
-    #[must_use]
-    pub fn foreign_key(
-        mut self,
-        target_collection: impl Into<String>,
-        target_field: impl Into<String>,
-    ) -> Self {
-        self.foreign_key = Some((target_collection.into(), target_field.into()));
-        self
     }
 }
 
@@ -58,8 +34,6 @@ pub struct IndexDef {
     pub name: String,
     /// Indexed field names in key order.
     pub fields: Vec<String>,
-    /// Unique index flag (rejected by [`CollectionSchema::validate`]).
-    pub is_unique: bool,
 }
 
 impl IndexDef {
@@ -69,15 +43,7 @@ impl IndexDef {
         Self {
             name: name.into(),
             fields: fields.into_iter().map(str::to_owned).collect(),
-            is_unique: false,
         }
-    }
-
-    /// Marks the index as `UNIQUE` (rejected on **Present Table**s).
-    #[must_use]
-    pub const fn unique(mut self) -> Self {
-        self.is_unique = true;
-        self
     }
 
     /// Formats the SQLite `CREATE INDEX` DDL statement for this index on `collection_name`.
@@ -181,12 +147,13 @@ impl CollectionSchema {
         self.fields.iter().find(|f| f.name == field_name)
     }
 
-    /// Validates identifier rules and ADR 0002 constraint prohibitions.
+    /// Validates identifier, reserved-name, duplicate, and index-field rules for this **Collection**.
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError::InvalidSchema`] if identifiers are invalid or forbidden constraints
-    /// (`UNIQUE`, `FOREIGN KEY`) are present.
+    /// Returns [`LoamError::InvalidSchema`] if identifiers are invalid, reserved names (`_id`,
+    /// `_loam_*`) are used, duplicate fields or indexes exist, or an index references an unknown
+    /// field.
     pub fn validate(&self) -> Result<(), LoamError> {
         validate_collection_name(&self.name)?;
         if self.fields.is_empty() {
@@ -217,18 +184,6 @@ impl CollectionSchema {
                     field.name, self.name
                 )));
             }
-            if field.is_unique {
-                return Err(LoamError::InvalidSchema(format!(
-                    "secondary UNIQUE constraint on '{}.{}' is forbidden on Present Tables",
-                    self.name, field.name
-                )));
-            }
-            if field.foreign_key.is_some() {
-                return Err(LoamError::InvalidSchema(format!(
-                    "FOREIGN KEY constraint on '{}.{}' is forbidden on Present Tables",
-                    self.name, field.name
-                )));
-            }
         }
 
         let mut seen_indexes = std::collections::HashSet::new();
@@ -238,12 +193,6 @@ impl CollectionSchema {
                 return Err(LoamError::InvalidSchema(format!(
                     "duplicate index '{}' in Collection '{}' (SQLite index names are case-insensitive)",
                     idx.name, self.name
-                )));
-            }
-            if idx.is_unique {
-                return Err(LoamError::InvalidSchema(format!(
-                    "UNIQUE index '{}' is forbidden on Present Tables",
-                    idx.name
                 )));
             }
             if idx.fields.is_empty() {
@@ -573,7 +522,6 @@ impl CollectionSchema {
             indexes.push(IndexDef {
                 name: idx_name,
                 fields: idx_fields,
-                is_unique: false,
             });
         }
         if !reader.is_empty() {

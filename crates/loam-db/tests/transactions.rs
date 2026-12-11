@@ -22,24 +22,9 @@ fn notes_schema() -> CollectionSchema {
 }
 
 #[test]
-fn present_tables_inline_metadata_and_reject_forbidden_constraints() {
+fn present_tables_inline_metadata_and_reject_reserved_columns() {
     let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).expect("open");
 
-    assert!(matches!(
-        db.register_collection(
-            &CollectionSchema::new("bad_unique")
-                .field(FieldDef::new("email", FieldType::Text, false).unique())
-        ),
-        Err(LoamError::InvalidSchema(_))
-    ));
-    assert!(matches!(
-        db.register_collection(
-            &CollectionSchema::new("bad_fk").field(
-                FieldDef::new("user_id", FieldType::Text, false).foreign_key("users", "_id")
-            )
-        ),
-        Err(LoamError::InvalidSchema(_))
-    ));
     for reserved in ["_id", "_loam_hlc", "_loam_custom"] {
         assert!(matches!(
             db.register_collection(&CollectionSchema::new("bad_col").field(FieldDef::new(
