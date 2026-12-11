@@ -80,7 +80,7 @@ Every mutation method (`create`, `create_raw`, `put`, `update`, `patch`, `delete
 
 ### 3.1. Public facade (`loam`)
 
-The `loam` crate is the single entry point for applications. It re-exports core CRDT types from `loam-core`, SQLite engine types from `loam-db`, the `#[collection]` macro from `loam-macros`, and the `rusqlite` parameter macros `params!` and `named_params!`. The crate uses Rust Edition 2024 and holds only re-exports, runnable examples, and global integration tests.
+The `loam` crate is the single entry point for applications. It re-exports core CRDT types from `loam-core`, SQLite engine types from `loam-db`, the `#[collection]` macro from `loam-macros`, and the `rusqlite` parameter macros `params!` and `named_params!`. The crate uses Rust Edition 2024 and holds only re-exports and global integration tests.
 
 ### 3.2. Schema macro (`loam-macros`)
 

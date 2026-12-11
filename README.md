@@ -116,12 +116,6 @@ fn main() -> Result<(), LoamError> {
 }
 ```
 
-Run the example:
-
-```sh
-nix develop -c cargo run --example basic_documents
-```
-
 ## Development
 
 The Nix flake provides Rust, Clippy, Rustfmt, and SQLite. Run formatting, linting, and the workspace test suite inside `nix develop`:
