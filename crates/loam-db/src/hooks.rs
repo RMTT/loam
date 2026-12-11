@@ -9,8 +9,9 @@ use rusqlite::types::ValueRef;
 use crate::doc_state::{InlineMetaRow, PeerId};
 use crate::error::LoamError;
 use crate::schema::{
-    CollectionSchema, FieldDef, LOAM_DELTAS_COLUMN, LOAM_FLAGS_COLUMN, LOAM_HLC_COLUMN,
-    LOAM_PEER_COLUMN, REPLICATED_DOMAIN_COL_OFFSET, is_internal_table_name,
+    CollectionSchema, FieldDef, LOAM_DELTAS_COL_IDX, LOAM_DELTAS_COLUMN, LOAM_FLAGS_COL_IDX,
+    LOAM_FLAGS_COLUMN, LOAM_HLC_COL_IDX, LOAM_HLC_COLUMN, LOAM_PEER_COL_IDX, LOAM_PEER_COLUMN,
+    REPLICATED_DOMAIN_COL_OFFSET, is_internal_table_name,
 };
 
 #[derive(Debug, Clone)]
@@ -501,10 +502,13 @@ where
     F: FnMut(i32) -> rusqlite::Result<ValueRef<'a>>,
 {
     Ok(InlineMetaRow {
-        base_hlc: value_ref_to_hlc(read_col(1)?)?,
-        base_peer_id: PeerId(value_ref_to_i64(read_col(2)?, LOAM_PEER_COLUMN)?),
-        flags: value_ref_to_i64(read_col(3)?, LOAM_FLAGS_COLUMN)?,
-        deltas: value_ref_to_opt_blob(read_col(4)?, LOAM_DELTAS_COLUMN)?,
+        base_hlc: value_ref_to_hlc(read_col(LOAM_HLC_COL_IDX)?)?,
+        base_peer_id: PeerId(value_ref_to_i64(
+            read_col(LOAM_PEER_COL_IDX)?,
+            LOAM_PEER_COLUMN,
+        )?),
+        flags: value_ref_to_i64(read_col(LOAM_FLAGS_COL_IDX)?, LOAM_FLAGS_COLUMN)?,
+        deltas: value_ref_to_opt_blob(read_col(LOAM_DELTAS_COL_IDX)?, LOAM_DELTAS_COLUMN)?,
     })
 }
 

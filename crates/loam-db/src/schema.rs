@@ -78,8 +78,32 @@ pub(crate) const LOAM_FLAGS_COLUMN: &str = "_loam_flags";
 /// Reserved inline CRDT stamp-grouped delta column (column index `4`).
 pub(crate) const LOAM_DELTAS_COLUMN: &str = "_loam_deltas";
 
+/// Physical SQLite column index of [`LOAM_HLC_COLUMN`] on replicated **Present Table**s.
+pub(crate) const LOAM_HLC_COL_IDX: i32 = 1;
+
+/// Physical SQLite column index of [`LOAM_PEER_COLUMN`] on replicated **Present Table**s.
+pub(crate) const LOAM_PEER_COL_IDX: i32 = 2;
+
+/// Physical SQLite column index of [`LOAM_FLAGS_COLUMN`] on replicated **Present Table**s.
+pub(crate) const LOAM_FLAGS_COL_IDX: i32 = 3;
+
+/// Physical SQLite column index of [`LOAM_DELTAS_COLUMN`] on replicated **Present Table**s.
+pub(crate) const LOAM_DELTAS_COL_IDX: i32 = 4;
+
+/// Ordered inline CRDT metadata `(column_name, sqlite_column_spec)` pairs placed immediately after
+/// [`DOC_ID_COLUMN`] on replicated **Present Table**s.
+pub(crate) const REPLICATED_META_COLUMNS: &[(&str, &str)] = &[
+    (
+        LOAM_HLC_COLUMN,
+        "BLOB NOT NULL DEFAULT X'00000000000000000000'",
+    ),
+    (LOAM_PEER_COLUMN, "INTEGER NOT NULL DEFAULT 0"),
+    (LOAM_FLAGS_COLUMN, "INTEGER NOT NULL DEFAULT 0"),
+    (LOAM_DELTAS_COLUMN, "BLOB DEFAULT NULL"),
+];
+
 /// First domain column index on a replicated **Present Table** (after `_id` and `_loam_*`).
-pub(crate) const REPLICATED_DOMAIN_COL_OFFSET: usize = 5;
+pub(crate) const REPLICATED_DOMAIN_COL_OFFSET: usize = 1 + REPLICATED_META_COLUMNS.len();
 
 /// Declarative schema for a **Collection** of **Document**s projected onto a SQL **Present Table**.
 ///
@@ -217,18 +241,17 @@ impl CollectionSchema {
     /// Generates `CREATE TABLE ... STRICT`, `CREATE INDEX`, and `CREATE VIEW <collection>_meta`.
     #[must_use]
     pub fn ddl_statements(&self) -> Vec<String> {
-        let extra_meta_cols = if self.replicated { 4 } else { 0 };
+        let extra_meta_cols = if self.replicated {
+            REPLICATED_META_COLUMNS.len()
+        } else {
+            0
+        };
         let mut col_defs = Vec::with_capacity(1 + extra_meta_cols + self.fields.len());
         col_defs.push(format!("\"{DOC_ID_COLUMN}\" TEXT PRIMARY KEY NOT NULL"));
         if self.replicated {
-            col_defs.push(format!(
-                "\"{LOAM_HLC_COLUMN}\" BLOB NOT NULL DEFAULT X'00000000000000000000'"
-            ));
-            col_defs.push(format!("\"{LOAM_PEER_COLUMN}\" INTEGER NOT NULL DEFAULT 0"));
-            col_defs.push(format!(
-                "\"{LOAM_FLAGS_COLUMN}\" INTEGER NOT NULL DEFAULT 0"
-            ));
-            col_defs.push(format!("\"{LOAM_DELTAS_COLUMN}\" BLOB DEFAULT NULL"));
+            for (col_name, col_spec) in REPLICATED_META_COLUMNS {
+                col_defs.push(format!("\"{col_name}\" {col_spec}"));
+            }
         }
         for field in &self.fields {
             let null_sql = if field.nullable { "" } else { " NOT NULL" };

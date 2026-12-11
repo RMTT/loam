@@ -134,15 +134,9 @@ impl SqlToken<'_> {
 }
 
 fn protected_loam_meta_col(ident: &str) -> Option<&'static str> {
-    const PROTECTED: &[&str] = &[
-        crate::schema::LOAM_HLC_COLUMN,
-        crate::schema::LOAM_PEER_COLUMN,
-        crate::schema::LOAM_FLAGS_COLUMN,
-        crate::schema::LOAM_DELTAS_COLUMN,
-    ];
-    PROTECTED
+    crate::schema::REPLICATED_META_COLUMNS
         .iter()
-        .copied()
+        .map(|&(name, _)| name)
         .find(|p| ident.eq_ignore_ascii_case(p))
 }
 
