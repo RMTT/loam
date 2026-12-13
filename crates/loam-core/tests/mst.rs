@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use loam_core::mst::{
     EMPTY_ROOT_HASH, Mst, MstKey, MstMeta, MstNode, MstNodeId, MstNodeRef, MstStore,
 };
-use loam_core::{Cid, CoreError, Hlc};
+use loam_core::{Cid, CoreError, Hlc, KeyInterval, ReconcileItem, SubtreeSummary};
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -318,5 +318,157 @@ proptest! {
         }
         prop_assert_eq!(mst_a.root_hash(), mst_b.root_hash());
         prop_assert_eq!(mst_a.entry_count(), mst_b.entry_count());
+    }
+}
+
+#[derive(Default)]
+struct CountingMstStore {
+    nodes: BTreeMap<MstNodeId, MstNode>,
+    loads: usize,
+}
+
+impl MstStore for CountingMstStore {
+    fn load_node(&mut self, id: MstNodeId) -> Result<Option<MstNode>, CoreError> {
+        self.loads += 1;
+        Ok(self.nodes.get(&id).cloned())
+    }
+}
+
+#[test]
+fn mst_interval_summary_split_and_zero_descendant_read_root_prefetch() {
+    let mut keys: Vec<MstKey> = (0..400u64)
+        .map(|i| make_key(1_700_000_000_000 + i * 11, (i % 3) as u16, i + 1))
+        .collect();
+    keys.sort();
+
+    let mut mst_build = Mst::new();
+    let delta = mst_build.rebuild_sorted(keys.iter().copied()).unwrap();
+    let meta = mst_build.meta();
+
+    let mut store = CountingMstStore::default();
+    for (id, node) in delta.dirty_nodes {
+        store.nodes.insert(id, node);
+    }
+
+    // Rehydrate from persisted meta (pins right spine; leaves LRU empty).
+    let mut mst = Mst::from_persisted(&mut store, meta).unwrap();
+    store.loads = 0;
+
+    // 1. Root summary + root_split + matching child interval_summary calls incur ZERO disk loads.
+    assert_eq!(
+        mst.root_summary(),
+        SubtreeSummary {
+            hash: meta.root_hash,
+            count: 400,
+        }
+    );
+    let root_item = mst
+        .root_split(&mut store)
+        .unwrap()
+        .expect("non-empty root_split");
+    assert_eq!(store.loads, 0, "root_split must not read any backing nodes");
+
+    if let ReconcileItem::Split {
+        interval,
+        entries,
+        children,
+    } = root_item
+    {
+        assert_eq!(interval, KeyInterval::ALL);
+        for (j, expected_child) in children.iter().enumerate() {
+            let child_interval = KeyInterval {
+                lower: j.checked_sub(1).map(|i| entries[i]).or(interval.lower),
+                upper: entries.get(j).copied().or(interval.upper),
+            };
+            let got = mst.interval_summary(&mut store, child_interval).unwrap();
+            assert_eq!(got, expected_child.unwrap_or(SubtreeSummary::EMPTY));
+        }
+        assert_eq!(
+            store.loads, 0,
+            "interval_summary on exact root child intervals must use inline descriptors with 0 loads"
+        );
+    } else {
+        panic!("expected 400-key tree root_split to be Split");
+    }
+
+    // 2. Arbitrary open intervals (present & absent bounds) match fresh rebuild_sorted reference trees.
+    let absent_lo = make_key(1_700_000_000_000 + 37 * 11 + 5, 0, 999_001);
+    let absent_hi = make_key(1_700_000_000_000 + 289 * 11 + 5, 0, 999_002);
+    let test_intervals = [
+        KeyInterval::ALL,
+        KeyInterval {
+            lower: None,
+            upper: Some(keys[120]),
+        },
+        KeyInterval {
+            lower: Some(keys[85]),
+            upper: None,
+        },
+        KeyInterval {
+            lower: Some(keys[17]),
+            upper: Some(keys[311]),
+        },
+        KeyInterval {
+            lower: Some(absent_lo),
+            upper: Some(absent_hi),
+        },
+        KeyInterval {
+            lower: Some(keys[200]),
+            upper: Some(keys[201]),
+        },
+    ];
+
+    for interval in test_intervals {
+        let expected_keys: Vec<MstKey> = keys
+            .iter()
+            .copied()
+            .filter(|k| interval.contains(*k))
+            .collect();
+        let mut expected_mst = Mst::new();
+        expected_mst
+            .rebuild_sorted(expected_keys.iter().copied())
+            .unwrap();
+
+        assert_eq!(
+            mst.open_range_keys(&mut store, interval).unwrap(),
+            expected_keys
+        );
+        assert_eq!(
+            mst.interval_summary(&mut store, interval).unwrap(),
+            SubtreeSummary {
+                hash: expected_mst.root_hash(),
+                count: expected_keys.len() as u64,
+            }
+        );
+
+        let split = mst.interval_split(&mut store, interval).unwrap();
+        if expected_keys.is_empty() {
+            assert!(split.is_none());
+        } else {
+            let split = split.expect("non-empty split");
+            split.validate().unwrap();
+            match split {
+                ReconcileItem::Split {
+                    interval: got_iv,
+                    entries,
+                    children,
+                } => {
+                    assert_eq!(got_iv, interval);
+                    let mut total_count = entries.len() as u64;
+                    for c in children.iter().flatten() {
+                        total_count += c.count;
+                    }
+                    assert_eq!(total_count, expected_keys.len() as u64);
+                }
+                ReconcileItem::Keys {
+                    interval: got_iv,
+                    keys: got_keys,
+                } => {
+                    assert_eq!(got_iv, interval);
+                    assert_eq!(got_keys, expected_keys);
+                }
+                ReconcileItem::NeedRange { .. } => panic!("unexpected NeedRange"),
+            }
+        }
     }
 }

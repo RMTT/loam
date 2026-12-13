@@ -229,3 +229,298 @@ fn sync_load_blocks_materializes_dedups_parks_out_of_order_and_validates() {
     // Verify Hlc is imported cleanly without unused warning if needed.
     let _ = Hlc::ZERO;
 }
+
+fn drive_sync(
+    initiator_db: &mut LoamDb,
+    responder_db: &mut LoamDb,
+    config: loam_db::SyncConfig,
+) -> (loam_db::SyncStats, loam_db::SyncStats) {
+    let (mut init_sess, first_msg) = initiator_db
+        .sync()
+        .initiate_with_config(config)
+        .expect("initiate");
+    let mut resp_sess = responder_db.sync().responder_with_config(config);
+
+    let mut to_resp = Some(first_msg);
+    while let Some(msg) = to_resp {
+        let reply = responder_db
+            .sync()
+            .step(&mut resp_sess, msg)
+            .expect("responder step");
+        to_resp = match reply {
+            Some(msg) => initiator_db
+                .sync()
+                .step(&mut init_sess, msg)
+                .expect("initiator step"),
+            None => None,
+        };
+    }
+
+    assert!(init_sess.is_complete(), "initiator session must complete");
+    assert!(resp_sess.is_complete(), "responder session must complete");
+    (init_sess.stats(), resp_sess.stats())
+}
+
+#[test]
+fn rbsr_sync_idle_converges_in_one_round_trip() {
+    // Empty-empty 1-RTT check.
+    let (mut a, _) = open_mem(1, 1_000);
+    let (mut b, _) = open_mem(2, 1_000);
+    let (stats_a, stats_b) = drive_sync(&mut a, &mut b, loam_db::SyncConfig::default());
+    assert_eq!(stats_a.rounds, 1);
+    assert_eq!(stats_b.rounds, 1);
+    assert_eq!(stats_a.blocks_sent, 0);
+    assert_eq!(stats_b.blocks_sent, 0);
+
+    // Populated-populated 1-RTT check.
+    for i in 0..40 {
+        a.put(
+            &Id::raw("tasks", format!("t-{i}")),
+            &Fields::new()
+                .set("title", format!("Task {i}"))
+                .set("done", false),
+        )
+        .unwrap();
+    }
+    let seed = a.sync().export_since(&[]).unwrap();
+    b.sync().load_blocks(seed).unwrap();
+
+    let (stats_a, stats_b) = drive_sync(&mut a, &mut b, loam_db::SyncConfig::default());
+    assert_eq!(stats_a.rounds, 1);
+    assert_eq!(stats_b.rounds, 1);
+    assert_eq!(stats_a.blocks_sent, 0);
+    assert_eq!(stats_b.blocks_sent, 0);
+}
+
+#[test]
+fn rbsr_sync_small_divergence_converges_within_two_round_trips() {
+    let (mut a, clock_a) = open_mem(1, 1_000);
+    let (mut b, clock_b) = open_mem(2, 1_000);
+
+    // Seed shared baseline so the MST has Level-1+ interior structure.
+    a.tx(|tx| {
+        for i in 0..80 {
+            tx.put(
+                &Id::raw("tasks", format!("shared-{i:03}")),
+                &Fields::new()
+                    .set("title", format!("Shared {i}"))
+                    .set("done", false),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    b.sync()
+        .load_blocks(a.sync().export_since(&[]).unwrap())
+        .unwrap();
+
+    // Small symmetric divergence (< 30 total blocks, well under 30 per Level-1 subtree).
+    clock_a.set_ms(2_000);
+    clock_b.set_ms(2_000);
+    for i in 0..4 {
+        clock_a.advance_ms(10);
+        a.put(
+            &Id::raw("tasks", format!("only-a-{i}")),
+            &Fields::new()
+                .set("title", format!("A {i}"))
+                .set("done", true),
+        )
+        .unwrap();
+        clock_b.advance_ms(10);
+        b.put(
+            &Id::raw("tasks", format!("only-b-{i}")),
+            &Fields::new()
+                .set("title", format!("B {i}"))
+                .set("done", false),
+        )
+        .unwrap();
+    }
+
+    let (stats_a, stats_b) = drive_sync(&mut a, &mut b, loam_db::SyncConfig::default());
+    assert!(
+        stats_a.rounds <= 2 && stats_b.rounds <= 2,
+        "expected <= 2 RTTs, got a={} b={}",
+        stats_a.rounds,
+        stats_b.rounds
+    );
+    assert_eq!(a.sync().frontier(), b.sync().frontier());
+    assert_eq!(a.sync_root_hash().unwrap(), b.sync_root_hash().unwrap());
+    assert_eq!(a.query_raw("tasks").count().unwrap(), 88);
+    assert_eq!(b.query_raw("tasks").count().unwrap(), 88);
+}
+
+#[test]
+fn rbsr_sync_large_divergence_recurses_and_converges_both_directions() {
+    let (mut a, clock_a) = open_mem(1, 1_000);
+    let (mut b, clock_b) = open_mem(2, 1_000);
+
+    // Shared 100-block base.
+    for i in 0..100 {
+        clock_a.advance_ms(5);
+        a.put(
+            &Id::raw("tasks", format!("base-{i:03}")),
+            &Fields::new()
+                .set("title", format!("Base {i}"))
+                .set("done", false),
+        )
+        .unwrap();
+    }
+    b.sync()
+        .load_blocks(a.sync().export_since(&[]).unwrap())
+        .unwrap();
+
+    // Diverge by 220 blocks on A and 180 blocks on B (> 30 per subtree -> forces recursive Split).
+    clock_a.set_ms(10_000);
+    clock_b.set_ms(10_000);
+    for i in 0..220 {
+        clock_a.advance_ms(5);
+        a.put(
+            &Id::raw("tasks", format!("a-{i:03}")),
+            &Fields::new()
+                .set("title", format!("A {i}"))
+                .set("done", i % 2 == 0),
+        )
+        .unwrap();
+    }
+    for i in 0..180 {
+        clock_b.advance_ms(5);
+        b.put(
+            &Id::raw("tasks", format!("b-{i:03}")),
+            &Fields::new()
+                .set("title", format!("B {i}"))
+                .set("done", i % 3 == 0),
+        )
+        .unwrap();
+    }
+    // Also concurrently edit a shared doc on both sides.
+    clock_a.set_ms(50_000);
+    clock_b.set_ms(50_000);
+    a.patch(
+        &Id::raw("tasks", "base-000"),
+        Fields::new().set("title", "From A"),
+    )
+    .unwrap();
+    b.patch(
+        &Id::raw("tasks", "base-000"),
+        Fields::new().set("title", "From B"),
+    )
+    .unwrap();
+
+    let (stats_a, stats_b) = drive_sync(&mut a, &mut b, loam_db::SyncConfig::default());
+    assert_eq!(stats_a.blocks_applied, 181);
+    assert_eq!(stats_b.blocks_applied, 221);
+    assert_eq!(a.sync().frontier(), b.sync().frontier());
+    assert_eq!(a.sync_root_hash().unwrap(), b.sync_root_hash().unwrap());
+    assert_eq!(a.query_raw("tasks").count().unwrap(), 500);
+    assert_eq!(b.query_raw("tasks").count().unwrap(), 500);
+
+    // Also verify external Hello omitting root_split still converges cleanly.
+    let (mut c, _) = open_mem(3, 1_000);
+    c.put(
+        &Id::raw("tasks", "ext"),
+        &Fields::new().set("title", "Ext").set("done", false),
+    )
+    .unwrap();
+    let (mut init_sess, hello) = c.sync().initiate().unwrap();
+    let loam_core::SyncMessage::Hello { root, .. } = hello else {
+        panic!("expected Hello");
+    };
+    let no_prefetch_hello = loam_core::SyncMessage::Hello {
+        root,
+        root_split: None,
+    };
+    let mut resp_sess = a.sync().responder();
+    let mut to_resp = Some(no_prefetch_hello);
+    while let Some(msg) = to_resp {
+        let reply = a.sync().step(&mut resp_sess, msg).unwrap();
+        to_resp = match reply {
+            Some(m) => c.sync().step(&mut init_sess, m).unwrap(),
+            None => None,
+        };
+    }
+    assert_eq!(c.sync_root_hash().unwrap(), a.sync_root_hash().unwrap());
+    assert_eq!(c.query_raw("tasks").count().unwrap(), 501);
+    assert_eq!(
+        a.get(&Id::raw("tasks", "base-000"))
+            .unwrap()
+            .unwrap()
+            .get("title"),
+        Some(&Value::from("From B"))
+    );
+    assert_eq!(
+        b.get(&Id::raw("tasks", "base-000"))
+            .unwrap()
+            .unwrap()
+            .get("title"),
+        Some(&Value::from("From B"))
+    );
+}
+
+#[test]
+fn rbsr_sync_streams_chunks_in_topological_order_with_incremental_materialization() {
+    let (mut a, clock_a) = open_mem(1, 1_000);
+    let (mut b, _) = open_mem(2, 1_000);
+
+    // 45 causal blocks on A updating a single chain + creating 45 documents sequentially.
+    let mut prev_id = Id::raw("tasks", "doc-00");
+    a.put(
+        &prev_id,
+        &Fields::new().set("title", "step-0").set("done", false),
+    )
+    .unwrap();
+    for i in 1..45 {
+        clock_a.advance_ms(10);
+        let next_id = Id::raw("tasks", format!("doc-{i:02}"));
+        a.tx(|tx| {
+            tx.patch(&prev_id, Fields::new().set("done", true))?;
+            tx.put(
+                &next_id,
+                &Fields::new()
+                    .set("title", format!("step-{i}"))
+                    .set("done", false),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        prev_id = next_id;
+    }
+
+    let cfg = loam_db::SyncConfig::default().with_chunk_size(10);
+    let (mut sess_a, first_msg) = a.sync().initiate_with_config(cfg).unwrap();
+    let mut sess_b = b.sync().responder_with_config(cfg);
+
+    let mut chunk_deliveries = 0usize;
+    let mut observed_intermediate_materialization = false;
+    let mut to_b = Some(first_msg);
+
+    while let Some(msg) = to_b {
+        let prev_applied = sess_b.stats().blocks_applied;
+        let reply_for_a = b.sync().step(&mut sess_b, msg).unwrap();
+        let cur_applied = sess_b.stats().blocks_applied;
+        if cur_applied > prev_applied {
+            chunk_deliveries += 1;
+            // Every chunk must materialize incrementally in topological order with zero pending blocks.
+            assert_eq!(sess_b.stats().blocks_pending, 0);
+            assert_eq!(b.reactor_status().pending, 0);
+            let count = b.query_raw("tasks").count().unwrap();
+            if count > 0 && count < 45 {
+                observed_intermediate_materialization = true;
+            }
+        }
+        to_b = match reply_for_a {
+            Some(msg) => a.sync().step(&mut sess_a, msg).unwrap(),
+            None => None,
+        };
+    }
+
+    assert!(
+        chunk_deliveries >= 5,
+        "expected >= 5 chunks at chunk_size=10 for 45 blocks, got {chunk_deliveries}"
+    );
+    assert!(
+        observed_intermediate_materialization,
+        "earlier chunks must materialize in Present Tables before trailing chunks arrive"
+    );
+    assert_eq!(a.sync_root_hash().unwrap(), b.sync_root_hash().unwrap());
+    assert_eq!(b.query_raw("tasks").count().unwrap(), 45);
+}

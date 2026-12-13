@@ -10,7 +10,7 @@ const MAP_BLOB_VERSION: u8 = 1;
 const FRONTIER_WIRE_VERSION: u8 = 1;
 const EVENT_BLOCK_WIRE_VERSION: u8 = 1;
 const EVENT_BLOCK_BATCH_WIRE_VERSION: u8 = 1;
-const MIN_EVENT_BLOCK_BODY_BYTES: usize = 32 + 10 + 32 + 4 + 4;
+pub(crate) const MIN_EVENT_BLOCK_BODY_BYTES: usize = 32 + 10 + 32 + 4 + 4;
 
 const MAP_KEY_TAG_BOOL: u8 = 0;
 const MAP_KEY_TAG_INTEGER: u8 = 1;
@@ -598,7 +598,10 @@ pub fn decode_frontier(bytes: &[u8]) -> Result<Vec<Cid>, CoreError> {
     Ok(out)
 }
 
-fn encode_event_block_body(buf: &mut Vec<u8>, block: &EventBlock) -> Result<(), CoreError> {
+pub(crate) fn encode_event_block_body(
+    buf: &mut Vec<u8>,
+    block: &EventBlock,
+) -> Result<(), CoreError> {
     block.verify()?;
     buf.extend_from_slice(&block.cid.0);
     buf.extend_from_slice(&block.hlc_ts.to_bytes());
@@ -612,7 +615,9 @@ fn encode_event_block_body(buf: &mut Vec<u8>, block: &EventBlock) -> Result<(), 
     Ok(())
 }
 
-fn decode_event_block_body(reader: &mut BinaryReader<'_>) -> Result<EventBlock, CoreError> {
+pub(crate) fn decode_event_block_body(
+    reader: &mut BinaryReader<'_>,
+) -> Result<EventBlock, CoreError> {
     let cid = Cid(reader.read_array::<32>()?);
     let hlc_ts = Hlc::from_bytes(reader.read_array::<10>()?);
     let node_id = NodeId(reader.read_array::<32>()?);

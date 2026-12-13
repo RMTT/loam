@@ -9,12 +9,14 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 
 use crate::clock::Hlc;
 use crate::codec::{BinaryReader, put_u32, put_u64};
 use crate::error::CoreError;
 use crate::model::Cid;
+use crate::sync::{KeyInterval, ReconcileItem, SubtreeSummary};
 
 /// Fixed binary length of an [`MstKey`]: 10-byte big-endian [`Hlc`] + 32-byte [`Cid`].
 pub const MST_KEY_LEN: usize = 42;
@@ -128,6 +130,45 @@ impl fmt::Debug for MstKey {
     }
 }
 
+impl Serialize for MstKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for MstKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MstKeyVisitor;
+
+        impl<'de> de::Visitor<'de> for MstKeyVisitor {
+            type Value = MstKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{MST_KEY_LEN}-byte MstKey")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                MstKey::from_slice(v).map_err(de::Error::custom)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = [0u8; MST_KEY_LEN];
+                for (idx, slot) in bytes.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(idx, &self))?;
+                }
+                if seq.next_element::<u8>()?.is_some() {
+                    return Err(de::Error::invalid_length(MST_KEY_LEN + 1, &self));
+                }
+                Ok(MstKey(bytes))
+            }
+        }
+
+        deserializer.deserialize_bytes(MstKeyVisitor)
+    }
+}
+
 /// Reference to a persisted [`MstNode`] carrying its local `id` alongside its canonical
 /// SHA-256 `hash` and `subtree_count`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +179,16 @@ pub struct MstNodeRef {
     pub hash: [u8; 32],
     /// Total number of keys inside the referenced subtree.
     pub subtree_count: u64,
+}
+
+impl MstNodeRef {
+    #[must_use]
+    const fn summary(self) -> SubtreeSummary {
+        SubtreeSummary {
+            hash: self.hash,
+            count: self.subtree_count,
+        }
+    }
 }
 
 /// Canonical base-16 **MST** node persisted in `_mst_nodes`.
@@ -420,6 +471,40 @@ fn compute_node_hash(
     entries: &[MstKey],
     children: &[Option<MstNodeRef>],
 ) -> [u8; 32] {
+    compute_node_hash_with(level, subtree_count, entries, |idx| {
+        children[idx].map(|c| c.hash)
+    })
+}
+
+fn compute_node_summary_from_parts(
+    level: u32,
+    entries: &[MstKey],
+    children: &[Option<SubtreeSummary>],
+) -> Result<SubtreeSummary, CoreError> {
+    if children.len() != entries.len() + 1 {
+        return Err(CoreError::InvalidEncoding(format!(
+            "MST node children length {} != entries.len() + 1 ({})",
+            children.len(),
+            entries.len() + 1
+        )));
+    }
+    let mut total = u64::try_from(entries.len())
+        .map_err(|_| CoreError::InvalidEncoding("entry_len overflows u64".to_string()))?;
+    for child in children.iter().flatten() {
+        total = total.checked_add(child.count).ok_or_else(|| {
+            CoreError::InvalidEncoding("MST interval subtree_count overflowed u64".to_string())
+        })?;
+    }
+    let hash = compute_node_hash_with(level, total, entries, |idx| children[idx].map(|c| c.hash));
+    Ok(SubtreeSummary { hash, count: total })
+}
+
+fn compute_node_hash_with(
+    level: u32,
+    subtree_count: u64,
+    entries: &[MstKey],
+    child_hash: impl Fn(usize) -> Option<[u8; 32]>,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"loam:mst:node:v1:");
     hasher.update(level.to_be_bytes());
@@ -430,20 +515,51 @@ fn compute_node_hash(
             .to_be_bytes(),
     );
 
-    let hash_child = |h: &mut Sha256, child: Option<MstNodeRef>| match child {
+    let hash_child = |h: &mut Sha256, child: Option<[u8; 32]>| match child {
         None => h.update([0u8]),
-        Some(c) => {
+        Some(digest) => {
             h.update([1u8]);
-            h.update(c.hash);
+            h.update(digest);
         }
     };
 
     for (idx, key) in entries.iter().enumerate() {
-        hash_child(&mut hasher, children[idx]);
+        hash_child(&mut hasher, child_hash(idx));
         hasher.update(key.as_bytes());
     }
-    hash_child(&mut hasher, children[entries.len()]);
+    hash_child(&mut hasher, child_hash(entries.len()));
     hasher.finalize().into()
+}
+
+fn bounds_within(node_bounds: KeyInterval, target: KeyInterval) -> bool {
+    let lower_ok = match (target.lower, node_bounds.lower) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(t), Some(n)) => t <= n,
+    };
+    let upper_ok = match (target.upper, node_bounds.upper) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(t), Some(n)) => n <= t,
+    };
+    lower_ok && upper_ok
+}
+
+fn partition_interval(entries: &[MstKey], interval: KeyInterval) -> (usize, usize) {
+    let start = interval
+        .lower
+        .map_or(0, |lo| entries.partition_point(|&e| e <= lo));
+    let end = interval
+        .upper
+        .map_or(entries.len(), |hi| entries.partition_point(|&e| e < hi));
+    (start, end)
+}
+
+fn child_bounds(entries: &[MstKey], node_bounds: KeyInterval, idx: usize) -> KeyInterval {
+    KeyInterval {
+        lower: idx.checked_sub(1).map(|i| entries[i]).or(node_bounds.lower),
+        upper: entries.get(idx).copied().or(node_bounds.upper),
+    }
 }
 
 /// Backing page loader for [`Mst`] (implemented by SQLite `_mst_nodes` or in-memory tests).
@@ -943,6 +1059,103 @@ impl Mst {
         Ok(true)
     }
 
+    /// Returns the full **MST** root [`SubtreeSummary`] (`hash` + `count`) with zero disk reads.
+    #[must_use]
+    pub const fn root_summary(&self) -> SubtreeSummary {
+        SubtreeSummary {
+            hash: self.meta.root_hash,
+            count: self.meta.entry_count,
+        }
+    }
+
+    /// Returns the root [`ReconcileItem`] (Level-1 child summaries for an internal root, or
+    /// [`ReconcileItem::Keys`] for a leaf root) without reading any descendant nodes.
+    ///
+    /// Returns `Ok(None)` when the **MST** is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if loading the root node from `store` fails when uncached.
+    pub fn root_split<S: MstStore>(
+        &mut self,
+        store: &mut S,
+    ) -> Result<Option<ReconcileItem>, CoreError> {
+        let Some(root_ref) = self.root_ref() else {
+            return Ok(None);
+        };
+        let root = self.cache.get_cloned(store, root_ref.id)?;
+        if root.is_leaf() {
+            Ok(Some(ReconcileItem::Keys {
+                interval: KeyInterval::ALL,
+                keys: root.entries,
+            }))
+        } else {
+            let children = root
+                .children
+                .into_iter()
+                .map(|c| c.map(MstNodeRef::summary))
+                .collect();
+            Ok(Some(ReconcileItem::Split {
+                interval: KeyInterval::ALL,
+                entries: root.entries,
+                children,
+            }))
+        }
+    }
+
+    /// Computes the canonical [`SubtreeSummary`] for all keys strictly inside `interval`,
+    /// short-circuiting via inline parent descriptors whenever an entire subtree lies within
+    /// `interval`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if `interval` is invalid (`lower >= upper`) or loading an overlapping
+    /// boundary node fails.
+    pub fn interval_summary<S: MstStore>(
+        &mut self,
+        store: &mut S,
+        interval: KeyInterval,
+    ) -> Result<SubtreeSummary, CoreError> {
+        interval.validate()?;
+        Ok(self
+            .interval_summary_in(store, self.root_ref(), KeyInterval::ALL, interval)?
+            .unwrap_or(SubtreeSummary::EMPTY))
+    }
+
+    /// Returns the canonical root [`ReconcileItem`] for keys strictly inside `interval`
+    /// (`Split` with boundary entries and child summaries, or `Keys` when no non-empty child
+    /// subtrees remain inside `interval`), or `Ok(None)` when `interval` contains no keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if `interval` is invalid (`lower >= upper`) or loading an overlapping
+    /// node fails.
+    pub fn interval_split<S: MstStore>(
+        &mut self,
+        store: &mut S,
+        interval: KeyInterval,
+    ) -> Result<Option<ReconcileItem>, CoreError> {
+        interval.validate()?;
+        self.interval_split_in(store, self.root_ref(), KeyInterval::ALL, interval)
+    }
+
+    /// Returns all keys strictly inside `interval` (`(lower, upper)`) in ascending order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if `interval` is invalid (`lower >= upper`) or loading an overlapping
+    /// node fails.
+    pub fn open_range_keys<S: MstStore>(
+        &mut self,
+        store: &mut S,
+        interval: KeyInterval,
+    ) -> Result<Vec<MstKey>, CoreError> {
+        interval.validate()?;
+        let mut out = Vec::new();
+        self.collect_open_range_keys(store, self.root_ref(), interval, &mut out)?;
+        Ok(out)
+    }
+
     /// Returns all keys in `[lower, upper]` (inclusive bounds when `Some`) in ascending order.
     ///
     /// # Errors
@@ -1332,6 +1545,140 @@ impl Mst {
             }
         }
         self.collect_range_meta(store, node.children[node.entries.len()], lower, upper, out)
+    }
+
+    fn interval_summary_in<S: MstStore>(
+        &mut self,
+        store: &mut S,
+        node_ref: Option<MstNodeRef>,
+        node_bounds: KeyInterval,
+        target: KeyInterval,
+    ) -> Result<Option<SubtreeSummary>, CoreError> {
+        let Some(r) = node_ref else {
+            return Ok(None);
+        };
+        if bounds_within(node_bounds, target) {
+            return Ok(Some(r.summary()));
+        }
+        let node = self.cache.get_cloned(store, r.id)?;
+        let (start, end) = partition_interval(&node.entries, target);
+        if start > end {
+            return Ok(None);
+        }
+        if start == end {
+            return self.interval_summary_in(
+                store,
+                node.children[start],
+                child_bounds(&node.entries, node_bounds, start),
+                target,
+            );
+        }
+
+        let child_summaries =
+            self.trimmed_child_summaries(store, &node, node_bounds, start, end, target)?;
+        let summary = compute_node_summary_from_parts(
+            node.level,
+            &node.entries[start..end],
+            &child_summaries,
+        )?;
+        Ok(Some(summary))
+    }
+
+    fn interval_split_in<S: MstStore>(
+        &mut self,
+        store: &mut S,
+        node_ref: Option<MstNodeRef>,
+        node_bounds: KeyInterval,
+        target: KeyInterval,
+    ) -> Result<Option<ReconcileItem>, CoreError> {
+        let Some(r) = node_ref else {
+            return Ok(None);
+        };
+        let node = self.cache.get_cloned(store, r.id)?;
+        let (start, end) = partition_interval(&node.entries, target);
+        if start > end {
+            return Ok(None);
+        }
+        if start == end {
+            return self.interval_split_in(
+                store,
+                node.children[start],
+                child_bounds(&node.entries, node_bounds, start),
+                target,
+            );
+        }
+
+        let child_summaries =
+            self.trimmed_child_summaries(store, &node, node_bounds, start, end, target)?;
+        let entries = node.entries[start..end].to_vec();
+        if child_summaries.iter().all(Option::is_none) {
+            Ok(Some(ReconcileItem::Keys {
+                interval: target,
+                keys: entries,
+            }))
+        } else {
+            Ok(Some(ReconcileItem::Split {
+                interval: target,
+                entries,
+                children: child_summaries,
+            }))
+        }
+    }
+
+    fn trimmed_child_summaries<S: MstStore>(
+        &mut self,
+        store: &mut S,
+        node: &MstNode,
+        node_bounds: KeyInterval,
+        start: usize,
+        end: usize,
+        target: KeyInterval,
+    ) -> Result<Vec<Option<SubtreeSummary>>, CoreError> {
+        let mut child_summaries = Vec::with_capacity(end - start + 1);
+        child_summaries.push(self.interval_summary_in(
+            store,
+            node.children[start],
+            child_bounds(&node.entries, node_bounds, start),
+            KeyInterval {
+                lower: target.lower,
+                upper: Some(node.entries[start]),
+            },
+        )?);
+        for idx in (start + 1)..end {
+            child_summaries.push(node.children[idx].map(MstNodeRef::summary));
+        }
+        child_summaries.push(self.interval_summary_in(
+            store,
+            node.children[end],
+            child_bounds(&node.entries, node_bounds, end),
+            KeyInterval {
+                lower: Some(node.entries[end - 1]),
+                upper: target.upper,
+            },
+        )?);
+        Ok(child_summaries)
+    }
+
+    fn collect_open_range_keys<S: MstStore>(
+        &mut self,
+        store: &mut S,
+        node_ref: Option<MstNodeRef>,
+        interval: KeyInterval,
+        out: &mut Vec<MstKey>,
+    ) -> Result<(), CoreError> {
+        let Some(r) = node_ref else {
+            return Ok(());
+        };
+        let node = self.cache.get_cloned(store, r.id)?;
+        let (start, end) = partition_interval(&node.entries, interval);
+        if start > end {
+            return Ok(());
+        }
+        for idx in start..end {
+            self.collect_open_range_keys(store, node.children[idx], interval, out)?;
+            out.push(node.entries[idx]);
+        }
+        self.collect_open_range_keys(store, node.children[end], interval, out)
     }
 }
 

@@ -12,6 +12,8 @@ pub mod map;
 pub mod model;
 /// Deterministic base-16 **MST** data structure, node codec, and 512-node LRU cache.
 pub mod mst;
+/// Sans-I/O RBSR synchronization protocol messages and canonical binary codecs.
+pub mod sync;
 
 pub use clock::{Clock, Hlc, LwwStamp, ManualClock, NodeId, SystemClock};
 pub use codec::{
@@ -24,4 +26,8 @@ pub use model::{Cid, CollectionName, DocOp, EventBlock, FieldType, Fields, Id, V
 pub use mst::{
     EMPTY_ROOT_HASH, Mst, MstFlushDelta, MstKey, MstMeta, MstNode, MstNodeId, MstNodeRef,
     MstRangeEntry, MstStore,
+};
+pub use sync::{
+    DEFAULT_SYNC_CHUNK_BLOCKS, KeyInterval, RBSR_TRUNCATION_THRESHOLD, ReconcileItem,
+    SubtreeSummary, SyncMessage, decode_sync_message, encode_sync_message,
 };

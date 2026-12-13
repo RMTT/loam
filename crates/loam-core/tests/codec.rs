@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use loam_core::{
-    Cid, CoreError, DocOp, EventBlock, Hlc, Id, LoamMap, MapDelta, MapKey, MapOp, NodeId, Value,
-    decode_event_block, decode_event_blocks, decode_frontier, encode_event_block,
-    encode_event_blocks, encode_frontier,
+    Cid, CoreError, DocOp, EventBlock, Hlc, Id, KeyInterval, LoamMap, MapDelta, MapKey, MapOp,
+    MstKey, NodeId, ReconcileItem, SubtreeSummary, SyncMessage, Value, decode_event_block,
+    decode_event_blocks, decode_frontier, decode_sync_message, encode_event_block,
+    encode_event_blocks, encode_frontier, encode_sync_message,
 };
 
 #[test]
@@ -202,4 +203,116 @@ fn event_block_and_batch_wire_round_trip_and_verification() {
         decode_event_block(&encoded_map_block).expect("decode map block"),
         block_map
     );
+}
+
+#[test]
+fn sync_message_wire_round_trip_and_validation() {
+    let k1 = MstKey::new(Hlc::new(100, 0), Cid([0x11; 32]));
+    let k2 = MstKey::new(Hlc::new(200, 0), Cid([0x22; 32]));
+    let k3 = MstKey::new(Hlc::new(300, 0), Cid([0x33; 32]));
+
+    let hello = SyncMessage::Hello {
+        root: SubtreeSummary {
+            hash: [0xAB; 32],
+            count: 3,
+        },
+        root_split: Some(ReconcileItem::Split {
+            interval: KeyInterval::ALL,
+            entries: vec![k2],
+            children: vec![
+                Some(SubtreeSummary {
+                    hash: [0x01; 32],
+                    count: 1,
+                }),
+                Some(SubtreeSummary {
+                    hash: [0x02; 32],
+                    count: 1,
+                }),
+            ],
+        }),
+    };
+    let hello_bytes = encode_sync_message(&hello).expect("encode hello");
+    assert_eq!(
+        decode_sync_message(&hello_bytes).expect("decode hello"),
+        hello
+    );
+
+    let block = EventBlock::new(
+        Vec::new(),
+        BTreeMap::from([(
+            Id::raw("tasks", "t1"),
+            DocOp::Upsert(BTreeMap::from([("title".to_string(), Value::from("hi"))])),
+        )]),
+        Hlc::new(100, 0),
+        NodeId([1u8; 32]),
+    )
+    .expect("block");
+
+    let step = SyncMessage::Step {
+        reconcile: vec![
+            ReconcileItem::Split {
+                interval: KeyInterval {
+                    lower: Some(k1),
+                    upper: Some(k3),
+                },
+                entries: vec![k2],
+                children: vec![None, None],
+            },
+            ReconcileItem::Keys {
+                interval: KeyInterval {
+                    lower: None,
+                    upper: Some(k2),
+                },
+                keys: vec![k1],
+            },
+            ReconcileItem::NeedRange {
+                interval: KeyInterval {
+                    lower: Some(k2),
+                    upper: None,
+                },
+            },
+        ],
+        want_keys: vec![k2, k3],
+        blocks: vec![block],
+        has_more_blocks: true,
+    };
+    let step_bytes = encode_sync_message(&step).expect("encode step");
+    assert_eq!(decode_sync_message(&step_bytes).expect("decode step"), step);
+
+    let done_bytes = encode_sync_message(&SyncMessage::Done).expect("encode done");
+    assert_eq!(
+        decode_sync_message(&done_bytes).expect("decode done"),
+        SyncMessage::Done
+    );
+
+    // Malformed version, trailing bytes, and invalid intervals are rejected.
+    let mut bad_ver = done_bytes.clone();
+    bad_ver[0] = 99;
+    assert!(matches!(
+        decode_sync_message(&bad_ver),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    let mut trailing = done_bytes;
+    trailing.push(0xAA);
+    assert!(matches!(
+        decode_sync_message(&trailing),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    let bad_interval = SyncMessage::Step {
+        reconcile: vec![ReconcileItem::NeedRange {
+            interval: KeyInterval {
+                lower: Some(k2),
+                upper: Some(k1),
+            },
+        }],
+        want_keys: Vec::new(),
+        blocks: Vec::new(),
+        has_more_blocks: false,
+    };
+    assert!(matches!(
+        encode_sync_message(&bad_interval),
+        Err(CoreError::InvalidEncoding(_))
+    ));
 }

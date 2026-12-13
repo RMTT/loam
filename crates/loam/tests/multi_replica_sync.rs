@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use loam::{
-    Fields, IngestReport, LoamConfig, LoamDb, LoamMap, ManualClock, NodeId, collection,
-    decode_event_blocks, decode_frontier, encode_event_blocks, encode_frontier,
+    Fields, IngestReport, LoamConfig, LoamDb, LoamMap, ManualClock, NodeId, SyncConfig, SyncStats,
+    collection, decode_event_blocks, decode_frontier, decode_sync_message, encode_event_blocks,
+    encode_frontier, encode_sync_message,
 };
 use tempfile::tempdir;
 
@@ -465,4 +466,200 @@ fn bidirectional_byoc_sync_over_encoded_byte_buffers_converges_scalars_maps_dele
     assert!(a.sync().export_since(&f_b_final).unwrap().is_empty());
     assert!(b.sync().export_since(&f_c_final).unwrap().is_empty());
     assert!(c.sync().export_since(&f_a_final).unwrap().is_empty());
+}
+
+#[test]
+fn rbsr_sync_session_over_wire_bytes_achieves_bounded_rtts_and_incremental_streaming() {
+    fn sync_over_wire(
+        init_db: &mut LoamDb,
+        resp_db: &mut LoamDb,
+        config: SyncConfig,
+        mut on_chunk: impl FnMut(&LoamDb, &LoamDb, &SyncStats, &SyncStats),
+    ) -> (SyncStats, SyncStats) {
+        let (mut init_sess, first_msg) = init_db.sync().initiate_with_config(config).unwrap();
+        let mut resp_sess = resp_db.sync().responder_with_config(config);
+
+        let mut wire = Some(encode_sync_message(&first_msg).unwrap());
+        while let Some(bytes) = wire {
+            let decoded = decode_sync_message(&bytes).unwrap();
+            let reply = resp_db.sync().step(&mut resp_sess, decoded).unwrap();
+            on_chunk(init_db, resp_db, &init_sess.stats(), &resp_sess.stats());
+
+            wire = match reply {
+                Some(reply_msg) => {
+                    let reply_bytes = encode_sync_message(&reply_msg).unwrap();
+                    let decoded_reply = decode_sync_message(&reply_bytes).unwrap();
+                    let next = init_db.sync().step(&mut init_sess, decoded_reply).unwrap();
+                    on_chunk(init_db, resp_db, &init_sess.stats(), &resp_sess.stats());
+                    next.map(|m| encode_sync_message(&m).unwrap())
+                }
+                None => None,
+            };
+        }
+
+        assert!(init_sess.is_complete() && resp_sess.is_complete());
+        (init_sess.stats(), resp_sess.stats())
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let (mut a, clock_a) = open_replica(&dir.path().join("rbsr_a.db"), 1, 1_000);
+    let (mut b, clock_b) = open_replica(&dir.path().join("rbsr_b.db"), 2, 1_000);
+    let reader_a = a.open_reader().expect("reader A");
+    let reader_b = b.open_reader().expect("reader B");
+
+    // 1. Seed shared 60-doc baseline + sync over RBSR wire bytes -> verify subsequent 1-RTT idle check.
+    a.tx(|tx| {
+        for i in 0..60 {
+            tx.put(
+                &Task::id(format!("base-{i:03}")),
+                &Task {
+                    title: format!("Base {i}"),
+                    done: false,
+                    notes: None,
+                },
+            )?;
+        }
+        let mut prefs: LoamMap<String, LoamMap<String, String>> = LoamMap::new();
+        prefs
+            .entry("ui".into())
+            .or_default()
+            .insert("theme".into(), "light".into());
+        tx.put(
+            &Profile::id("p1"),
+            &Profile {
+                name: "Ada".into(),
+                prefs,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    sync_over_wire(&mut a, &mut b, SyncConfig::default(), |_, _, _, _| {});
+
+    // 2. Small symmetric divergence (< 30 per Level-1 subtree) with scalar conflicts, LoamMap,
+    //    and delete/revival converges within <= 2 RTTs.
+    clock_a.set_ms(2_000);
+    clock_b.set_ms(2_000);
+    a.tx(|tx| {
+        tx.patch(
+            &Task::id("base-000"),
+            Fields::new().set("title", "From A").set("done", true),
+        )?;
+        tx.update(&Profile::id("p1"), |p| {
+            p.prefs
+                .entry("ui".into())
+                .or_default()
+                .insert("font".into(), "mono".into());
+        })?;
+        Ok(())
+    })
+    .unwrap();
+    b.tx(|tx| {
+        tx.patch(
+            &Task::id("base-000"),
+            Fields::new().set("title", "From B").set("notes", "B note"),
+        )?;
+        tx.update(&Profile::id("p1"), |p| {
+            p.prefs
+                .entry("ui".into())
+                .or_default()
+                .insert("density".into(), "compact".into());
+        })?;
+        Ok(())
+    })
+    .unwrap();
+    clock_a.set_ms(3_000);
+    a.delete(&Task::id("base-001")).unwrap();
+    clock_b.set_ms(4_000);
+    b.patch(&Task::id("base-001"), Fields::new().set("notes", "Revived"))
+        .unwrap();
+
+    let (small_a, small_b) = sync_over_wire(&mut a, &mut b, SyncConfig::default(), |_, _, _, _| {});
+    assert!(
+        small_a.rounds <= 2 && small_b.rounds <= 2,
+        "expected <= 2 RTTs for small divergence, got a={} b={}",
+        small_a.rounds,
+        small_b.rounds
+    );
+    assert_eq!(a.sync_root_hash().unwrap(), b.sync_root_hash().unwrap());
+
+    // 3. Large bidirectional divergence with small chunk_size: verify concurrent LoamReader
+    //    observes incremental topological materialization before trailing chunks arrive.
+    clock_a.set_ms(10_000);
+    clock_b.set_ms(10_000);
+    for i in 0..150 {
+        clock_a.advance_ms(5);
+        a.put(
+            &Task::id(format!("big-a-{i:03}")),
+            &Task {
+                title: format!("Big A {i}"),
+                done: i % 2 == 0,
+                notes: None,
+            },
+        )
+        .unwrap();
+    }
+    for i in 0..140 {
+        clock_b.advance_ms(5);
+        b.put(
+            &Task::id(format!("big-b-{i:03}")),
+            &Task {
+                title: format!("Big B {i}"),
+                done: i % 3 == 0,
+                notes: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let mut saw_partial_a = false;
+    let mut saw_partial_b = false;
+    let total_expected_tasks = 60 + 150 + 140;
+    let (_big_a, _big_b) = sync_over_wire(
+        &mut a,
+        &mut b,
+        SyncConfig::default().with_chunk_size(25),
+        |_db_a, _db_b, st_a, st_b| {
+            let count_a = reader_a.query::<Task>().count().unwrap();
+            let count_b = reader_b.query::<Task>().count().unwrap();
+            if count_a > 60 + 150 && count_a < total_expected_tasks {
+                assert_eq!(st_a.blocks_pending, 0);
+                saw_partial_a = true;
+            }
+            if count_b > 60 + 140 && count_b < total_expected_tasks {
+                assert_eq!(st_b.blocks_pending, 0);
+                saw_partial_b = true;
+            }
+        },
+    );
+
+    assert!(saw_partial_a, "A reader must see incremental chunk growth");
+    assert!(saw_partial_b, "B reader must see incremental chunk growth");
+    assert_eq!(a.sync().frontier(), b.sync().frontier());
+    assert_eq!(a.sync_root_hash().unwrap(), b.sync_root_hash().unwrap());
+    assert_eq!(
+        reader_a.query::<Task>().count().unwrap(),
+        total_expected_tasks
+    );
+    assert_eq!(
+        reader_b.query::<Task>().count().unwrap(),
+        total_expected_tasks
+    );
+    assert_eq!(
+        a.get(&Task::id("base-000")).unwrap(),
+        b.get(&Task::id("base-000")).unwrap()
+    );
+    assert_eq!(
+        a.get(&Task::id("base-001")).unwrap(),
+        b.get(&Task::id("base-001")).unwrap()
+    );
+    assert_eq!(
+        a.get(&Profile::id("p1")).unwrap(),
+        b.get(&Profile::id("p1")).unwrap()
+    );
+    assert_eq!(
+        a.meta(&Task::id("base-001")).unwrap(),
+        b.meta(&Task::id("base-001")).unwrap()
+    );
 }

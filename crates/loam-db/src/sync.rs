@@ -1,4 +1,10 @@
-use loam_core::{Cid, EventBlock};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashSet};
+
+use loam_core::{
+    Cid, DEFAULT_SYNC_CHUNK_BLOCKS, EventBlock, KeyInterval, MstKey, RBSR_TRUNCATION_THRESHOLD,
+    ReconcileItem, SubtreeSummary, SyncMessage,
+};
 
 use crate::engine::LoamDb;
 use crate::error::LoamError;
@@ -32,11 +38,148 @@ pub struct IngestReport {
     pub duplicates: usize,
 }
 
+/// Configuration for a Sans-I/O bidirectional RBSR [`SyncSession`].
+///
+/// # Examples
+///
+/// ```
+/// use loam_db::{DEFAULT_SYNC_CHUNK_BLOCKS, RBSR_TRUNCATION_THRESHOLD, SyncConfig};
+///
+/// let cfg = SyncConfig::default()
+///     .with_chunk_size(32)
+///     .with_truncation_threshold(30);
+/// assert_eq!(cfg.chunk_size, 32);
+/// assert_eq!(cfg.truncation_threshold, RBSR_TRUNCATION_THRESHOLD);
+/// assert_eq!(SyncConfig::default().chunk_size, DEFAULT_SYNC_CHUNK_BLOCKS);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncConfig {
+    /// Maximum number of [`EventBlock`]s sent per Phase 3 topological infill chunk.
+    pub chunk_size: usize,
+    /// RBSR truncation cutoff: divergent subtrees with `< truncation_threshold` entries emit raw
+    /// `(hlc_ts, cid)` keys directly rather than splitting further.
+    pub truncation_threshold: u64,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size: DEFAULT_SYNC_CHUNK_BLOCKS,
+            truncation_threshold: RBSR_TRUNCATION_THRESHOLD,
+        }
+    }
+}
+
+impl SyncConfig {
+    /// Sets the maximum number of [`EventBlock`]s transmitted per Phase 3 topological chunk
+    /// (clamped to at least `1`).
+    #[must_use]
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = chunk_size.max(1);
+        self
+    }
+
+    /// Sets the RBSR subtree truncation threshold (clamped to at least `1`).
+    #[must_use]
+    pub fn with_truncation_threshold(mut self, threshold: u64) -> Self {
+        self.truncation_threshold = threshold.max(1);
+        self
+    }
+}
+
+/// Cumulative counters recorded by a [`SyncSession`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    /// Number of protocol messages processed via [`LoamSync::step`] (equals RTT count at session
+    /// completion for 1-RTT idle checks and multi-round RBSR).
+    pub rounds: usize,
+    /// Total [`SyncMessage`]s emitted by this side (including initial `Hello` for initiators).
+    pub messages_sent: usize,
+    /// Total [`SyncMessage`]s received by this side.
+    pub messages_received: usize,
+    /// Total [`EventBlock`]s transmitted to the peer.
+    pub blocks_sent: usize,
+    /// Total [`EventBlock`]s received from the peer.
+    pub blocks_received: usize,
+    /// Total [`EventBlock`]s materialized into **Present Table**s during this session.
+    pub blocks_applied: usize,
+    /// Number of received [`EventBlock`]s still parked in `PendingPool` after the last chunk.
+    pub blocks_pending: usize,
+    /// Total duplicate [`EventBlock`]s observed across incoming chunks.
+    pub blocks_duplicates: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncRole {
+    Initiator,
+    Responder,
+}
+
+/// Sans-I/O state machine for bidirectional RBSR peer reconciliation and topological streaming.
+///
+/// Created via [`LoamSync::initiate`] or [`LoamSync::responder`] and driven purely through
+/// [`LoamSync::step`] without owning sockets or async runtimes.
+#[derive(Debug, Clone)]
+pub struct SyncSession {
+    role: SyncRole,
+    config: SyncConfig,
+    stats: SyncStats,
+    push_keys: BTreeSet<MstKey>,
+    sent_keys: HashSet<MstKey>,
+    requested_keys: HashSet<MstKey>,
+    complete: bool,
+}
+
+impl SyncSession {
+    fn new(role: SyncRole, config: SyncConfig) -> Self {
+        Self {
+            role,
+            config: SyncConfig {
+                chunk_size: config.chunk_size.max(1),
+                truncation_threshold: config.truncation_threshold.max(1),
+            },
+            stats: SyncStats::default(),
+            push_keys: BTreeSet::new(),
+            sent_keys: HashSet::new(),
+            requested_keys: HashSet::new(),
+            complete: false,
+        }
+    }
+
+    /// Returns `true` once both reconciliation and chunked payload streaming have completed.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Returns cumulative message, round-trip, and block counters for this session.
+    #[must_use]
+    pub const fn stats(&self) -> SyncStats {
+        self.stats
+    }
+
+    fn queue_push(&mut self, key: MstKey) {
+        if !self.sent_keys.contains(&key) {
+            self.push_keys.insert(key);
+        }
+    }
+
+    fn mark_received(&mut self, key: MstKey) {
+        self.push_keys.remove(&key);
+        self.sent_keys.insert(key);
+        self.requested_keys.insert(key);
+    }
+
+    fn mark_requested(&mut self, key: MstKey) -> bool {
+        self.requested_keys.insert(key)
+    }
+}
+
 /// Transport-agnostic synchronization handle returned by [`LoamDb::sync`].
 ///
 /// Exposes the replica's **Materialized Frontier**, causal-DAG delta extraction (`export_since`,
-/// `export_cids`), and reactor-backed ingestion/materialization (`load_blocks`) so applications can
-/// replicate across any custom transport channel.
+/// `export_cids`), reactor-backed ingestion/materialization (`load_blocks`), and Sans-I/O
+/// bidirectional RBSR [`SyncSession`] orchestration (`initiate`, `responder`, `step`).
 pub struct LoamSync<'a> {
     pub(crate) db: &'a mut LoamDb,
 }
@@ -160,5 +303,441 @@ impl LoamSync<'_> {
             pending,
             duplicates: staged.duplicates,
         })
+    }
+
+    /// Starts a Sans-I/O RBSR synchronization session as the initiator with default [`SyncConfig`],
+    /// returning the session state and the initial [`SyncMessage::Hello`] handshake message.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{NodeId, SyncMessage};
+    /// use loam_db::LoamDb;
+    ///
+    /// let mut a = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// let mut b = LoamDb::open_in_memory(NodeId([2u8; 32])).unwrap();
+    /// let (mut sess_a, hello) = a.sync().initiate().unwrap();
+    /// let mut sess_b = b.sync().responder();
+    /// let reply = b.sync().step(&mut sess_b, hello).unwrap().unwrap();
+    /// assert_eq!(reply, SyncMessage::Done);
+    /// assert!(a.sync().step(&mut sess_a, reply).unwrap().is_none());
+    /// assert!(sess_a.is_complete() && sess_b.is_complete());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if reading the cached root summary or pinned **MST** root fails.
+    pub fn initiate(&mut self) -> Result<(SyncSession, SyncMessage), LoamError> {
+        self.initiate_with_config(SyncConfig::default())
+    }
+
+    /// Starts a Sans-I/O RBSR synchronization session as the initiator with custom [`SyncConfig`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::NodeId;
+    /// use loam_db::{LoamDb, SyncConfig};
+    ///
+    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// let (sess, _hello) = db.sync().initiate_with_config(SyncConfig::default().with_chunk_size(16)).unwrap();
+    /// assert!(!sess.is_complete());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if reading the cached root summary or pinned **MST** root fails.
+    pub fn initiate_with_config(
+        &mut self,
+        config: SyncConfig,
+    ) -> Result<(SyncSession, SyncMessage), LoamError> {
+        let root = self.db.mst_root_summary()?;
+        let root_split = self.db.mst_root_split()?;
+        let mut session = SyncSession::new(SyncRole::Initiator, config);
+        session.stats.messages_sent = 1;
+        Ok((session, SyncMessage::Hello { root, root_split }))
+    }
+
+    /// Creates a Sans-I/O RBSR responder [`SyncSession`] with default [`SyncConfig`].
+    #[must_use]
+    pub fn responder(&self) -> SyncSession {
+        self.responder_with_config(SyncConfig::default())
+    }
+
+    /// Creates a Sans-I/O RBSR responder [`SyncSession`] with custom [`SyncConfig`].
+    #[must_use]
+    pub fn responder_with_config(&self, config: SyncConfig) -> SyncSession {
+        SyncSession::new(SyncRole::Responder, config)
+    }
+
+    /// Advances `session` by one incoming [`SyncMessage`], applying any received [`EventBlock`]
+    /// chunk incrementally through the causal reactor and returning the next outbound message (or
+    /// `None` once synchronization is complete).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{NodeId, SyncMessage};
+    /// use loam_db::LoamDb;
+    ///
+    /// let mut a = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// let mut b = LoamDb::open_in_memory(NodeId([2u8; 32])).unwrap();
+    /// let (mut sess_a, hello) = a.sync().initiate().unwrap();
+    /// let mut sess_b = b.sync().responder();
+    /// let done = b.sync().step(&mut sess_b, hello).unwrap().unwrap();
+    /// assert_eq!(done, SyncMessage::Done);
+    /// assert!(a.sync().step(&mut sess_a, done).unwrap().is_none());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if `incoming` is malformed, unexpected for `session`'s role, or fails
+    /// **MST** / storage / reactor verification.
+    pub fn step(
+        &mut self,
+        session: &mut SyncSession,
+        incoming: SyncMessage,
+    ) -> Result<Option<SyncMessage>, LoamError> {
+        incoming.validate()?;
+        if session.complete {
+            return Ok(None);
+        }
+        session.stats.messages_received += 1;
+        session.stats.rounds += 1;
+
+        match incoming {
+            SyncMessage::Done => {
+                session.complete = true;
+                Ok(None)
+            }
+            SyncMessage::Hello { root, root_split } => {
+                if session.role != SyncRole::Responder {
+                    return Err(LoamError::InvalidQuery(
+                        "only a responder SyncSession can accept SyncMessage::Hello".to_string(),
+                    ));
+                }
+                let local_root = self.db.mst_root_summary()?;
+                if root == local_root {
+                    session.complete = true;
+                    session.stats.messages_sent += 1;
+                    return Ok(Some(SyncMessage::Done));
+                }
+
+                let mut out_reconcile = Vec::new();
+                let mut out_wants = BTreeSet::new();
+                if root.count == 0 {
+                    for key in self.db.mst_open_range_keys(KeyInterval::ALL)? {
+                        session.queue_push(key);
+                    }
+                } else if local_root.count == 0 {
+                    out_reconcile.push(ReconcileItem::NeedRange {
+                        interval: KeyInterval::ALL,
+                    });
+                } else if let Some(item) = root_split {
+                    self.reconcile_item(session, item, &mut out_reconcile, &mut out_wants)?;
+                } else if local_root.count < session.config.truncation_threshold {
+                    let keys = self.db.mst_open_range_keys(KeyInterval::ALL)?;
+                    out_reconcile.push(ReconcileItem::Keys {
+                        interval: KeyInterval::ALL,
+                        keys,
+                    });
+                } else if let Some(item) = self.db.mst_root_split()? {
+                    out_reconcile.push(item);
+                }
+
+                self.emit_step(session, out_reconcile, out_wants, false)
+            }
+            SyncMessage::Step {
+                reconcile,
+                want_keys,
+                blocks,
+                has_more_blocks,
+            } => {
+                if !blocks.is_empty() {
+                    let received_count = blocks.len();
+                    for block in &blocks {
+                        session.mark_received(MstKey::new(block.hlc_ts, block.cid));
+                    }
+                    let report = self.load_blocks(blocks)?;
+                    session.stats.blocks_received += received_count;
+                    session.stats.blocks_applied += report.applied;
+                    session.stats.blocks_pending = report.pending;
+                    session.stats.blocks_duplicates += report.duplicates;
+                }
+
+                for key in want_keys {
+                    if self.db.history_contains_cid_inner(key.cid())? {
+                        session.queue_push(key);
+                    }
+                }
+
+                let mut out_reconcile = Vec::new();
+                let mut out_wants = BTreeSet::new();
+                for item in reconcile {
+                    self.reconcile_item(session, item, &mut out_reconcile, &mut out_wants)?;
+                }
+
+                self.emit_step(session, out_reconcile, out_wants, has_more_blocks)
+            }
+        }
+    }
+
+    fn emit_step(
+        &mut self,
+        session: &mut SyncSession,
+        out_reconcile: Vec<ReconcileItem>,
+        out_wants: BTreeSet<MstKey>,
+        peer_has_more_blocks: bool,
+    ) -> Result<Option<SyncMessage>, LoamError> {
+        // Hold Phase 3 chunk streaming until all local range splits have finished so queued keys
+        // always drain in strictly ascending (hlc_ts, cid) topological order across chunks.
+        let out_blocks = if out_reconcile.is_empty() {
+            self.pop_next_block_chunk(session)?
+        } else {
+            Vec::new()
+        };
+        let out_has_more = !session.push_keys.is_empty();
+        let we_have_work = !out_reconcile.is_empty()
+            || !out_wants.is_empty()
+            || !out_blocks.is_empty()
+            || out_has_more;
+
+        if !we_have_work && !peer_has_more_blocks {
+            session.complete = true;
+            return Ok(None);
+        }
+
+        if out_reconcile.is_empty()
+            && out_wants.is_empty()
+            && !out_has_more
+            && !peer_has_more_blocks
+        {
+            session.complete = true;
+        }
+
+        session.stats.messages_sent += 1;
+        session.stats.blocks_sent += out_blocks.len();
+        Ok(Some(SyncMessage::Step {
+            reconcile: out_reconcile,
+            want_keys: out_wants.into_iter().collect(),
+            blocks: out_blocks,
+            has_more_blocks: out_has_more,
+        }))
+    }
+
+    fn pop_next_block_chunk(
+        &mut self,
+        session: &mut SyncSession,
+    ) -> Result<Vec<EventBlock>, LoamError> {
+        if session.push_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cids = Vec::with_capacity(session.config.chunk_size.min(session.push_keys.len()));
+        for _ in 0..session.config.chunk_size {
+            let Some(key) = session.push_keys.pop_first() else {
+                break;
+            };
+            session.sent_keys.insert(key);
+            cids.push(key.cid());
+        }
+        self.export_cids(&cids)
+    }
+
+    fn reconcile_item(
+        &mut self,
+        session: &mut SyncSession,
+        item: ReconcileItem,
+        out_reconcile: &mut Vec<ReconcileItem>,
+        out_wants: &mut BTreeSet<MstKey>,
+    ) -> Result<(), LoamError> {
+        match item {
+            ReconcileItem::Split {
+                interval,
+                entries,
+                children,
+            } => {
+                for &entry in &entries {
+                    if !self.db.history_contains_cid_inner(entry.cid())?
+                        && session.mark_requested(entry)
+                    {
+                        out_wants.insert(entry);
+                    }
+                }
+                for (idx, child_opt) in children.into_iter().enumerate() {
+                    let child_interval = KeyInterval {
+                        lower: idx.checked_sub(1).map(|i| entries[i]).or(interval.lower),
+                        upper: entries.get(idx).copied().or(interval.upper),
+                    };
+                    let remote_summary = child_opt.unwrap_or(SubtreeSummary::EMPTY);
+                    let local_summary = self.db.mst_interval_summary(child_interval)?;
+                    if local_summary == remote_summary {
+                        continue;
+                    }
+                    if local_summary.count == 0 {
+                        out_reconcile.push(ReconcileItem::NeedRange {
+                            interval: child_interval,
+                        });
+                    } else if remote_summary.count == 0 {
+                        for key in self.db.mst_open_range_keys(child_interval)? {
+                            session.queue_push(key);
+                        }
+                    } else if local_summary.count < session.config.truncation_threshold {
+                        let keys = self.db.mst_open_range_keys(child_interval)?;
+                        out_reconcile.push(ReconcileItem::Keys {
+                            interval: child_interval,
+                            keys,
+                        });
+                    } else if let Some(next_item) = self.db.mst_interval_split(child_interval)? {
+                        out_reconcile.push(next_item);
+                    }
+                }
+            }
+            ReconcileItem::Keys {
+                interval,
+                keys: remote_keys,
+            } => {
+                let local_keys = self.db.mst_open_range_keys(interval)?;
+                let push_keys = &mut session.push_keys;
+                let sent_keys = &session.sent_keys;
+                let requested_keys = &mut session.requested_keys;
+                diff_sorted_keys(
+                    &local_keys,
+                    &remote_keys,
+                    |local_only| {
+                        if !sent_keys.contains(&local_only) {
+                            push_keys.insert(local_only);
+                        }
+                    },
+                    |remote_only| {
+                        if requested_keys.insert(remote_only) {
+                            out_wants.insert(remote_only);
+                        }
+                    },
+                );
+            }
+            ReconcileItem::NeedRange { interval } => {
+                for key in self.db.mst_open_range_keys(interval)? {
+                    session.queue_push(key);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn diff_sorted_keys(
+    local: &[MstKey],
+    remote: &[MstKey],
+    mut on_local_only: impl FnMut(MstKey),
+    mut on_remote_only: impl FnMut(MstKey),
+) {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < local.len() && j < remote.len() {
+        match local[i].cmp(&remote[j]) {
+            Ordering::Less => {
+                on_local_only(local[i]);
+                i += 1;
+            }
+            Ordering::Greater => {
+                on_remote_only(remote[j]);
+                j += 1;
+            }
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < local.len() {
+        on_local_only(local[i]);
+        i += 1;
+    }
+    while j < remote.len() {
+        on_remote_only(remote[j]);
+        j += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use loam_core::{FieldType, Fields, NodeId, SyncMessage};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use tempfile::tempdir;
+
+    use crate::{CollectionSchema, FieldDef, LoamDb};
+
+    fn install_mst_select_counter(db: &LoamDb) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        db.conn().authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(ctx.action, AuthAction::Select)
+                && ctx
+                    .accessor
+                    .is_some_and(|table| table.eq_ignore_ascii_case("_mst_nodes"))
+            {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }));
+        count
+    }
+
+    #[test]
+    fn idle_one_rtt_sync_reads_zero_mst_descendant_pages() {
+        let dir = tempdir().expect("tempdir");
+        let path_a = dir.path().join("idle_a.db");
+        let path_b = dir.path().join("idle_b.db");
+
+        let schema =
+            CollectionSchema::new("notes").field(FieldDef::new("body", FieldType::Text, false));
+
+        {
+            let mut a = LoamDb::open(&path_a, NodeId([1u8; 32])).unwrap();
+            let mut b = LoamDb::open(&path_b, NodeId([2u8; 32])).unwrap();
+            a.register_collection(&schema).unwrap();
+            b.register_collection(&schema).unwrap();
+
+            a.tx(|tx| {
+                for i in 0..200 {
+                    tx.create_raw("notes", &Fields::new().set("body", format!("note-{i}")))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let blocks = a.sync().export_since(&[]).unwrap();
+            b.sync().load_blocks(blocks).unwrap();
+        }
+
+        // Reopen both replicas so LRU caches are cold; only the pinned right spine is in RAM.
+        let mut a = LoamDb::open(&path_a, NodeId([1u8; 32])).unwrap();
+        let mut b = LoamDb::open(&path_b, NodeId([2u8; 32])).unwrap();
+
+        let selects_a = install_mst_select_counter(&a);
+        let selects_b = install_mst_select_counter(&b);
+
+        let (mut sess_a, hello) = a.sync().initiate().unwrap();
+        let mut sess_b = b.sync().responder();
+
+        let reply = b.sync().step(&mut sess_b, hello).unwrap().unwrap();
+        assert_eq!(reply, SyncMessage::Done);
+        assert!(a.sync().step(&mut sess_a, reply).unwrap().is_none());
+
+        assert!(sess_a.is_complete() && sess_b.is_complete());
+        assert_eq!(sess_a.stats().rounds, 1);
+        assert_eq!(sess_b.stats().rounds, 1);
+        assert_eq!(
+            selects_a.load(Ordering::SeqCst),
+            0,
+            "initiator idle 1-RTT sync must execute 0 _mst_nodes SELECTs"
+        );
+        assert_eq!(
+            selects_b.load(Ordering::SeqCst),
+            0,
+            "responder idle 1-RTT sync must execute 0 _mst_nodes SELECTs"
+        );
     }
 }

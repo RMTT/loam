@@ -1,7 +1,9 @@
 //! Embedded SQLite engine, CRDT **Document** runtime, and C preupdate hooks for Loam.
 
 pub use loam_core::{
-    CollectionName, FieldType, Fields, Id, LoamMap, MapDelta, MapKey, MapOp, Value,
+    CollectionName, DEFAULT_SYNC_CHUNK_BLOCKS, FieldType, Fields, Id, KeyInterval, LoamMap,
+    MapDelta, MapKey, MapOp, RBSR_TRUNCATION_THRESHOLD, ReconcileItem, SubtreeSummary, SyncMessage,
+    Value,
 };
 pub use rusqlite;
 
@@ -50,5 +52,5 @@ pub use reactor::{
 };
 pub use reader::LoamReader;
 pub use schema::{CollectionSchema, DOC_ID_COLUMN, FieldDef, IndexDef};
-pub use sync::{IngestReport, LoamSync};
+pub use sync::{IngestReport, LoamSync, SyncConfig, SyncSession, SyncStats};
 pub use tx::LoamTx;

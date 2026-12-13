@@ -979,6 +979,14 @@ fn decode_history_row(row: StoredHistoryRow) -> Result<(EventBlock, bool), LoamE
     Ok((block, row.is_stable != 0))
 }
 
+pub(crate) fn history_contains_cid(conn: &Connection, cid: Cid) -> Result<bool, LoamError> {
+    let mut stmt = conn.prepare_cached("SELECT 1 FROM _loam_history_log WHERE cid = ?1")?;
+    let found: Option<i64> = stmt
+        .query_row(params![cid.0.as_slice()], |r| r.get(0))
+        .optional()?;
+    Ok(found.is_some())
+}
+
 pub(crate) fn load_history_block_by_cid_optional(
     conn: &Connection,
     cid: Cid,

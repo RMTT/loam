@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use loam_core::{
-    Cid, Clock, DocOp, EventBlock, Hlc, Id, LwwStamp, Mst, MstKey, MstRangeEntry, NodeId,
-    SystemClock,
+    Cid, Clock, CoreError, DocOp, EventBlock, Hlc, Id, KeyInterval, LwwStamp, Mst, MstKey,
+    MstRangeEntry, NodeId, ReconcileItem, SubtreeSummary, SystemClock,
 };
 use rusqlite::{Connection, OpenFlags};
 
@@ -26,8 +26,8 @@ use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
     CollectionCatalog, DocMetaStore, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY,
-    check_storage_format_version, init_internal_tables, insert_history_block, load_frontier,
-    load_history_blocks_by_cids, load_history_blocks_since, load_max_history_hlc,
+    check_storage_format_version, history_contains_cid, init_internal_tables, insert_history_block,
+    load_frontier, load_history_blocks_by_cids, load_history_blocks_since, load_max_history_hlc,
     load_registered_schemas, promote_extra_fields_on_upgrade, save_frontier,
     update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
 };
@@ -742,6 +742,56 @@ impl LoamDb {
         self.reactor.count_pending(cids)
     }
 
+    fn with_mst_store<T>(
+        &mut self,
+        f: impl FnOnce(&mut Mst, &mut SqliteMstStore<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, LoamError> {
+        let conn = &self.conn;
+        let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
+        let mut store = SqliteMstStore::new(conn);
+        Ok(f(mst, &mut store)?)
+    }
+
+    pub(crate) fn mst_root_summary(&mut self) -> Result<SubtreeSummary, LoamError> {
+        let conn = &self.conn;
+        let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
+        Ok(mst.root_summary())
+    }
+
+    pub(crate) fn mst_root_split(&mut self) -> Result<Option<ReconcileItem>, LoamError> {
+        self.with_mst_store(|mst, store| mst.root_split(store))
+    }
+
+    pub(crate) fn mst_interval_summary(
+        &mut self,
+        interval: KeyInterval,
+    ) -> Result<SubtreeSummary, LoamError> {
+        self.with_mst_store(|mst, store| mst.interval_summary(store, interval))
+    }
+
+    pub(crate) fn mst_interval_split(
+        &mut self,
+        interval: KeyInterval,
+    ) -> Result<Option<ReconcileItem>, LoamError> {
+        self.with_mst_store(|mst, store| mst.interval_split(store, interval))
+    }
+
+    pub(crate) fn mst_open_range_keys(
+        &mut self,
+        interval: KeyInterval,
+    ) -> Result<Vec<MstKey>, LoamError> {
+        self.with_mst_store(|mst, store| mst.open_range_keys(store, interval))
+    }
+
+    pub(crate) fn history_contains_cid_inner(&self, cid: Cid) -> Result<bool, LoamError> {
+        history_contains_cid(&self.conn, cid)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Returns the current counts of causally ready and pending unmaterialized **EventBlock**s in
     /// the reactor.
     ///
@@ -1096,10 +1146,7 @@ impl LoamDb {
         lower: Option<MstKey>,
         upper: Option<MstKey>,
     ) -> Result<Vec<MstRangeEntry>, LoamError> {
-        let conn = &self.conn;
-        let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
-        let mut store = SqliteMstStore::new(conn);
-        Ok(mst.range_with_node_meta(&mut store, lower, upper)?)
+        self.with_mst_store(|mst, store| mst.range_with_node_meta(store, lower, upper))
     }
 
     /// Reconstructs `_mst_nodes` and `_loam_meta['mst_meta']` in $O(n)$ linear time from

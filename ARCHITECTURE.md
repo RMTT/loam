@@ -90,7 +90,7 @@ The `loam-macros` crate implements the `#[collection(...)]` procedural macro wit
 
 The `loam-core` crate implements database-independent CRDT, causal history, and synchronization types with Rust, `sha2`, `hex`, `serde`, and `thiserror`. It has zero SQLite dependencies because all persistence logic lives in `loam-db`.
 
-It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order matches `(physical_ms, counter)`, `LwwStamp`, SHA-256 `Cid`, `CollectionName`, typed `Id<T = Fields>`, and dynamic `Fields`. It provides the recursive `LoamMap<K = MapKey, V = Value>`, `MapKey`, `MapDelta`, and `MapOp` types together with standard `From` / `TryFrom` conversions and canonical binary encoding. It also defines `DocOp`, content-addressed `EventBlock` values that exclude mutable lifecycle flags from the CID preimage, the base-16 `Mst`, and deterministic binary codecs.
+It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order matches `(physical_ms, counter)`, `LwwStamp`, SHA-256 `Cid`, `CollectionName`, typed `Id<T = Fields>`, and dynamic `Fields`. It provides the recursive `LoamMap<K = MapKey, V = Value>`, `MapKey`, `MapDelta`, and `MapOp` types together with standard `From` / `TryFrom` conversions and canonical binary encoding. It also defines `DocOp`, content-addressed `EventBlock` values that exclude mutable lifecycle flags from the CID preimage, the base-16 `Mst` (including RBSR interval summaries and splits), Sans-I/O `SyncMessage` protocol types, and deterministic binary codecs.
 
 ### 3.4. Embedded SQLite engine (`loam-db`)
 
@@ -98,7 +98,7 @@ The `loam-db` crate implements the stateful replica engine with Rust, `rusqlite`
 
 Its internal modules divide into seven areas:
 
-- `engine.rs`, `tx.rs`, `reader.rs`, `sync.rs`, and `ops.rs` implement `LoamDb`, `LoamTx`, concurrent read-only `LoamReader`, and the transport-agnostic `LoamSync` handle (`db.sync()`) with key-addressed read and write methods plus the sealed `Reader` and `Writer` traits.
+- `engine.rs`, `tx.rs`, `reader.rs`, `sync.rs`, and `ops.rs` implement `LoamDb`, `LoamTx`, concurrent read-only `LoamReader`, and the transport-agnostic `LoamSync` / Sans-I/O RBSR `SyncSession` handle (`db.sync()`) with key-addressed read and write methods plus the sealed `Reader` and `Writer` traits.
 - `schema.rs` and `document.rs` create `STRICT` Present Tables, non-unique B-tree indexes, and `<collection>_meta` views, and apply additive `ALTER TABLE ADD COLUMN` and `CREATE INDEX` changes when `register()` runs.
 - `hooks.rs` connects SQLite's C preupdate and rollback callbacks to Rust without holding mutex guards across SQLite calls.
 - `doc_state.rs`, `map_state.rs`, `bitpack.rs`, and `storage.rs` manage inline `DocStamps`, value-free `MapStampNode` trees under `FLAG_HAS_MAP_META`, dormant `DocState` records for tombstones and incomplete `NOT NULL` Documents, `PeerCache` interning, and size-guarded zstd history framing.
@@ -118,6 +118,7 @@ Its internal modules divide into seven areas:
 | `sync_root_hash`, `mst_range`, and `rebuild_mst` | Off | `_loam_meta` (`mst_meta`) and `_mst_nodes`, plus `_loam_history_log` during rebuild. |
 | `db.sync().frontier()`, `export_since`, `export_cids` | Off | `_loam_meta` (`materialized_frontier`) and `_loam_history_log` ordered by `(hlc_ts, cid)`. |
 | `db.sync().load_blocks` | Off | `_loam_peers`, `_loam_history_log`, `_mst_nodes`, `<collection>`, `_loam_dormant_state`, and `_loam_meta` via the causal reactor. |
+| `db.sync().initiate()`, `responder()`, `step()` | Off | `_loam_meta` (`mst_meta`), `_mst_nodes`, `_loam_history_log`, and full causal reactor materialization per chunk. |
 | `ingest_blocks` | Off | `_loam_peers`, `_loam_history_log` with `is_materialized = 0`, `_mst_nodes`, and `_loam_meta`. |
 | `materialize_step`, `flush_reactor`, and background WAL worker | Off | `<collection>` inline `_loam_*` and domain columns, `_loam_peers`, `_loam_dormant_state`, `_loam_history_log` with `is_materialized = 1`, and `_loam_meta`. |
 
