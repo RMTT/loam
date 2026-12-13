@@ -132,11 +132,11 @@ fn multi_collection_tx_coalesces_diffs_elides_noops_and_chains_frontier() {
     })
     .expect("tx 1");
 
-    let blocks = db.export_blocks().expect("export");
+    let blocks = db.sync().export_since(&[]).expect("export");
     assert_eq!(blocks.len(), 1);
     assert!(blocks[0].parents.is_empty());
     assert_eq!(blocks[0].mutations.len(), 2);
-    assert_eq!(db.materialized_frontier(), vec![blocks[0].cid]);
+    assert_eq!(db.sync().frontier(), vec![blocks[0].cid]);
 
     // 2. Coalescing: multiple updates, vanishing insert+delete, and round-trip _id rename.
     db.tx(|tx| {
@@ -151,7 +151,7 @@ fn multi_collection_tx_coalesces_diffs_elides_noops_and_chains_frontier() {
     })
     .expect("tx 2");
 
-    let blocks = db.export_blocks().expect("export 2");
+    let blocks = db.sync().export_since(&[]).expect("export 2");
     assert_eq!(blocks.len(), 2);
     assert_eq!(blocks[1].parents, vec![blocks[0].cid]);
     assert_eq!(blocks[1].hlc_ts, Hlc::new(1_700_000_000_000, 1));
@@ -171,7 +171,7 @@ fn multi_collection_tx_coalesces_diffs_elides_noops_and_chains_frontier() {
         Ok(())
     })
     .expect("noop tx");
-    assert_eq!(db.export_blocks().expect("export 3").len(), 2);
+    assert_eq!(db.sync().export_since(&[]).expect("export 3").len(), 2);
 
     // 4. Permanent _id rename decomposes into DeleteDoc + Upsert.
     db.tx(|tx| {
@@ -179,7 +179,7 @@ fn multi_collection_tx_coalesces_diffs_elides_noops_and_chains_frontier() {
         Ok(())
     })
     .expect("rename tx");
-    let blocks = db.export_blocks().expect("export 4");
+    let blocks = db.sync().export_since(&[]).expect("export 4");
     assert_eq!(blocks.len(), 3);
     assert_eq!(
         blocks[2].mutations.get(&Id::raw("users", "u1")),
@@ -201,7 +201,7 @@ fn savepoints_statement_errors_and_rollback_preserve_state_and_hooks() {
         &Fields::new().set("name", "Ada").set("score", 10i64),
     )
     .expect("seed");
-    let baseline_blocks = db.export_blocks().expect("export").len();
+    let baseline_blocks = db.sync().export_since(&[]).expect("export").len();
 
     // 1. Aborted transaction rolls back SQLite, dormant state, and hook buffers.
     let err: Result<(), LoamError> = db.tx(|tx| {
@@ -210,7 +210,10 @@ fn savepoints_statement_errors_and_rollback_preserve_state_and_hooks() {
     });
     assert!(matches!(err, Err(LoamError::Aborted(_))));
     assert!(db.get(&Id::raw("users", "u1")).expect("get").is_some());
-    assert_eq!(db.export_blocks().expect("export").len(), baseline_blocks);
+    assert_eq!(
+        db.sync().export_since(&[]).expect("export").len(),
+        baseline_blocks
+    );
 
     // 2. Caught statement error inside tx does not leak partial rows, and nested savepoints
     //    merge/rollback delta undo frames cleanly.
@@ -259,7 +262,7 @@ fn savepoints_statement_errors_and_rollback_preserve_state_and_hooks() {
             .get("score"),
         Some(&Value::Integer(99))
     );
-    let last = db.export_blocks().expect("export").pop().unwrap();
+    let last = db.sync().export_since(&[]).expect("export").pop().unwrap();
     assert_eq!(
         last.mutations,
         BTreeMap::from([(

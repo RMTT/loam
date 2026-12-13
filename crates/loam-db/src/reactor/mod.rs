@@ -58,9 +58,9 @@ impl Default for ReactorWorkerConfig {
 /// # Examples
 ///
 /// ```
-/// use loam_db::IngestReport;
+/// use loam_db::ReactorIngestReport;
 ///
-/// let report = IngestReport {
+/// let report = ReactorIngestReport {
 ///     ready: 1,
 ///     pending: 2,
 ///     duplicates: 0,
@@ -69,7 +69,7 @@ impl Default for ReactorWorkerConfig {
 /// assert_eq!(report.pending, 2);
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct IngestReport {
+pub struct ReactorIngestReport {
     /// Number of new **EventBlock**s persisted and immediately ready to materialize.
     pub ready: usize,
     /// Number of new **EventBlock**s persisted as unmaterialized (`is_materialized = 0`)
@@ -187,16 +187,22 @@ impl ReactorShared {
         self.lock_state()?.validate_and_filter_batch(blocks)
     }
 
+    pub(crate) fn count_pending(&self, cids: &[Cid]) -> Result<usize, LoamError> {
+        let guard = self.lock_state()?;
+        Ok(cids.iter().filter(|cid| guard.is_pending(cid)).count())
+    }
+
     pub(crate) fn register_ingested_batch(
         &self,
         blocks: &[EventBlock],
+        wake_worker: bool,
     ) -> Result<(usize, usize, u64), LoamError> {
         let (ready, pending, should_wake) = {
             let mut guard = self.lock_state()?;
             let (ready, pending) = guard.register_ingested_batch(blocks);
             // Wake the worker if new roots entered ReadyQueue OR if new pending descendants
             // extended an already-ready subgraph (which may now cross the immediate-flush threshold).
-            let should_wake = ready > 0 || (pending > 0 && guard.has_ready_work());
+            let should_wake = wake_worker && (ready > 0 || (pending > 0 && guard.has_ready_work()));
             (ready, pending, should_wake)
         };
         let next_gen = self.bump_commit_gen()?;

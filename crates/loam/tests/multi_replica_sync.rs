@@ -1,7 +1,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use loam::{Fields, LoamConfig, LoamDb, LoamMap, ManualClock, NodeId, collection};
+use loam::{
+    Fields, IngestReport, LoamConfig, LoamDb, LoamMap, ManualClock, NodeId, collection,
+    decode_event_blocks, decode_frontier, encode_event_blocks, encode_frontier,
+};
 use tempfile::tempdir;
 
 #[collection("tasks")]
@@ -77,8 +80,9 @@ fn two_replicas_concurrent_edits_loam_map_and_mst_convergence() {
     })
     .expect("seed A");
 
-    b.ingest_blocks(a.export_blocks().unwrap()).unwrap();
-    b.flush_reactor().unwrap();
+    b.sync()
+        .load_blocks(a.sync().export_since(&[]).unwrap())
+        .unwrap();
 
     // Concurrent edits at the EXACT SAME HLC (2_000):
     // - Same column `title`: higher NodeId (B = [9;32] > A = [1;32]) wins.
@@ -124,15 +128,13 @@ fn two_replicas_concurrent_edits_loam_map_and_mst_convergence() {
         .expect("revive B");
 
     // Exchange blocks in reverse order to exercise causal buffering.
-    let mut a_blocks = a.export_blocks().unwrap();
-    let mut b_blocks = b.export_blocks().unwrap();
+    let mut a_blocks = a.sync().export_since(&[]).unwrap();
+    let mut b_blocks = b.sync().export_since(&[]).unwrap();
     a_blocks.reverse();
     b_blocks.reverse();
 
-    a.ingest_blocks(b_blocks).unwrap();
-    b.ingest_blocks(a_blocks).unwrap();
-    a.flush_reactor().unwrap();
-    b.flush_reactor().unwrap();
+    a.sync().load_blocks(b_blocks).unwrap();
+    b.sync().load_blocks(a_blocks).unwrap();
 
     // Exact convergence across Documents, nested LoamMap, metadata, and MST sync_root_hash.
     let task_a = a.get(&task_id).unwrap().expect("task A");
@@ -197,8 +199,8 @@ fn background_reactor_worker_sync_with_concurrent_app_reads_and_writes() {
         )
         .unwrap();
 
-    let peer_chain = peer.export_blocks().unwrap();
-    let ready_blocks = peer2.export_blocks().unwrap();
+    let peer_chain = peer.sync().export_since(&[]).unwrap();
+    let ready_blocks = peer2.sync().export_since(&[]).unwrap();
 
     // App starts background worker, opens WAL reader, ingests child (parked) + ready block.
     let reader = app.open_reader().expect("reader");
@@ -231,4 +233,236 @@ fn background_reactor_worker_sync_with_concurrent_app_reads_and_writes() {
 
     app.stop_reactor_worker().expect("stop worker");
     assert_eq!(app.query::<Task>().count().unwrap(), 3);
+}
+
+#[test]
+fn bidirectional_byoc_sync_over_encoded_byte_buffers_converges_scalars_maps_deletes_and_out_of_order()
+ {
+    fn frontier_bytes(db: &mut LoamDb) -> Vec<u8> {
+        encode_frontier(&db.sync().frontier()).expect("encode frontier")
+    }
+
+    fn export_since_bytes(sender: &mut LoamDb, remote_frontier_bytes: &[u8]) -> Vec<u8> {
+        let remote = decode_frontier(remote_frontier_bytes).expect("decode frontier");
+        let blocks = sender.sync().export_since(&remote).expect("export_since");
+        encode_event_blocks(&blocks).expect("encode batch")
+    }
+
+    fn export_cids_bytes(sender: &mut LoamDb, cid_list_bytes: &[u8]) -> Vec<u8> {
+        let cids = decode_frontier(cid_list_bytes).expect("decode cids");
+        let blocks = sender.sync().export_cids(&cids).expect("export_cids");
+        encode_event_blocks(&blocks).expect("encode cids batch")
+    }
+
+    fn load_bytes(receiver: &mut LoamDb, frame: &[u8]) -> IngestReport {
+        let blocks = decode_event_blocks(frame).expect("decode batch");
+        receiver.sync().load_blocks(blocks).expect("load_blocks")
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let (mut a, clock_a) = open_replica(&dir.path().join("byoc_a.db"), 1, 1_000);
+    let (mut b, clock_b) = open_replica(&dir.path().join("byoc_b.db"), 2, 1_000);
+    let (mut c, clock_c) = open_replica(&dir.path().join("byoc_c.db"), 3, 1_000);
+
+    let task_id = Task::id("t1");
+    let prof_id = Profile::id("p1");
+
+    // 1. Seed baseline on A and sync to B and C using only opaque byte buffers.
+    let mut prefs: LoamMap<String, LoamMap<String, String>> = LoamMap::new();
+    let ui = prefs.entry("ui".into()).or_default();
+    ui.insert("theme".into(), "light".into());
+    ui.insert("obsolete".into(), "yes".into());
+
+    a.tx(|tx| {
+        tx.put(
+            &task_id,
+            &Task {
+                title: "Base".into(),
+                done: false,
+                notes: None,
+            },
+        )?;
+        tx.put(
+            &prof_id,
+            &Profile {
+                name: "Ada".into(),
+                prefs,
+            },
+        )?;
+        Ok(())
+    })
+    .expect("seed A");
+
+    let b_frontier = frontier_bytes(&mut b);
+    let seed_for_b = export_since_bytes(&mut a, &b_frontier);
+    assert_eq!(
+        load_bytes(&mut b, &seed_for_b),
+        IngestReport {
+            applied: 1,
+            pending: 0,
+            duplicates: 0,
+        }
+    );
+
+    let c_frontier = frontier_bytes(&mut c);
+    let seed_for_c = export_since_bytes(&mut b, &c_frontier);
+    assert_eq!(
+        load_bytes(&mut c, &seed_for_c),
+        IngestReport {
+            applied: 1,
+            pending: 0,
+            duplicates: 0,
+        }
+    );
+    let c_shared_frontier = frontier_bytes(&mut c);
+
+    // 2. Concurrent scalar edits, recursive LoamMap edits/removals, and delete vs resurrection.
+    clock_a.set_ms(2_000);
+    clock_b.set_ms(2_000);
+    a.tx(|tx| {
+        tx.patch(
+            &task_id,
+            Fields::new().set("title", "From A").set("done", true),
+        )?;
+        tx.update(&prof_id, |p| {
+            p.prefs
+                .entry("ui".into())
+                .or_default()
+                .insert("font".into(), "mono".into());
+        })?;
+        Ok(())
+    })
+    .expect("A t=2000");
+
+    b.tx(|tx| {
+        tx.patch(
+            &task_id,
+            Fields::new().set("title", "From B").set("notes", "B note"),
+        )?;
+        tx.update(&prof_id, |p| {
+            let ui = p.prefs.entry("ui".into()).or_default();
+            ui.insert("density".into(), "compact".into());
+            ui.insert("obsolete".into(), "kept-at-2000".into());
+        })?;
+        Ok(())
+    })
+    .expect("B t=2000");
+
+    clock_a.set_ms(3_000);
+    a.delete(&task_id).expect("A delete t=3000");
+
+    clock_c.set_ms(3_000);
+    c.update(&prof_id, |p| {
+        let ui = p.prefs.entry("ui".into()).or_default();
+        ui.insert("lang".into(), "en".into());
+        ui.remove("obsolete");
+    })
+    .expect("C t=3000");
+
+    clock_b.set_ms(4_000);
+    b.patch(&task_id, Fields::new().set("notes", "Revived by B"))
+        .expect("B revive t=4000");
+
+    // 3. Deliver A's delta to C out of order over separate raw byte frames + duplicate frame.
+    let a_delta_frame = export_since_bytes(&mut a, &c_shared_frontier);
+    let a_delta_blocks = decode_event_blocks(&a_delta_frame).expect("decode A delta");
+    assert_eq!(a_delta_blocks.len(), 2);
+
+    let child_only_frame = encode_event_blocks(&[a_delta_blocks[1].clone()]).unwrap();
+    let parent_only_frame = encode_event_blocks(&[a_delta_blocks[0].clone()]).unwrap();
+
+    assert_eq!(
+        load_bytes(&mut c, &child_only_frame),
+        IngestReport {
+            applied: 0,
+            pending: 1,
+            duplicates: 0,
+        }
+    );
+    assert_eq!(
+        load_bytes(&mut c, &child_only_frame),
+        IngestReport {
+            applied: 0,
+            pending: 0,
+            duplicates: 1,
+        }
+    );
+    assert_eq!(
+        load_bytes(&mut c, &parent_only_frame),
+        IngestReport {
+            applied: 2,
+            pending: 0,
+            duplicates: 0,
+        }
+    );
+
+    // 4. Selective CID pull from B -> A over raw bytes, then full bidirectional gossip across A, B, C.
+    let b_frontier_vec = decode_frontier(&frontier_bytes(&mut b)).unwrap();
+    let b_latest_frame = export_cids_bytes(&mut b, &encode_frontier(&b_frontier_vec).unwrap());
+    assert_eq!(
+        load_bytes(&mut a, &b_latest_frame),
+        IngestReport {
+            applied: 0,
+            pending: 1,
+            duplicates: 0,
+        }
+    );
+
+    let f_a = frontier_bytes(&mut a);
+    let b_missing_for_a = export_since_bytes(&mut b, &f_a);
+    assert_eq!(
+        load_bytes(&mut a, &b_missing_for_a),
+        IngestReport {
+            applied: 2,
+            pending: 0,
+            duplicates: 2,
+        }
+    );
+
+    let f_a = frontier_bytes(&mut a);
+    let c_missing_for_a = export_since_bytes(&mut c, &f_a);
+    load_bytes(&mut a, &c_missing_for_a);
+
+    let f_b = frontier_bytes(&mut b);
+    let a_missing_for_b = export_since_bytes(&mut a, &f_b);
+    load_bytes(&mut b, &a_missing_for_b);
+
+    let f_c = frontier_bytes(&mut c);
+    let a_missing_for_c = export_since_bytes(&mut a, &f_c);
+    load_bytes(&mut c, &a_missing_for_c);
+
+    // 5. Verify exact convergence across all three replicas and empty follow-up deltas.
+    let expected_task = a.get(&task_id).unwrap().expect("task on A");
+    assert_eq!(expected_task.title, "From B");
+    assert!(expected_task.done);
+    assert_eq!(expected_task.notes.as_deref(), Some("Revived by B"));
+    assert_eq!(b.get(&task_id).unwrap().as_ref(), Some(&expected_task));
+    assert_eq!(c.get(&task_id).unwrap().as_ref(), Some(&expected_task));
+
+    let expected_prof = a.get(&prof_id).unwrap().expect("profile on A");
+    let ui_map = &expected_prof.prefs["ui"];
+    assert_eq!(ui_map.get("theme").map(String::as_str), Some("light"));
+    assert_eq!(ui_map.get("font").map(String::as_str), Some("mono"));
+    assert_eq!(ui_map.get("density").map(String::as_str), Some("compact"));
+    assert_eq!(ui_map.get("lang").map(String::as_str), Some("en"));
+    assert_eq!(ui_map.get("obsolete"), None);
+    assert_eq!(b.get(&prof_id).unwrap().as_ref(), Some(&expected_prof));
+    assert_eq!(c.get(&prof_id).unwrap().as_ref(), Some(&expected_prof));
+
+    assert_eq!(a.meta(&task_id).unwrap(), b.meta(&task_id).unwrap());
+    assert_eq!(b.meta(&task_id).unwrap(), c.meta(&task_id).unwrap());
+    assert_eq!(a.meta(&prof_id).unwrap(), b.meta(&prof_id).unwrap());
+    assert_eq!(b.meta(&prof_id).unwrap(), c.meta(&prof_id).unwrap());
+
+    assert_eq!(a.sync().frontier(), b.sync().frontier());
+    assert_eq!(b.sync().frontier(), c.sync().frontier());
+    assert_eq!(a.sync_root_hash().unwrap(), b.sync_root_hash().unwrap());
+    assert_eq!(b.sync_root_hash().unwrap(), c.sync_root_hash().unwrap());
+
+    let f_a_final = a.sync().frontier();
+    let f_b_final = b.sync().frontier();
+    let f_c_final = c.sync().frontier();
+    assert!(a.sync().export_since(&f_b_final).unwrap().is_empty());
+    assert!(b.sync().export_since(&f_c_final).unwrap().is_empty());
+    assert!(c.sync().export_since(&f_a_final).unwrap().is_empty());
 }

@@ -155,7 +155,7 @@ fn zstd_history_log_incompatible_format_and_peer_table_errors() {
     db.patch(&first_id, Fields::new().set("score", 1i64))
         .expect("tiny patch");
 
-    let blocks = db.export_blocks().expect("export");
+    let blocks = db.sync().export_since(&[]).expect("export");
     assert_eq!(blocks.len(), 2);
     let stored_blobs: Vec<Vec<u8>> = db
         .sql_query(
@@ -236,7 +236,7 @@ fn wal_config_live_checkpoint_and_vacuum_compaction() {
     db.delete(&ids[0]).expect("delete");
 
     let root_before = db.sync_root_hash().unwrap();
-    let blocks_before = db.export_blocks().unwrap();
+    let blocks_before = db.sync().export_since(&[]).unwrap();
 
     // Live WAL checkpoint truncates `-wal`, and live `vacuum()` preserves all state without closing.
     let ckpt = db
@@ -246,7 +246,7 @@ fn wal_config_live_checkpoint_and_vacuum_compaction() {
     db.vacuum().expect("live vacuum");
 
     assert_eq!(db.sync_root_hash().unwrap(), root_before);
-    assert_eq!(db.export_blocks().unwrap(), blocks_before);
+    assert_eq!(db.sync().export_since(&[]).unwrap(), blocks_before);
     assert!(!db.meta(&ids[0]).unwrap().unwrap().is_live);
 
     // Subsequent writes succeed after live vacuum.

@@ -40,20 +40,21 @@
 //!     theme: "dark".to_string(),
 //! };
 //! db.put(&UiPref::id("appearance"), &pref).unwrap();
-//! assert_eq!(db.export_blocks().unwrap().len(), 2, "local-only collection emits no EventBlock");
+//! assert_eq!(db.sync().export_since(&[]).unwrap().len(), 2, "local-only collection emits no EventBlock");
 //! ```
 
 pub use loam_core::{
     Cid, Clock, CollectionName, CoreError, DocOp, EMPTY_ROOT_HASH, EventBlock, FieldType, Fields,
     Hlc, Id, LoamMap, LwwStamp, ManualClock, MapDelta, MapKey, MapOp, MstKey, MstRangeEntry,
-    NodeId, SystemClock, Value,
+    NodeId, SystemClock, Value, decode_event_block, decode_event_blocks, decode_frontier,
+    encode_event_block, encode_event_blocks, encode_frontier,
 };
 pub use loam_db::{
     CollectionSchema, DEFAULT_REACTOR_BATCH_BLOCKS, DEFAULT_REACTOR_BATCH_WAIT,
     DEFAULT_WAL_AUTOCHECKPOINT, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget, Document, FieldDef,
-    IndexDef, IngestReport, LoamConfig, LoamDb, LoamError, LoamReader, LoamTx, Query, QueryParams,
-    ReactorStatus, ReactorWorkerConfig, Reader, WalCheckpointMode, WalCheckpointStatus,
-    WalSynchronous, Writer, generate_uuid_v7,
+    IndexDef, IngestReport, LoamConfig, LoamDb, LoamError, LoamReader, LoamSync, LoamTx, Query,
+    QueryParams, ReactorIngestReport, ReactorStatus, ReactorWorkerConfig, Reader,
+    WalCheckpointMode, WalCheckpointStatus, WalSynchronous, Writer, generate_uuid_v7,
 };
 pub use loam_macros::collection;
 pub use rusqlite::{self, named_params, params};

@@ -113,7 +113,8 @@ fn local_writes_and_rollbacks_update_mst_atomically() {
     .expect("commit with savepoint");
 
     let keys: Vec<MstKey> = db
-        .export_blocks()
+        .sync()
+        .export_since(&[])
         .unwrap()
         .iter()
         .map(|b| MstKey::new(b.hlc_ts, b.cid))
@@ -193,7 +194,7 @@ fn range_and_point_queries_work_on_writer_and_wal_reader() {
             .expect("create");
     }
 
-    let blocks = db.export_blocks().unwrap();
+    let blocks = db.sync().export_since(&[]).unwrap();
     let lo = MstKey::new(blocks[2].hlc_ts, Cid([0u8; 32]));
     let hi = MstKey::new(blocks[6].hlc_ts, Cid([0xFFu8; 32]));
     let range = db.mst_range(Some(lo), Some(hi)).unwrap();
@@ -300,7 +301,8 @@ fn rebuild_mst_and_startup_self_healing_recover_from_drift() {
     }
     let mut db = LoamDb::open(&path, NodeId([4u8; 32])).expect("healed open 2");
     let keys: Vec<MstKey> = db
-        .export_blocks()
+        .sync()
+        .export_since(&[])
         .unwrap()
         .iter()
         .map(|b| MstKey::new(b.hlc_ts, b.cid))

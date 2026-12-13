@@ -92,6 +92,10 @@ impl ReactorState {
         !self.ready_queue.is_empty()
     }
 
+    pub(crate) fn is_pending(&self, cid: &Cid) -> bool {
+        self.pending_pool.contains_key(cid)
+    }
+
     /// Returns `true` iff at least `max_blocks` causally ready blocks can be materialized in a
     /// single batch (including descendants in `PendingPool` that cascade as earlier blocks in the
     /// batch materialize).

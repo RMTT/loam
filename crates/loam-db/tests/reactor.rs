@@ -71,7 +71,7 @@ fn ingest_verifies_cid_and_causal_clock_and_rehydrates_pending_pool() {
         .expect("b1");
     clock_a.set_ms(2_000);
     a.patch(&id, Fields::new().set("done", true)).expect("b2");
-    let blocks = a.export_blocks().expect("export");
+    let blocks = a.sync().export_since(&[]).expect("export");
     assert_eq!(blocks.len(), 2);
 
     let (mut b, _) = open_file(&path_b, 2, 500);
@@ -149,7 +149,7 @@ fn ready_branches_and_diamond_dag_materialize_without_head_of_line_blocking() {
     clock_a.set_ms(2_000);
     a.patch(&Id::raw("tasks", "a"), Fields::new().set("title", "a2"))
         .unwrap();
-    let a_blocks = a.export_blocks().unwrap();
+    let a_blocks = a.sync().export_since(&[]).unwrap();
 
     // Branch B: b1 (ready immediately).
     clock_b.set_ms(1_500);
@@ -158,7 +158,7 @@ fn ready_branches_and_diamond_dag_materialize_without_head_of_line_blocking() {
         &Fields::new().set("title", "b1").set("done", false),
     )
     .unwrap();
-    let b_blocks = b.export_blocks().unwrap();
+    let b_blocks = b.sync().export_since(&[]).unwrap();
 
     let (mut c, _) = open_mem(3, 500);
     c.ingest_blocks([a_blocks[1].clone(), b_blocks[0].clone()])
@@ -168,14 +168,15 @@ fn ready_branches_and_diamond_dag_materialize_without_head_of_line_blocking() {
 
     // Ready branch materializes without waiting for parked branch; local write anchors strictly to materialized_frontier.
     assert_eq!(c.materialize_step(10).unwrap(), 1);
-    assert_eq!(c.materialized_frontier(), vec![b_blocks[0].cid]);
+    assert_eq!(c.sync().frontier(), vec![b_blocks[0].cid]);
     c.put(
         &Id::raw("tasks", "local"),
         &Fields::new().set("title", "c").set("done", false),
     )
     .unwrap();
     let local_block = c
-        .export_blocks()
+        .sync()
+        .export_since(&[])
         .unwrap()
         .into_iter()
         .find(|blk| blk.node_id == NodeId([3u8; 32]))
@@ -239,7 +240,7 @@ fn ready_branches_and_diamond_dag_materialize_without_head_of_line_blocking() {
     assert_eq!(d.materialize_step(10).unwrap(), 0);
     d.ingest_blocks([root]).unwrap();
     assert_eq!(d.materialize_step(10).unwrap(), 4);
-    assert_eq!(d.materialized_frontier(), vec![merge.cid]);
+    assert_eq!(d.sync().frontier(), vec![merge.cid]);
     assert_eq!(
         d.get(&Id::raw("tasks", "d")).unwrap().unwrap().get("notes"),
         Some(&Value::from("merged"))
@@ -597,7 +598,8 @@ fn background_wal_worker_batches_non_blocking_for_readers_and_foreground_tx() {
     )
     .unwrap();
     let fg_block = db
-        .export_blocks()
+        .sync()
+        .export_since(&[])
         .unwrap()
         .into_iter()
         .find(|b| b.mutations.contains_key(&Id::raw("tasks", "after-worker")))

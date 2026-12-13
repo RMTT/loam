@@ -139,7 +139,7 @@ fn additive_upgrades_preserve_rows_indexes_and_promote_extra_fields() {
     // Patching a newly added column emits a surgical diff.
     db.patch(&id, Fields::new().set("priority", 5i64))
         .expect("patch priority");
-    let last = db.export_blocks().expect("export").pop().unwrap();
+    let last = db.sync().export_since(&[]).expect("export").pop().unwrap();
     assert_eq!(
         last.mutations,
         BTreeMap::from([(

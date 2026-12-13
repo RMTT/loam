@@ -28,7 +28,10 @@ pub mod reader;
 /// Declarative **Collection** schema registration and **Present Table** DDL projection.
 pub mod schema;
 pub(crate) mod sql;
+/// Embedded SQLite storage internals.
 pub(crate) mod storage;
+/// Transport-agnostic synchronization handle and report types.
+pub mod sync;
 /// Transactional [`LoamTx`] handle supporting key-addressed CRUD, savepoints, and raw SQL.
 pub mod tx;
 
@@ -42,9 +45,10 @@ pub use error::LoamError;
 pub use ops::{DocTarget, Reader, Writer};
 pub use query::{Query, QueryParams};
 pub use reactor::{
-    DEFAULT_REACTOR_BATCH_BLOCKS, DEFAULT_REACTOR_BATCH_WAIT, IngestReport, ReactorStatus,
+    DEFAULT_REACTOR_BATCH_BLOCKS, DEFAULT_REACTOR_BATCH_WAIT, ReactorIngestReport, ReactorStatus,
     ReactorWorkerConfig,
 };
 pub use reader::LoamReader;
 pub use schema::{CollectionSchema, DOC_ID_COLUMN, FieldDef, IndexDef};
+pub use sync::{IngestReport, LoamSync};
 pub use tx::LoamTx;

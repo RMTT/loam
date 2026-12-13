@@ -113,7 +113,7 @@ fn typed_project_tracker_crud_refs_transactions_queries_and_wal_reader() {
         })
         .expect("mixed tx");
 
-    let blocks = db.export_blocks().expect("export");
+    let blocks = db.sync().export_since(&[]).expect("export");
     assert_eq!(blocks.len(), 2, "local UiDraft emits no EventBlock");
     assert_eq!(blocks[1].mutations.len(), 2);
 
@@ -124,9 +124,12 @@ fn typed_project_tracker_crud_refs_transactions_queries_and_wal_reader() {
     clock.advance_ms(10);
     db.update(&t2, |task| task.title = "Verify WAL Reader".into())
         .expect("update");
-    let blocks_before_noop = db.export_blocks().unwrap().len();
+    let blocks_before_noop = db.sync().export_since(&[]).unwrap().len();
     db.update(&t2, |_| {}).expect("noop update");
-    assert_eq!(db.export_blocks().unwrap().len(), blocks_before_noop);
+    assert_eq!(
+        db.sync().export_since(&[]).unwrap().len(),
+        blocks_before_noop
+    );
 
     // Typed Id<T> with wrong collection is rejected.
     assert!(matches!(
@@ -231,7 +234,7 @@ fn typed_loam_map_and_dynamic_interop_across_reopen() {
     })
     .expect("typed map update");
 
-    let last = db.export_blocks().unwrap().pop().unwrap();
+    let last = db.sync().export_since(&[]).unwrap().pop().unwrap();
     let DocOp::Patch { fields, maps } = last
         .mutations
         .get(&profile_id.clone().into_untyped())

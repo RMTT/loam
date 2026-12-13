@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::sync::Arc;
 
@@ -979,10 +979,10 @@ fn decode_history_row(row: StoredHistoryRow) -> Result<(EventBlock, bool), LoamE
     Ok((block, row.is_stable != 0))
 }
 
-pub(crate) fn load_history_block_by_cid(
+pub(crate) fn load_history_block_by_cid_optional(
     conn: &Connection,
     cid: Cid,
-) -> Result<(EventBlock, bool), LoamError> {
+) -> Result<Option<(EventBlock, bool)>, LoamError> {
     let mut stmt = conn.prepare_cached(
         "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
          FROM _loam_history_log h
@@ -992,12 +992,19 @@ pub(crate) fn load_history_block_by_cid(
     let row = stmt
         .query_row(params![cid.0.as_slice()], StoredHistoryRow::from_row)
         .optional()?;
-    let Some(row) = row else {
+    row.map(decode_history_row).transpose()
+}
+
+pub(crate) fn load_history_block_by_cid(
+    conn: &Connection,
+    cid: Cid,
+) -> Result<(EventBlock, bool), LoamError> {
+    let Some(found) = load_history_block_by_cid_optional(conn, cid)? else {
         return Err(LoamError::Internal(format!(
             "missing EventBlock {cid} in _loam_history_log"
         )));
     };
-    decode_history_row(row)
+    Ok(found)
 }
 
 pub(crate) fn mark_history_block_materialized(
@@ -1024,6 +1031,82 @@ pub(crate) fn load_history_blocks(conn: &Connection) -> Result<Vec<EventBlock>, 
         let (block, _) = decode_history_row(item?)?;
         blocks.push(block);
     }
+    Ok(blocks)
+}
+
+pub(crate) fn load_history_blocks_since(
+    conn: &Connection,
+    remote_frontier: &[Cid],
+) -> Result<Vec<EventBlock>, LoamError> {
+    if remote_frontier.is_empty() {
+        return load_history_blocks(conn);
+    }
+
+    let mut known_ancestors: HashSet<Cid> = HashSet::new();
+    let mut stack: Vec<Cid> = remote_frontier.to_vec();
+    let mut parent_stmt =
+        conn.prepare_cached("SELECT parents_blob FROM _loam_history_log WHERE cid = ?1")?;
+
+    while let Some(cid) = stack.pop() {
+        if known_ancestors.contains(&cid) {
+            continue;
+        }
+        let parents_blob: Option<Vec<u8>> = parent_stmt
+            .query_row(params![cid.0.as_slice()], |r| r.get(0))
+            .optional()?;
+        let Some(parents_blob) = parents_blob else {
+            continue;
+        };
+        known_ancestors.insert(cid);
+        for parent in decode_parents(&parents_blob)? {
+            if !known_ancestors.contains(&parent) {
+                stack.push(parent);
+            }
+        }
+    }
+
+    let mut cid_stmt =
+        conn.prepare_cached("SELECT cid FROM _loam_history_log ORDER BY hlc_ts ASC, cid ASC")?;
+    let cid_rows = cid_stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut missing_cids = Vec::new();
+    for row in cid_rows {
+        let cid = Cid::from_slice(&row?)?;
+        if !known_ancestors.contains(&cid) {
+            missing_cids.push(cid);
+        }
+    }
+
+    if missing_cids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut blocks = Vec::with_capacity(missing_cids.len());
+    for cid in missing_cids {
+        let (block, _) = load_history_block_by_cid(conn, cid)?;
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
+pub(crate) fn load_history_blocks_by_cids(
+    conn: &Connection,
+    cids: &[Cid],
+) -> Result<Vec<EventBlock>, LoamError> {
+    if cids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen: HashSet<Cid> = HashSet::with_capacity(cids.len());
+    let mut blocks = Vec::with_capacity(cids.len());
+    for &cid in cids {
+        if !seen.insert(cid) {
+            continue;
+        }
+        if let Some((block, _)) = load_history_block_by_cid_optional(conn, cid)? {
+            blocks.push(block);
+        }
+    }
+    blocks.sort_unstable_by_key(|a| (a.hlc_ts, a.cid));
     Ok(blocks)
 }
 

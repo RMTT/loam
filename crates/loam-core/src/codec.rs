@@ -1,10 +1,16 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use crate::clock::{Hlc, NodeId};
 use crate::error::CoreError;
 use crate::map::{LoamMap, MapDelta, MapKey, MapOp, check_map_depth};
-use crate::model::{Cid, DocOp, Id, Value};
+use crate::model::{Cid, DocOp, EventBlock, Id, Value};
 
 const MAP_BLOB_VERSION: u8 = 1;
+const FRONTIER_WIRE_VERSION: u8 = 1;
+const EVENT_BLOCK_WIRE_VERSION: u8 = 1;
+const EVENT_BLOCK_BATCH_WIRE_VERSION: u8 = 1;
+const MIN_EVENT_BLOCK_BODY_BYTES: usize = 32 + 10 + 32 + 4 + 4;
 
 const MAP_KEY_TAG_BOOL: u8 = 0;
 const MAP_KEY_TAG_INTEGER: u8 = 1;
@@ -474,6 +480,35 @@ pub fn encode_parents(parents: &[Cid]) -> Result<Vec<u8>, CoreError> {
     Ok(buf)
 }
 
+fn read_cid_vec(
+    reader: &mut BinaryReader<'_>,
+    count: usize,
+    require_strict_order: bool,
+) -> Result<Vec<Cid>, CoreError> {
+    if count
+        .checked_mul(32)
+        .is_none_or(|needed| needed > reader.remaining())
+    {
+        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut prev: Option<Cid> = None;
+    for _ in 0..count {
+        let cid = Cid(reader.read_array::<32>()?);
+        if require_strict_order
+            && let Some(p) = prev
+            && p >= cid
+        {
+            return Err(CoreError::InvalidEncoding(
+                "wire CIDs must be strictly sorted and deduplicated".to_string(),
+            ));
+        }
+        prev = Some(cid);
+        out.push(cid);
+    }
+    Ok(out)
+}
+
 /// Decodes a parent CID list from canonical binary bytes.
 ///
 /// # Errors
@@ -482,22 +517,256 @@ pub fn encode_parents(parents: &[Cid]) -> Result<Vec<u8>, CoreError> {
 pub fn decode_parents(bytes: &[u8]) -> Result<Vec<Cid>, CoreError> {
     let mut reader = BinaryReader::new(bytes);
     let count = reader.read_u32()? as usize;
-    if count
-        .checked_mul(32)
-        .is_none_or(|needed| needed > reader.remaining())
-    {
-        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
-    }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        out.push(Cid(reader.read_array::<32>()?));
-    }
+    let out = read_cid_vec(&mut reader, count, false)?;
     if !reader.is_empty() {
         return Err(CoreError::InvalidEncoding(
             "trailing bytes in parents_blob".to_string(),
         ));
     }
     Ok(out)
+}
+
+/// Encodes a **Materialized Frontier** CID list into canonical, versioned wire bytes.
+///
+/// Unsorted or duplicate CIDs are sorted and deduplicated before encoding so the output is
+/// deterministic across replicas.
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::{Cid, decode_frontier, encode_frontier};
+///
+/// let a = Cid([1u8; 32]);
+/// let b = Cid([2u8; 32]);
+/// let bytes = encode_frontier(&[b, a, b]).unwrap();
+/// assert_eq!(decode_frontier(&bytes).unwrap(), vec![a, b]);
+/// ```
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if `frontier.len()` exceeds `u32::MAX`.
+pub fn encode_frontier(frontier: &[Cid]) -> Result<Vec<u8>, CoreError> {
+    let canonical: Cow<'_, [Cid]> = if frontier.windows(2).all(|w| w[0] < w[1]) {
+        Cow::Borrowed(frontier)
+    } else {
+        let mut sorted = frontier.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        Cow::Owned(sorted)
+    };
+
+    let mut buf = Vec::with_capacity(1 + 4 + canonical.len() * 32);
+    buf.push(FRONTIER_WIRE_VERSION);
+    put_len(&mut buf, canonical.len())?;
+    for cid in canonical.iter() {
+        buf.extend_from_slice(&cid.0);
+    }
+    Ok(buf)
+}
+
+/// Decodes a canonical, versioned **Materialized Frontier** CID list from wire bytes.
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::{Cid, decode_frontier, encode_frontier};
+///
+/// let cid = Cid([7u8; 32]);
+/// let bytes = encode_frontier(&[cid]).unwrap();
+/// assert_eq!(decode_frontier(&bytes).unwrap(), vec![cid]);
+/// ```
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if the version byte is unsupported, CIDs are not
+/// strictly ascending and deduplicated, the payload is truncated, or trailing bytes are present.
+pub fn decode_frontier(bytes: &[u8]) -> Result<Vec<Cid>, CoreError> {
+    let mut reader = BinaryReader::new(bytes);
+    let version = reader.read_u8()?;
+    if version != FRONTIER_WIRE_VERSION {
+        return Err(CoreError::InvalidEncoding(format!(
+            "unsupported frontier wire version {version}"
+        )));
+    }
+    let count = reader.read_u32()? as usize;
+    let out = read_cid_vec(&mut reader, count, true)?;
+    if !reader.is_empty() {
+        return Err(CoreError::InvalidEncoding(
+            "trailing bytes in frontier payload".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn encode_event_block_body(buf: &mut Vec<u8>, block: &EventBlock) -> Result<(), CoreError> {
+    block.verify()?;
+    buf.extend_from_slice(&block.cid.0);
+    buf.extend_from_slice(&block.hlc_ts.to_bytes());
+    buf.extend_from_slice(&block.node_id.0);
+    put_len(buf, block.parents.len())?;
+    for parent in &block.parents {
+        buf.extend_from_slice(&parent.0);
+    }
+    let ops = encode_mutations(&block.mutations)?;
+    put_bytes(buf, &ops)?;
+    Ok(())
+}
+
+fn decode_event_block_body(reader: &mut BinaryReader<'_>) -> Result<EventBlock, CoreError> {
+    let cid = Cid(reader.read_array::<32>()?);
+    let hlc_ts = Hlc::from_bytes(reader.read_array::<10>()?);
+    let node_id = NodeId(reader.read_array::<32>()?);
+    let parent_count = reader.read_u32()? as usize;
+    let parents = read_cid_vec(reader, parent_count, false)?;
+    let ops_len = reader.read_u32()? as usize;
+    let ops_slice = reader.read_exact(ops_len)?;
+    let mutations = decode_mutations(ops_slice)?;
+    let block = EventBlock {
+        cid,
+        parents,
+        mutations,
+        hlc_ts,
+        node_id,
+    };
+    block.verify()?;
+    Ok(block)
+}
+
+/// Encodes a single verified [`EventBlock`] into canonical, versioned wire bytes.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use loam_core::{
+///     DocOp, EventBlock, Hlc, Id, NodeId, Value, decode_event_block, encode_event_block,
+/// };
+///
+/// let block = EventBlock::new(
+///     Vec::new(),
+///     BTreeMap::from([(
+///         Id::raw("notes", "n1"),
+///         DocOp::Upsert(BTreeMap::from([("title".to_string(), Value::from("hi"))])),
+///     )]),
+///     Hlc::new(1_000, 0),
+///     NodeId([1u8; 32]),
+/// )
+/// .unwrap();
+/// let bytes = encode_event_block(&block).unwrap();
+/// assert_eq!(decode_event_block(&bytes).unwrap(), block);
+/// ```
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if `block` fails CID/parent verification or exceeds binary length limits.
+pub fn encode_event_block(block: &EventBlock) -> Result<Vec<u8>, CoreError> {
+    let mut buf = Vec::with_capacity(1 + MIN_EVENT_BLOCK_BODY_BYTES);
+    buf.push(EVENT_BLOCK_WIRE_VERSION);
+    encode_event_block_body(&mut buf, block)?;
+    Ok(buf)
+}
+
+/// Decodes and verifies a single [`EventBlock`] from canonical, versioned wire bytes.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use loam_core::{EventBlock, Hlc, NodeId, decode_event_block, encode_event_block};
+///
+/// let block = EventBlock::new(Vec::new(), BTreeMap::new(), Hlc::new(10, 0), NodeId([1u8; 32])).unwrap();
+/// let bytes = encode_event_block(&block).unwrap();
+/// assert_eq!(decode_event_block(&bytes).unwrap(), block);
+/// ```
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if the version byte, framing, or trailing bytes are
+/// invalid, or [`CoreError::CidMismatch`] if the decoded block fails CID verification.
+pub fn decode_event_block(bytes: &[u8]) -> Result<EventBlock, CoreError> {
+    let mut reader = BinaryReader::new(bytes);
+    let version = reader.read_u8()?;
+    if version != EVENT_BLOCK_WIRE_VERSION {
+        return Err(CoreError::InvalidEncoding(format!(
+            "unsupported EventBlock wire version {version}"
+        )));
+    }
+    let block = decode_event_block_body(&mut reader)?;
+    if !reader.is_empty() {
+        return Err(CoreError::InvalidEncoding(
+            "trailing bytes in EventBlock payload".to_string(),
+        ));
+    }
+    Ok(block)
+}
+
+/// Encodes a slice of verified [`EventBlock`]s into a canonical, versioned binary batch frame,
+/// preserving the caller's slice order.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use loam_core::{EventBlock, Hlc, NodeId, decode_event_blocks, encode_event_blocks};
+///
+/// let block = EventBlock::new(Vec::new(), BTreeMap::new(), Hlc::new(10, 0), NodeId([1u8; 32])).unwrap();
+/// let bytes = encode_event_blocks(&[block.clone()]).unwrap();
+/// assert_eq!(decode_event_blocks(&bytes).unwrap(), vec![block]);
+/// ```
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if any block fails verification or if counts/payloads exceed `u32::MAX`.
+pub fn encode_event_blocks(blocks: &[EventBlock]) -> Result<Vec<u8>, CoreError> {
+    let mut buf = Vec::with_capacity(1 + 4 + blocks.len() * MIN_EVENT_BLOCK_BODY_BYTES);
+    buf.push(EVENT_BLOCK_BATCH_WIRE_VERSION);
+    put_len(&mut buf, blocks.len())?;
+    for block in blocks {
+        encode_event_block_body(&mut buf, block)?;
+    }
+    Ok(buf)
+}
+
+/// Decodes and verifies a batch of [`EventBlock`]s from canonical, versioned wire bytes.
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::{decode_event_blocks, encode_event_blocks};
+///
+/// let bytes = encode_event_blocks(&[]).unwrap();
+/// assert!(decode_event_blocks(&bytes).unwrap().is_empty());
+/// ```
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if the version byte, framing, or trailing bytes are
+/// invalid, or [`CoreError::CidMismatch`] if any decoded block fails CID verification.
+pub fn decode_event_blocks(bytes: &[u8]) -> Result<Vec<EventBlock>, CoreError> {
+    let mut reader = BinaryReader::new(bytes);
+    let version = reader.read_u8()?;
+    if version != EVENT_BLOCK_BATCH_WIRE_VERSION {
+        return Err(CoreError::InvalidEncoding(format!(
+            "unsupported EventBlock batch wire version {version}"
+        )));
+    }
+    let count = reader.read_u32()? as usize;
+    if count
+        .checked_mul(MIN_EVENT_BLOCK_BODY_BYTES)
+        .is_none_or(|needed| needed > reader.remaining())
+    {
+        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+    }
+    let mut blocks = Vec::with_capacity(count);
+    for _ in 0..count {
+        blocks.push(decode_event_block_body(&mut reader)?);
+    }
+    if !reader.is_empty() {
+        return Err(CoreError::InvalidEncoding(
+            "trailing bytes in EventBlock batch payload".to_string(),
+        ));
+    }
+    Ok(blocks)
 }
 
 fn encode_fields(buf: &mut Vec<u8>, fields: &BTreeMap<String, Value>) -> Result<(), CoreError> {
@@ -605,13 +874,34 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> 
 
 #[cfg(test)]
 mod tests {
-    use super::decode_parents;
+    use super::{
+        EVENT_BLOCK_BATCH_WIRE_VERSION, FRONTIER_WIRE_VERSION, decode_event_blocks,
+        decode_frontier, decode_parents,
+    };
     use crate::CoreError;
 
     #[test]
     fn decode_parents_rejects_oversized_length_prefix_without_oom() {
         let err = decode_parents(&u32::MAX.to_be_bytes())
             .expect_err("truncated u32::MAX parent count must fail without allocating");
+        assert!(matches!(err, CoreError::InvalidEncoding(_)));
+    }
+
+    #[test]
+    fn decode_frontier_rejects_oversized_length_prefix_without_oom() {
+        let mut bytes = vec![FRONTIER_WIRE_VERSION];
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        let err = decode_frontier(&bytes)
+            .expect_err("truncated u32::MAX frontier count must fail without allocating");
+        assert!(matches!(err, CoreError::InvalidEncoding(_)));
+    }
+
+    #[test]
+    fn decode_event_blocks_rejects_oversized_length_prefix_without_oom() {
+        let mut bytes = vec![EVENT_BLOCK_BATCH_WIRE_VERSION];
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        let err = decode_event_blocks(&bytes)
+            .expect_err("truncated u32::MAX batch count must fail without allocating");
         assert!(matches!(err, CoreError::InvalidEncoding(_)));
     }
 }

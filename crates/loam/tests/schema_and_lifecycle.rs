@@ -151,7 +151,7 @@ fn savepoint_recovery_bulk_sql_and_live_compaction() {
     .expect("bulk sql_exec");
 
     let root_before = db.sync_root_hash().unwrap();
-    let blocks_before = db.export_blocks().unwrap();
+    let blocks_before = db.sync().export_since(&[]).unwrap();
 
     let ckpt = db
         .wal_checkpoint(WalCheckpointMode::Truncate)
@@ -160,7 +160,7 @@ fn savepoint_recovery_bulk_sql_and_live_compaction() {
     db.vacuum().expect("live vacuum");
 
     assert_eq!(db.sync_root_hash().unwrap(), root_before);
-    assert_eq!(db.export_blocks().unwrap(), blocks_before);
+    assert_eq!(db.sync().export_since(&[]).unwrap(), blocks_before);
 
     let reader = db.open_reader().expect("reader");
     assert_eq!(reader.query::<NoteV1>().count().unwrap(), 2);

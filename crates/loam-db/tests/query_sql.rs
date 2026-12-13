@@ -207,12 +207,12 @@ fn writer_sql_exec_captures_bulk_changes_and_rejects_returning_and_tx_control() 
 
     let mut db = LoamDb::open_in_memory(NodeId([3u8; 32])).expect("open");
     seed_tasks(&mut db);
-    let initial_blocks = db.export_blocks().expect("export").len();
+    let initial_blocks = db.sync().export_since(&[]).expect("export").len();
 
     // Bulk UPDATE via Writer::sql_exec captures per-row diffs in one EventBlock.
     let changed = boost_open(&mut db, "p1").expect("boost");
     assert_eq!(changed, 2);
-    let blocks = db.export_blocks().expect("export");
+    let blocks = db.sync().export_since(&[]).expect("export");
     assert_eq!(blocks.len(), initial_blocks + 1);
     assert_eq!(
         blocks.last().unwrap().mutations,
@@ -232,7 +232,7 @@ fn writer_sql_exec_captures_bulk_changes_and_rejects_returning_and_tx_control() 
     db.sql_exec("UPDATE drafts SET note = 'updated'", [])
         .expect("local exec");
     assert_eq!(
-        db.export_blocks().expect("export").len(),
+        db.sync().export_since(&[]).expect("export").len(),
         initial_blocks + 1
     );
 

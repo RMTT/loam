@@ -19,7 +19,7 @@ use crate::mst_store::{
 };
 use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed};
 use crate::reactor::{
-    DEFAULT_REACTOR_BATCH_BLOCKS, IngestReport, ReactorShared, ReactorState, ReactorStatus,
+    DEFAULT_REACTOR_BATCH_BLOCKS, ReactorIngestReport, ReactorShared, ReactorState, ReactorStatus,
     ReactorWorkerConfig, ReactorWorkerHandle,
 };
 use crate::reader::LoamReader;
@@ -27,10 +27,11 @@ use crate::schema::CollectionSchema;
 use crate::storage::{
     CollectionCatalog, DocMetaStore, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY,
     check_storage_format_version, init_internal_tables, insert_history_block, load_frontier,
-    load_history_blocks, load_max_history_hlc, load_registered_schemas,
-    promote_extra_fields_on_upgrade, save_frontier, update_inline_meta_row,
-    upsert_collection_schema, with_immediate_tx,
+    load_history_blocks_by_cids, load_history_blocks_since, load_max_history_hlc,
+    load_registered_schemas, promote_extra_fields_on_upgrade, save_frontier,
+    update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
 };
+use crate::sync::LoamSync;
 use crate::tx::LoamTx;
 
 /// SQLite WAL durability mode configured via [`LoamConfig::with_synchronous`].
@@ -704,12 +705,41 @@ impl LoamDb {
         &self.config
     }
 
-    /// Returns the sorted CIDs currently forming the replica's **Materialized Frontier**.
-    #[must_use]
-    pub fn materialized_frontier(&self) -> Vec<Cid> {
+    /// Returns a transport-agnostic [`LoamSync`] handle for inspecting the **Materialized
+    /// Frontier**, exporting delta **EventBlock**s, and loading remote **EventBlock**s.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::NodeId;
+    /// use loam_db::LoamDb;
+    ///
+    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// assert!(db.sync().frontier().is_empty());
+    /// ```
+    pub const fn sync(&mut self) -> LoamSync<'_> {
+        LoamSync { db: self }
+    }
+
+    pub(crate) fn materialized_frontier_inner(&self) -> Vec<Cid> {
         self.reactor
             .frontier()
             .unwrap_or_else(|| self.cache.frontier.iter().copied().collect())
+    }
+
+    pub(crate) fn export_since_inner(
+        &self,
+        remote_frontier: &[Cid],
+    ) -> Result<Vec<EventBlock>, LoamError> {
+        load_history_blocks_since(&self.conn, remote_frontier)
+    }
+
+    pub(crate) fn export_cids_inner(&self, cids: &[Cid]) -> Result<Vec<EventBlock>, LoamError> {
+        load_history_blocks_by_cids(&self.conn, cids)
+    }
+
+    pub(crate) fn count_pending_cids(&self, cids: &[Cid]) -> Result<usize, LoamError> {
+        self.reactor.count_pending(cids)
     }
 
     /// Returns the current counts of causally ready and pending unmaterialized **EventBlock**s in
@@ -850,11 +880,11 @@ impl LoamDb {
     ///
     /// ```
     /// use loam_core::NodeId;
-    /// use loam_db::{IngestReport, LoamDb};
+    /// use loam_db::{LoamDb, ReactorIngestReport};
     ///
     /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
     /// let report = db.ingest_blocks(Vec::new()).unwrap();
-    /// assert_eq!(report, IngestReport::default());
+    /// assert_eq!(report, ReactorIngestReport::default());
     /// ```
     ///
     /// # Errors
@@ -865,21 +895,33 @@ impl LoamDb {
     pub fn ingest_blocks(
         &mut self,
         blocks: impl IntoIterator<Item = EventBlock>,
-    ) -> Result<IngestReport, LoamError> {
+    ) -> Result<ReactorIngestReport, LoamError> {
+        let (_new_cids, report) = self.ingest_blocks_inner(blocks, true)?;
+        Ok(report)
+    }
+
+    pub(crate) fn ingest_blocks_inner(
+        &mut self,
+        blocks: impl IntoIterator<Item = EventBlock>,
+        wake_worker: bool,
+    ) -> Result<(Vec<Cid>, ReactorIngestReport), LoamError> {
         let incoming: Vec<EventBlock> = blocks.into_iter().collect();
         if incoming.is_empty() {
-            return Ok(IngestReport::default());
+            return Ok((Vec::new(), ReactorIngestReport::default()));
         }
 
         let reactor = Arc::clone(&self.reactor);
         let _write_guard = reactor.lock_write();
         let (new_blocks, duplicates) = reactor.validate_and_filter_batch(incoming)?;
         if new_blocks.is_empty() {
-            return Ok(IngestReport {
-                ready: 0,
-                pending: 0,
-                duplicates,
-            });
+            return Ok((
+                Vec::new(),
+                ReactorIngestReport {
+                    ready: 0,
+                    pending: 0,
+                    duplicates,
+                },
+            ));
         }
 
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
@@ -913,17 +955,23 @@ impl LoamDb {
             return Err(self.abort_tx(LoamError::Sqlite(err)));
         }
 
+        let mut new_cids = Vec::with_capacity(new_blocks.len());
         for block in &new_blocks {
             self.cache.hlc.observe(block.hlc_ts);
+            new_cids.push(block.cid);
         }
-        let (ready, pending, next_gen) = reactor.register_ingested_batch(&new_blocks)?;
+        let (ready, pending, next_gen) =
+            reactor.register_ingested_batch(&new_blocks, wake_worker)?;
         self.cache.seen_commit_gen = next_gen;
 
-        Ok(IngestReport {
-            ready,
-            pending,
-            duplicates,
-        })
+        Ok((
+            new_cids,
+            ReactorIngestReport {
+                ready,
+                pending,
+                duplicates,
+            },
+        ))
     }
 
     /// Materializes up to `max_blocks` causally ready **EventBlock**s from `ReadyQueue` in a
@@ -1077,15 +1125,6 @@ impl LoamDb {
         let hash = rebuilt.root_hash();
         self.mst.replace(rebuilt);
         Ok(hash)
-    }
-
-    /// Exports all [`EventBlock`]s stored in `_loam_history_log` ordered by `(hlc_ts, cid)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if SQLite or stored block verification fails.
-    pub fn export_blocks(&self) -> Result<Vec<EventBlock>, LoamError> {
-        load_history_blocks(&self.conn)
     }
 
     /// Checkpoints the SQLite Write-Ahead Log using `mode` (`PRAGMA wal_checkpoint(...)`).

@@ -367,7 +367,7 @@ fn live_row_map_delta_preserves_sibling_stamps_and_scalar_cutoff() {
     );
 
     let mut direct = DocState::default();
-    for block in db.export_blocks().unwrap() {
+    for block in db.sync().export_since(&[]).unwrap() {
         direct.apply_doc_op(
             block.mutations.get(&id).unwrap(),
             LwwStamp::new(block.hlc_ts, block.node_id),
@@ -465,7 +465,7 @@ fn dormant_revival_to_empty_map_and_schema_blob_round_trip() {
     )
     .expect("revive");
 
-    let blocks = db.export_blocks().unwrap();
+    let blocks = db.sync().export_since(&[]).unwrap();
     let DocOp::Patch { maps, .. } = blocks[2].mutations.get(&id).unwrap() else {
         panic!("expected DocOp::Patch on revival");
     };

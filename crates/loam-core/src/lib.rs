@@ -14,6 +14,10 @@ pub mod model;
 pub mod mst;
 
 pub use clock::{Clock, Hlc, LwwStamp, ManualClock, NodeId, SystemClock};
+pub use codec::{
+    decode_event_block, decode_event_blocks, decode_frontier, encode_event_block,
+    encode_event_blocks, encode_frontier,
+};
 pub use error::CoreError;
 pub use map::{LoamMap, MAX_MAP_DEPTH, MapDelta, MapKey, MapOp};
 pub use model::{Cid, CollectionName, DocOp, EventBlock, FieldType, Fields, Id, Value};
