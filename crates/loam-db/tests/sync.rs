@@ -215,8 +215,12 @@ fn sync_load_blocks_materializes_dedups_parks_out_of_order_and_validates() {
         Some(&Value::Bool(true))
     );
 
-    // Duplicate reload reports duplicates only.
-    let rep4 = b_reopened.sync().load_blocks(chain).unwrap();
+    // Duplicate reload reports duplicates only; also verify load_blocks stays atomic even when a
+    // background reactor worker is active.
+    let mut b_worker = LoamDb::open(&path_b, NodeId([2u8; 32])).unwrap();
+    b_worker.register_collection(&task_schema()).unwrap();
+    b_worker.start_reactor_worker().unwrap();
+    let rep4 = b_worker.sync().load_blocks(chain).unwrap();
     assert_eq!(
         rep4,
         IngestReport {
@@ -225,6 +229,25 @@ fn sync_load_blocks_materializes_dedups_parks_out_of_order_and_validates() {
             duplicates: 2,
         }
     );
+    let (mut d, _) = open_mem(5, 1_000);
+    d.put(
+        &Id::raw("tasks", "w1"),
+        &Fields::new().set("title", "worker-test").set("done", false),
+    )
+    .unwrap();
+    let worker_rep = b_worker
+        .sync()
+        .load_blocks(d.sync().export_since(&[]).unwrap())
+        .unwrap();
+    assert_eq!(
+        worker_rep,
+        IngestReport {
+            applied: 1,
+            pending: 0,
+            duplicates: 0,
+        }
+    );
+    b_worker.stop_reactor_worker().unwrap();
 
     // Verify Hlc is imported cleanly without unused warning if needed.
     let _ = Hlc::ZERO;
@@ -241,17 +264,38 @@ fn drive_sync(
         .expect("initiate");
     let mut resp_sess = responder_db.sync().responder_with_config(config);
 
+    let mut last_to_resp: Option<(Hlc, Cid)> = None;
+    let mut last_to_init: Option<(Hlc, Cid)> = None;
+    let check_ascending = |msg: &loam_core::SyncMessage, last: &mut Option<(Hlc, Cid)>| {
+        if let loam_core::SyncMessage::Step { blocks, .. } = msg {
+            for b in blocks {
+                let cur = (b.hlc_ts, b.cid);
+                if let Some(prev) = *last {
+                    assert!(
+                        prev < cur,
+                        "received EventBlock out of ascending (hlc_ts, cid) order: prev={prev:?}, cur={cur:?}"
+                    );
+                }
+                *last = Some(cur);
+            }
+        }
+    };
+
     let mut to_resp = Some(first_msg);
     while let Some(msg) = to_resp {
+        check_ascending(&msg, &mut last_to_resp);
         let reply = responder_db
             .sync()
             .step(&mut resp_sess, msg)
             .expect("responder step");
         to_resp = match reply {
-            Some(msg) => initiator_db
-                .sync()
-                .step(&mut init_sess, msg)
-                .expect("initiator step"),
+            Some(msg) => {
+                check_ascending(&msg, &mut last_to_init);
+                initiator_db
+                    .sync()
+                    .step(&mut init_sess, msg)
+                    .expect("initiator step")
+            }
             None => None,
         };
     }
@@ -266,7 +310,11 @@ fn rbsr_sync_idle_converges_in_one_round_trip() {
     // Empty-empty 1-RTT check.
     let (mut a, _) = open_mem(1, 1_000);
     let (mut b, _) = open_mem(2, 1_000);
-    let (stats_a, stats_b) = drive_sync(&mut a, &mut b, loam_db::SyncConfig::default());
+    let (stats_a, stats_b) = drive_sync(
+        &mut a,
+        &mut b,
+        loam_db::SyncConfig::default().with_chunk_size(32),
+    );
     assert_eq!(stats_a.rounds, 1);
     assert_eq!(stats_b.rounds, 1);
     assert_eq!(stats_a.blocks_sent, 0);
@@ -285,7 +333,11 @@ fn rbsr_sync_idle_converges_in_one_round_trip() {
     let seed = a.sync().export_since(&[]).unwrap();
     b.sync().load_blocks(seed).unwrap();
 
-    let (stats_a, stats_b) = drive_sync(&mut a, &mut b, loam_db::SyncConfig::default());
+    let (stats_a, stats_b) = drive_sync(
+        &mut a,
+        &mut b,
+        loam_db::SyncConfig::default().with_chunk_size(32),
+    );
     assert_eq!(stats_a.rounds, 1);
     assert_eq!(stats_b.rounds, 1);
     assert_eq!(stats_a.blocks_sent, 0);
@@ -336,7 +388,11 @@ fn rbsr_sync_small_divergence_converges_within_two_round_trips() {
         .unwrap();
     }
 
-    let (stats_a, stats_b) = drive_sync(&mut a, &mut b, loam_db::SyncConfig::default());
+    let (stats_a, stats_b) = drive_sync(
+        &mut a,
+        &mut b,
+        loam_db::SyncConfig::default().with_chunk_size(32),
+    );
     assert!(
         stats_a.rounds <= 2 && stats_b.rounds <= 2,
         "expected <= 2 RTTs, got a={} b={}",
@@ -406,7 +462,11 @@ fn rbsr_sync_large_divergence_recurses_and_converges_both_directions() {
     )
     .unwrap();
 
-    let (stats_a, stats_b) = drive_sync(&mut a, &mut b, loam_db::SyncConfig::default());
+    let (stats_a, stats_b) = drive_sync(
+        &mut a,
+        &mut b,
+        loam_db::SyncConfig::default().with_chunk_size(32),
+    );
     assert_eq!(stats_a.blocks_applied, 181);
     assert_eq!(stats_b.blocks_applied, 221);
     assert_eq!(a.sync().frontier(), b.sync().frontier());

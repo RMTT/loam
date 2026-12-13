@@ -259,11 +259,29 @@ impl ReactorShared {
         seen_gen: &mut u64,
         max_blocks: usize,
     ) -> Result<Option<(usize, BTreeSet<Cid>)>, LoamError> {
+        let write_guard = self.lock_write();
+        self.execute_materialization_batch_locked(
+            &write_guard,
+            conn,
+            catalog_override,
+            doc_meta,
+            seen_gen,
+            max_blocks,
+        )
+    }
+
+    pub(crate) fn execute_materialization_batch_locked(
+        &self,
+        _write_guard: &MutexGuard<'_, ()>,
+        conn: &Connection,
+        catalog_override: Option<&CollectionCatalog>,
+        doc_meta: &mut RollbackCache<DocMetaStore>,
+        seen_gen: &mut u64,
+        max_blocks: usize,
+    ) -> Result<Option<(usize, BTreeSet<Cid>)>, LoamError> {
         if max_blocks == 0 {
             return Ok(None);
         }
-
-        let _write_guard = self.lock_write();
 
         let batch = self.lock_state()?.plan_batch(max_blocks);
         if batch.is_empty() {

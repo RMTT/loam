@@ -1,11 +1,11 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use loam_core::{
-    Cid, Clock, CoreError, DocOp, EventBlock, Hlc, Id, KeyInterval, LwwStamp, Mst, MstKey,
-    MstRangeEntry, NodeId, ReconcileItem, SubtreeSummary, SystemClock,
+    Cid, Clock, CoreError, DocOp, EventBlock, Hlc, Id, LwwStamp, Mst, MstKey, MstRangeEntry,
+    NodeId, SubtreeSummary, SystemClock,
 };
 use rusqlite::{Connection, OpenFlags};
 
@@ -26,12 +26,11 @@ use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
     CollectionCatalog, DocMetaStore, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY,
-    check_storage_format_version, history_contains_cid, init_internal_tables, insert_history_block,
-    load_frontier, load_history_blocks_by_cids, load_history_blocks_since, load_max_history_hlc,
-    load_registered_schemas, promote_extra_fields_on_upgrade, save_frontier,
+    check_storage_format_version, init_internal_tables, insert_history_block, load_frontier,
+    load_max_history_hlc, load_registered_schemas, promote_extra_fields_on_upgrade, save_frontier,
     update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
 };
-use crate::sync::LoamSync;
+use crate::sync::{IngestReport, LoamSync};
 use crate::tx::LoamTx;
 
 /// SQLite WAL durability mode configured via [`LoamConfig::with_synchronous`].
@@ -224,22 +223,22 @@ impl LoamConfig {
 /// assert!(db.get(&id).unwrap().is_some());
 /// ```
 pub struct LoamDb {
-    conn: Connection,
+    pub(crate) conn: Connection,
     db_path: Option<PathBuf>,
     config: LoamConfig,
     hook_state: Arc<Mutex<HookState>>,
     catalog: CollectionCatalog,
-    cache: ReplicaCache,
+    pub(crate) cache: ReplicaCache,
     zstd_compressor: zstd::bulk::Compressor<'static>,
     mst: RollbackCache<Mst>,
-    reactor: Arc<ReactorShared>,
+    pub(crate) reactor: Arc<ReactorShared>,
     worker: Option<ReactorWorkerHandle>,
     query_only_depth: Cell<usize>,
 }
 
-struct ReplicaCache {
+pub(crate) struct ReplicaCache {
     doc_meta: RollbackCache<DocMetaStore>,
-    frontier: BTreeSet<Cid>,
+    pub(crate) frontier: BTreeSet<Cid>,
     hlc: Hlc,
     seen_commit_gen: u64,
 }
@@ -721,28 +720,7 @@ impl LoamDb {
         LoamSync { db: self }
     }
 
-    pub(crate) fn materialized_frontier_inner(&self) -> Vec<Cid> {
-        self.reactor
-            .frontier()
-            .unwrap_or_else(|| self.cache.frontier.iter().copied().collect())
-    }
-
-    pub(crate) fn export_since_inner(
-        &self,
-        remote_frontier: &[Cid],
-    ) -> Result<Vec<EventBlock>, LoamError> {
-        load_history_blocks_since(&self.conn, remote_frontier)
-    }
-
-    pub(crate) fn export_cids_inner(&self, cids: &[Cid]) -> Result<Vec<EventBlock>, LoamError> {
-        load_history_blocks_by_cids(&self.conn, cids)
-    }
-
-    pub(crate) fn count_pending_cids(&self, cids: &[Cid]) -> Result<usize, LoamError> {
-        self.reactor.count_pending(cids)
-    }
-
-    fn with_mst_store<T>(
+    pub(crate) fn with_mst_store<T>(
         &mut self,
         f: impl FnOnce(&mut Mst, &mut SqliteMstStore<'_>) -> Result<T, CoreError>,
     ) -> Result<T, LoamError> {
@@ -756,40 +734,6 @@ impl LoamDb {
         let conn = &self.conn;
         let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
         Ok(mst.root_summary())
-    }
-
-    pub(crate) fn mst_root_split(&mut self) -> Result<Option<ReconcileItem>, LoamError> {
-        self.with_mst_store(|mst, store| mst.root_split(store))
-    }
-
-    pub(crate) fn mst_interval_summary(
-        &mut self,
-        interval: KeyInterval,
-    ) -> Result<SubtreeSummary, LoamError> {
-        self.with_mst_store(|mst, store| mst.interval_summary(store, interval))
-    }
-
-    pub(crate) fn mst_interval_split(
-        &mut self,
-        interval: KeyInterval,
-    ) -> Result<Option<ReconcileItem>, LoamError> {
-        self.with_mst_store(|mst, store| mst.interval_split(store, interval))
-    }
-
-    pub(crate) fn mst_open_range_keys(
-        &mut self,
-        interval: KeyInterval,
-    ) -> Result<Vec<MstKey>, LoamError> {
-        self.with_mst_store(|mst, store| mst.open_range_keys(store, interval))
-    }
-
-    pub(crate) fn history_contains_cid_inner(&self, cid: Cid) -> Result<bool, LoamError> {
-        history_contains_cid(&self.conn, cid)
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn conn(&self) -> &Connection {
-        &self.conn
     }
 
     /// Returns the current counts of causally ready and pending unmaterialized **EventBlock**s in
@@ -946,22 +890,71 @@ impl LoamDb {
         &mut self,
         blocks: impl IntoIterator<Item = EventBlock>,
     ) -> Result<ReactorIngestReport, LoamError> {
-        let (_new_cids, report) = self.ingest_blocks_inner(blocks, true)?;
+        let incoming: Vec<EventBlock> = blocks.into_iter().collect();
+        if incoming.is_empty() {
+            return Ok(ReactorIngestReport::default());
+        }
+        let reactor = Arc::clone(&self.reactor);
+        let write_guard = reactor.lock_write();
+        let (_new_cids, report) =
+            self.ingest_blocks_locked(&reactor, &write_guard, incoming, true)?;
         Ok(report)
     }
 
-    pub(crate) fn ingest_blocks_inner(
+    /// Atomically ingests `blocks` and drains all causally ready blocks under one continuous
+    /// `write_lock` guard so a running background reactor worker cannot interleave between staging
+    /// and materialization.
+    pub(crate) fn load_blocks_atomic(
         &mut self,
         blocks: impl IntoIterator<Item = EventBlock>,
-        wake_worker: bool,
-    ) -> Result<(Vec<Cid>, ReactorIngestReport), LoamError> {
+    ) -> Result<IngestReport, LoamError> {
         let incoming: Vec<EventBlock> = blocks.into_iter().collect();
         if incoming.is_empty() {
-            return Ok((Vec::new(), ReactorIngestReport::default()));
+            return Ok(IngestReport::default());
         }
 
         let reactor = Arc::clone(&self.reactor);
-        let _write_guard = reactor.lock_write();
+        let write_guard = reactor.lock_write();
+        let (new_cids, staged) =
+            self.ingest_blocks_locked(&reactor, &write_guard, incoming, false)?;
+        if new_cids.is_empty() {
+            return Ok(IngestReport {
+                applied: 0,
+                pending: 0,
+                duplicates: staged.duplicates,
+            });
+        }
+
+        let mut applied = 0usize;
+        while let Some((batch_applied, next_frontier)) = reactor
+            .execute_materialization_batch_locked(
+                &write_guard,
+                &self.conn,
+                Some(&self.catalog),
+                &mut self.cache.doc_meta,
+                &mut self.cache.seen_commit_gen,
+                DEFAULT_REACTOR_BATCH_BLOCKS,
+            )?
+        {
+            self.cache.frontier = next_frontier;
+            applied += batch_applied;
+        }
+
+        let pending = reactor.count_pending(&new_cids)?;
+        Ok(IngestReport {
+            applied,
+            pending,
+            duplicates: staged.duplicates,
+        })
+    }
+
+    fn ingest_blocks_locked(
+        &mut self,
+        reactor: &ReactorShared,
+        _write_guard: &MutexGuard<'_, ()>,
+        incoming: Vec<EventBlock>,
+        wake_worker: bool,
+    ) -> Result<(Vec<Cid>, ReactorIngestReport), LoamError> {
         let (new_blocks, duplicates) = reactor.validate_and_filter_batch(incoming)?;
         if new_blocks.is_empty() {
             return Ok((

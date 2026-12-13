@@ -8,6 +8,7 @@ use loam_core::{
 
 use crate::engine::LoamDb;
 use crate::error::LoamError;
+use crate::storage;
 
 /// Summary returned by [`LoamSync::load_blocks`].
 ///
@@ -198,7 +199,10 @@ impl LoamSync<'_> {
     /// ```
     #[must_use]
     pub fn frontier(&self) -> Vec<Cid> {
-        self.db.materialized_frontier_inner()
+        self.db
+            .reactor
+            .frontier()
+            .unwrap_or_else(|| self.db.cache.frontier.iter().copied().collect())
     }
 
     /// Exports all [`EventBlock`]s missing from `remote_frontier` in ascending `(hlc_ts, cid)`
@@ -229,7 +233,7 @@ impl LoamSync<'_> {
     ///
     /// Returns [`LoamError`] if SQLite or stored [`EventBlock`] verification fails.
     pub fn export_since(&self, remote_frontier: &[Cid]) -> Result<Vec<EventBlock>, LoamError> {
-        self.db.export_since_inner(remote_frontier)
+        storage::load_history_blocks_since(&self.db.conn, remote_frontier)
     }
 
     /// Exports the requested [`EventBlock`]s matching `cids` in ascending `(hlc_ts, cid)`
@@ -257,7 +261,7 @@ impl LoamSync<'_> {
     ///
     /// Returns [`LoamError`] if SQLite or stored [`EventBlock`] verification fails.
     pub fn export_cids(&self, cids: &[Cid]) -> Result<Vec<EventBlock>, LoamError> {
-        self.db.export_cids_inner(cids)
+        storage::load_history_blocks_by_cids(&self.db.conn, cids)
     }
 
     /// Verifies, deduplicates, persists, and materializes incoming remote [`EventBlock`]s through
@@ -288,21 +292,7 @@ impl LoamSync<'_> {
         &mut self,
         blocks: impl IntoIterator<Item = EventBlock>,
     ) -> Result<IngestReport, LoamError> {
-        let (new_cids, staged) = self.db.ingest_blocks_inner(blocks, false)?;
-        if new_cids.is_empty() {
-            return Ok(IngestReport {
-                applied: 0,
-                pending: 0,
-                duplicates: staged.duplicates,
-            });
-        }
-        let applied = self.db.flush_reactor()?;
-        let pending = self.db.count_pending_cids(&new_cids)?;
-        Ok(IngestReport {
-            applied,
-            pending,
-            duplicates: staged.duplicates,
-        })
+        self.db.load_blocks_atomic(blocks)
     }
 
     /// Starts a Sans-I/O RBSR synchronization session as the initiator with default [`SyncConfig`],
@@ -352,7 +342,7 @@ impl LoamSync<'_> {
         config: SyncConfig,
     ) -> Result<(SyncSession, SyncMessage), LoamError> {
         let root = self.db.mst_root_summary()?;
-        let root_split = self.db.mst_root_split()?;
+        let root_split = self.db.with_mst_store(|mst, store| mst.root_split(store))?;
         let mut session = SyncSession::new(SyncRole::Initiator, config);
         session.stats.messages_sent = 1;
         Ok((session, SyncMessage::Hello { root, root_split }))
@@ -426,7 +416,10 @@ impl LoamSync<'_> {
                 let mut out_reconcile = Vec::new();
                 let mut out_wants = BTreeSet::new();
                 if root.count == 0 {
-                    for key in self.db.mst_open_range_keys(KeyInterval::ALL)? {
+                    for key in self
+                        .db
+                        .with_mst_store(|mst, store| mst.open_range_keys(store, KeyInterval::ALL))?
+                    {
                         session.queue_push(key);
                     }
                 } else if local_root.count == 0 {
@@ -436,12 +429,16 @@ impl LoamSync<'_> {
                 } else if let Some(item) = root_split {
                     self.reconcile_item(session, item, &mut out_reconcile, &mut out_wants)?;
                 } else if local_root.count < session.config.truncation_threshold {
-                    let keys = self.db.mst_open_range_keys(KeyInterval::ALL)?;
+                    let keys = self.db.with_mst_store(|mst, store| {
+                        mst.open_range_keys(store, KeyInterval::ALL)
+                    })?;
                     out_reconcile.push(ReconcileItem::Keys {
                         interval: KeyInterval::ALL,
                         keys,
                     });
-                } else if let Some(item) = self.db.mst_root_split()? {
+                } else if let Some(item) =
+                    self.db.with_mst_store(|mst, store| mst.root_split(store))?
+                {
                     out_reconcile.push(item);
                 }
 
@@ -466,7 +463,7 @@ impl LoamSync<'_> {
                 }
 
                 for key in want_keys {
-                    if self.db.history_contains_cid_inner(key.cid())? {
+                    if storage::history_contains_cid(&self.db.conn, key.cid())? {
                         session.queue_push(key);
                     }
                 }
@@ -557,7 +554,7 @@ impl LoamSync<'_> {
                 children,
             } => {
                 for &entry in &entries {
-                    if !self.db.history_contains_cid_inner(entry.cid())?
+                    if !storage::history_contains_cid(&self.db.conn, entry.cid())?
                         && session.mark_requested(entry)
                     {
                         out_wants.insert(entry);
@@ -569,7 +566,9 @@ impl LoamSync<'_> {
                         upper: entries.get(idx).copied().or(interval.upper),
                     };
                     let remote_summary = child_opt.unwrap_or(SubtreeSummary::EMPTY);
-                    let local_summary = self.db.mst_interval_summary(child_interval)?;
+                    let local_summary = self
+                        .db
+                        .with_mst_store(|mst, store| mst.interval_summary(store, child_interval))?;
                     if local_summary == remote_summary {
                         continue;
                     }
@@ -578,16 +577,23 @@ impl LoamSync<'_> {
                             interval: child_interval,
                         });
                     } else if remote_summary.count == 0 {
-                        for key in self.db.mst_open_range_keys(child_interval)? {
+                        for key in self.db.with_mst_store(|mst, store| {
+                            mst.open_range_keys(store, child_interval)
+                        })? {
                             session.queue_push(key);
                         }
                     } else if local_summary.count < session.config.truncation_threshold {
-                        let keys = self.db.mst_open_range_keys(child_interval)?;
+                        let keys = self.db.with_mst_store(|mst, store| {
+                            mst.open_range_keys(store, child_interval)
+                        })?;
                         out_reconcile.push(ReconcileItem::Keys {
                             interval: child_interval,
                             keys,
                         });
-                    } else if let Some(next_item) = self.db.mst_interval_split(child_interval)? {
+                    } else if let Some(next_item) = self
+                        .db
+                        .with_mst_store(|mst, store| mst.interval_split(store, child_interval))?
+                    {
                         out_reconcile.push(next_item);
                     }
                 }
@@ -596,7 +602,9 @@ impl LoamSync<'_> {
                 interval,
                 keys: remote_keys,
             } => {
-                let local_keys = self.db.mst_open_range_keys(interval)?;
+                let local_keys = self
+                    .db
+                    .with_mst_store(|mst, store| mst.open_range_keys(store, interval))?;
                 let push_keys = &mut session.push_keys;
                 let sent_keys = &session.sent_keys;
                 let requested_keys = &mut session.requested_keys;
@@ -616,7 +624,10 @@ impl LoamSync<'_> {
                 );
             }
             ReconcileItem::NeedRange { interval } => {
-                for key in self.db.mst_open_range_keys(interval)? {
+                for key in self
+                    .db
+                    .with_mst_store(|mst, store| mst.open_range_keys(store, interval))?
+                {
                     session.queue_push(key);
                 }
             }
@@ -673,7 +684,7 @@ mod tests {
     fn install_mst_select_counter(db: &LoamDb) -> Arc<AtomicUsize> {
         let count = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&count);
-        db.conn().authorizer(Some(move |ctx: AuthContext<'_>| {
+        db.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
             if matches!(ctx.action, AuthAction::Select)
                 && ctx
                     .accessor

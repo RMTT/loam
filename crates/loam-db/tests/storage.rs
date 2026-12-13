@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use loam_core::{FieldType, Fields, ManualClock, NodeId, Value};
+use loam_core::{FieldType, Fields, Id, ManualClock, NodeId, Value};
 use loam_db::doc_state::{DocState, InlineMetaRow};
 use loam_db::rusqlite::{Connection, params};
 use loam_db::{
@@ -135,23 +135,25 @@ fn zstd_history_log_incompatible_format_and_peer_table_errors() {
     db.register_collection(&items_schema()).expect("register");
 
     // Large batch uses zstd framing (tag 0x01) with >2x compression; tiny 1-field patch stays raw (0x00).
-    let first_id = db
-        .tx(|tx| {
-            let mut first = None;
-            for i in 0..300 {
-                let id = tx.create_raw(
-                    "items",
-                    &Fields::new()
-                        .set("title", format!("repetitive-payload-prefix-{i:04}"))
-                        .set("score", i as i64),
-                )?;
-                if first.is_none() {
-                    first = Some(id);
-                }
-            }
-            Ok(first.unwrap())
-        })
-        .expect("batch");
+    let first_id = Id::raw("items", "k0");
+    db.tx(|tx| {
+        tx.put(
+            &first_id,
+            &Fields::new()
+                .set("title", "repetitive-payload-prefix-0000")
+                .set("score", 0i64),
+        )?;
+        for i in 1..300 {
+            tx.create_raw(
+                "items",
+                &Fields::new()
+                    .set("title", format!("repetitive-payload-prefix-{i:04}"))
+                    .set("score", i as i64),
+            )?;
+        }
+        Ok(())
+    })
+    .expect("batch");
     db.patch(&first_id, Fields::new().set("score", 1i64))
         .expect("tiny patch");
 
