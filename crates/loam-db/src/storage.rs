@@ -50,7 +50,7 @@ impl CatalogEntry {
     fn new(schema: &CollectionSchema, id: CollectionId) -> Self {
         let table_name = &schema.name;
         let update_inline_meta_sql = format!(
-            "UPDATE \"{table_name}\"
+            "UPDATE \"main\".\"{table_name}\"
              SET \"{LOAM_HLC_COLUMN}\" = ?1, \"{LOAM_PEER_COLUMN}\" = ?2, \"{LOAM_FLAGS_COLUMN}\" = ?3, \"{LOAM_DELTAS_COLUMN}\" = ?4
              WHERE \"{DOC_ID_COLUMN}\" = ?5",
         );
@@ -65,7 +65,7 @@ impl CatalogEntry {
             select_cols.push(format!("\"{}\"", f.name));
         }
         let select_live_doc_sql = format!(
-            "SELECT {} FROM \"{table_name}\" WHERE \"{DOC_ID_COLUMN}\" = ?1",
+            "SELECT {} FROM \"main\".\"{table_name}\" WHERE \"{DOC_ID_COLUMN}\" = ?1",
             select_cols.join(", ")
         );
 
@@ -88,7 +88,7 @@ impl CatalogEntry {
         }
         let placeholders: Vec<String> = (1..=insert_cols.len()).map(|i| format!("?{i}")).collect();
         let upsert_live_doc_sql = format!(
-            "INSERT INTO \"{table_name}\" ({cols}) VALUES ({vals})
+            "INSERT INTO \"main\".\"{table_name}\" ({cols}) VALUES ({vals})
              ON CONFLICT(\"{DOC_ID_COLUMN}\") DO UPDATE SET {sets}",
             cols = insert_cols.join(", "),
             vals = placeholders.join(", "),
@@ -96,7 +96,7 @@ impl CatalogEntry {
         );
 
         let delete_live_doc_sql =
-            format!("DELETE FROM \"{table_name}\" WHERE \"{DOC_ID_COLUMN}\" = ?1");
+            format!("DELETE FROM \"main\".\"{table_name}\" WHERE \"{DOC_ID_COLUMN}\" = ?1");
 
         let field_indices = schema
             .fields
@@ -347,6 +347,11 @@ impl DocMetaStore {
         })
     }
 
+    pub(crate) fn refresh_has_dormant(&mut self, conn: &Connection) -> Result<(), LoamError> {
+        self.has_dormant = load_has_dormant(conn)?;
+        Ok(())
+    }
+
     pub(crate) fn intern_peer(
         &mut self,
         conn: &Connection,
@@ -560,6 +565,14 @@ pub(crate) fn check_storage_format_version(conn: &Connection) -> Result<(), Loam
                 "unsupported storage_format_version {found} (expected {STORAGE_FORMAT_VERSION})"
             )));
         }
+    } else {
+        let has_rows: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM _loam_meta)", [], |r| r.get(0))?;
+        if has_rows {
+            return Err(LoamError::IncompatibleStorageFormat(
+                "existing _loam_meta table is missing storage_format_version".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -711,6 +724,7 @@ pub(crate) fn promote_extra_fields_on_upgrade(
         if !stamps
             .extra_fields
             .keys()
+            .chain(stamps.extra_map_fields.keys())
             .any(|k| target_schema.find_field(k).is_some())
         {
             continue;
@@ -742,7 +756,7 @@ pub(crate) fn promote_extra_fields_on_upgrade(
         let id_placeholder = 5 + promoted_values.len();
         param_refs.push(ToSqlOutput::Borrowed(ValueRef::Text(doc_id.as_bytes())));
         let update_sql = format!(
-            "UPDATE \"{table}\" SET {sets} WHERE \"{DOC_ID_COLUMN}\" = ?{id_placeholder}",
+            "UPDATE \"main\".\"{table}\" SET {sets} WHERE \"{DOC_ID_COLUMN}\" = ?{id_placeholder}",
             table = target_schema.name,
             sets = set_clauses.join(", "),
         );
@@ -902,46 +916,39 @@ fn decode_meta_summary_row(
     })
 }
 
-pub(crate) fn load_live_meta(
+pub(crate) fn load_doc_meta_summary(
     conn: &Connection,
     table_name: &str,
-    doc_id: &str,
-) -> Result<Option<DocMetaSummary>, LoamError> {
-    let live_sql = format!(
-        "SELECT t.\"{LOAM_HLC_COLUMN}\", p.node_id, (t.\"{LOAM_FLAGS_COLUMN}\" & 1)
-         FROM \"{table_name}\" t
-         JOIN _loam_peers p ON p.peer_id = t.\"{LOAM_PEER_COLUMN}\"
-         WHERE t.\"{DOC_ID_COLUMN}\" = ?1",
-    );
-    let mut stmt = conn.prepare_cached(&live_sql)?;
-    let row: Option<(Vec<u8>, Vec<u8>, i64)> = stmt
-        .query_row(params![doc_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-    row.map(|(hlc_vec, by_vec, is_stable)| {
-        decode_meta_summary_row(true, &hlc_vec, &by_vec, is_stable)
-    })
-    .transpose()
-}
-
-pub(crate) fn load_dormant_meta(
-    conn: &Connection,
     collection: &str,
     doc_id: &str,
 ) -> Result<Option<DocMetaSummary>, LoamError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT d.updated_hlc, p.node_id, d.is_stable
+    let sql = format!(
+        "SELECT 1 AS is_live,
+                t.\"{LOAM_HLC_COLUMN}\",
+                CASE WHEN t.\"{LOAM_PEER_COLUMN}\" = 0 THEN zeroblob(32) ELSE p.node_id END,
+                (t.\"{LOAM_FLAGS_COLUMN}\" & 1)
+         FROM \"main\".\"{table_name}\" t
+         LEFT JOIN _loam_peers p ON p.peer_id = t.\"{LOAM_PEER_COLUMN}\"
+         WHERE t.\"{DOC_ID_COLUMN}\" = ?1
+         UNION ALL
+         SELECT 0 AS is_live,
+                d.updated_hlc,
+                p.node_id,
+                d.is_stable
          FROM _loam_dormant_state d
          JOIN _loam_collections c ON c.collection_id = d.collection_id
          JOIN _loam_peers p ON p.peer_id = d.updated_peer_id
-         WHERE c.collection = ?1 AND d.doc_id = ?2",
-    )?;
-    let row: Option<(Vec<u8>, Vec<u8>, i64)> = stmt
-        .query_row(params![collection, doc_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+         WHERE c.collection = ?2 AND d.doc_id = ?1
+         LIMIT 1",
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let row: Option<(i64, Vec<u8>, Vec<u8>, i64)> = stmt
+        .query_row(params![doc_id, collection], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .optional()?;
-    row.map(|(hlc_vec, by_vec, is_stable)| {
-        decode_meta_summary_row(false, &hlc_vec, &by_vec, is_stable)
+    row.map(|(is_live, hlc_vec, by_vec, is_stable)| {
+        decode_meta_summary_row(is_live != 0, &hlc_vec, &by_vec, is_stable)
     })
     .transpose()
 }
@@ -1075,7 +1082,7 @@ pub(crate) fn load_history_blocks_after_hlc(
         "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
          FROM _loam_history_log h
          JOIN _loam_peers p ON p.peer_id = h.peer_id
-         WHERE h.hlc_ts > ?1
+         WHERE h.hlc_ts > ?1 AND h.is_materialized = 1
          ORDER BY h.hlc_ts ASC, h.cid ASC",
     )?;
     let rows = stmt.query_map(
@@ -1091,33 +1098,77 @@ pub(crate) fn load_history_blocks_after_hlc(
     Ok(blocks)
 }
 
+pub(crate) fn load_history_blocks_after_hlc_limit(
+    conn: &Connection,
+    after_hlc: Hlc,
+    limit: usize,
+) -> Result<Vec<EventBlock>, LoamError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+         FROM _loam_history_log h
+         JOIN _loam_peers p ON p.peer_id = h.peer_id
+         WHERE h.hlc_ts > ?1 AND h.is_materialized = 1
+         ORDER BY h.hlc_ts ASC, h.cid ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(
+        params![after_hlc.to_bytes().as_slice(), limit_i64],
+        StoredHistoryRow::from_row,
+    )?;
+
+    let mut blocks = Vec::new();
+    for item in rows {
+        let (block, _) = decode_history_row(item?)?;
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
 pub(crate) fn load_history_blocks_since(
     conn: &Connection,
     remote_frontier: &[Cid],
 ) -> Result<Vec<EventBlock>, LoamError> {
+    const CHUNK: usize = 500;
     if remote_frontier.is_empty() {
         return load_history_blocks(conn);
     }
 
     let mut known_ancestors: HashSet<Cid> = HashSet::new();
-    let mut stack: Vec<Cid> = remote_frontier.to_vec();
-    let mut parent_stmt =
-        conn.prepare_cached("SELECT parents_blob FROM _loam_history_log WHERE cid = ?1")?;
-
-    while let Some(cid) = stack.pop() {
-        if known_ancestors.contains(&cid) {
-            continue;
+    let mut frontier_queue: Vec<Cid> = Vec::with_capacity(remote_frontier.len());
+    let mut queued: HashSet<Cid> = HashSet::with_capacity(remote_frontier.len());
+    for &cid in remote_frontier {
+        if queued.insert(cid) {
+            frontier_queue.push(cid);
         }
-        let parents_blob: Option<Vec<u8>> = parent_stmt
-            .query_row(params![cid.0.as_slice()], |r| r.get(0))
-            .optional()?;
-        let Some(parents_blob) = parents_blob else {
-            continue;
-        };
-        known_ancestors.insert(cid);
-        for parent in decode_parents(&parents_blob)? {
-            if !known_ancestors.contains(&parent) {
-                stack.push(parent);
+    }
+
+    while !frontier_queue.is_empty() {
+        let batch: Vec<Cid> = frontier_queue
+            .drain(..frontier_queue.len().min(CHUNK))
+            .collect();
+        let placeholders = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT cid, parents_blob FROM _loam_history_log WHERE cid IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let param_refs: Vec<ToSqlOutput<'_>> = batch
+            .iter()
+            .map(|c| ToSqlOutput::Borrowed(ValueRef::Blob(c.0.as_slice())))
+            .collect();
+        let rows = stmt.query_map(rusqlite::params_from_iter(param_refs), |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (cid_bytes, parents_blob) = row?;
+            let cid = Cid::from_slice(&cid_bytes)?;
+            known_ancestors.insert(cid);
+            for parent in decode_parents(&parents_blob)? {
+                if !known_ancestors.contains(&parent) && queued.insert(parent) {
+                    frontier_queue.push(parent);
+                }
             }
         }
     }
@@ -1125,8 +1176,10 @@ pub(crate) fn load_history_blocks_since(
     let mut cid_stmt =
         conn.prepare_cached("SELECT cid FROM _loam_history_log ORDER BY hlc_ts ASC, cid ASC")?;
     let cid_rows = cid_stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut total_rows = 0usize;
     let mut missing_cids = Vec::new();
     for row in cid_rows {
+        total_rows += 1;
         let cid = Cid::from_slice(&row?)?;
         if !known_ancestors.contains(&cid) {
             missing_cids.push(cid);
@@ -1137,10 +1190,25 @@ pub(crate) fn load_history_blocks_since(
         return Ok(Vec::new());
     }
 
+    if missing_cids.len().saturating_mul(2) <= total_rows && missing_cids.len() <= 2_000 {
+        return load_history_blocks_by_cids_deduped(conn, &missing_cids);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+         FROM _loam_history_log h
+         JOIN _loam_peers p ON p.peer_id = h.peer_id
+         ORDER BY h.hlc_ts ASC, h.cid ASC",
+    )?;
+    let rows = stmt.query_map([], StoredHistoryRow::from_row)?;
     let mut blocks = Vec::with_capacity(missing_cids.len());
-    for cid in missing_cids {
-        let (block, _) = load_history_block_by_cid(conn, cid)?;
-        blocks.push(block);
+    for item in rows {
+        let raw = item?;
+        let cid = Cid::from_slice(&raw.cid_vec)?;
+        if !known_ancestors.contains(&cid) {
+            let (block, _) = decode_history_row(raw)?;
+            blocks.push(block);
+        }
     }
     Ok(blocks)
 }
@@ -1152,14 +1220,43 @@ pub(crate) fn load_history_blocks_by_cids(
     if cids.is_empty() {
         return Ok(Vec::new());
     }
-
     let mut seen: HashSet<Cid> = HashSet::with_capacity(cids.len());
-    let mut blocks = Vec::with_capacity(cids.len());
+    let mut unique = Vec::with_capacity(cids.len());
     for &cid in cids {
-        if !seen.insert(cid) {
-            continue;
+        if seen.insert(cid) {
+            unique.push(cid);
         }
-        if let Some((block, _)) = load_history_block_by_cid_optional(conn, cid)? {
+    }
+    load_history_blocks_by_cids_deduped(conn, &unique)
+}
+
+fn load_history_blocks_by_cids_deduped(
+    conn: &Connection,
+    cids: &[Cid],
+) -> Result<Vec<EventBlock>, LoamError> {
+    const CHUNK: usize = 500;
+    let mut blocks = Vec::with_capacity(cids.len());
+    for chunk in cids.chunks(CHUNK) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+             FROM _loam_history_log h
+             JOIN _loam_peers p ON p.peer_id = h.peer_id
+             WHERE h.cid IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let param_refs: Vec<ToSqlOutput<'_>> = chunk
+            .iter()
+            .map(|c| ToSqlOutput::Borrowed(ValueRef::Blob(c.0.as_slice())))
+            .collect();
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(param_refs),
+            StoredHistoryRow::from_row,
+        )?;
+        for item in rows {
+            let (block, _) = decode_history_row(item?)?;
             blocks.push(block);
         }
     }
@@ -1397,23 +1494,78 @@ pub(crate) fn load_latest_snapshot_up_to(
     Ok(Some((snap_hlc, block)))
 }
 
-pub(crate) fn load_latest_snapshot_anchors(conn: &Connection) -> Result<Vec<Cid>, LoamError> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+pub(crate) fn load_latest_snapshot_anchors_if_at_least(
+    conn: &Connection,
+    min_horizon: Hlc,
+) -> Result<Vec<Cid>, LoamError> {
+    let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
         .query_row(
-            "SELECT frontier_blob, anchors_blob
+            "SELECT horizon_hlc, frontier_blob, anchors_blob
              FROM _loam_snapshots
              ORDER BY horizon_hlc DESC
              LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((frontier_blob, anchors_blob)) = row else {
+    let Some((hlc_bytes, frontier_blob, anchors_blob)) = row else {
         return Ok(Vec::new());
     };
+    let snap_hlc = Hlc::from_slice(&hlc_bytes)?;
+    if snap_hlc < min_horizon {
+        return Ok(Vec::new());
+    }
     let mut out = decode_parents(&frontier_blob)?;
     out.extend(decode_parents(&anchors_blob)?);
     Ok(out)
+}
+
+pub(crate) fn load_rejected_blocks_by_cids(
+    conn: &Connection,
+    cids: &[Cid],
+) -> Result<Vec<EventBlock>, LoamError> {
+    const CHUNK: usize = 500;
+    let mut blocks = Vec::new();
+    for chunk in cids.chunks(CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT block_blob
+             FROM _loam_rejected_log
+             WHERE cid IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter().map(|cid| cid.0.as_slice())),
+            |r| r.get::<_, Vec<u8>>(0),
+        )?;
+        for row in rows {
+            blocks.push(decode_event_block(&row?)?);
+        }
+    }
+    blocks.sort_by_key(|b| (b.hlc_ts, b.cid));
+    Ok(blocks)
+}
+
+pub(crate) fn load_unanchored_rejected_blocks(
+    conn: &Connection,
+) -> Result<Vec<EventBlock>, LoamError> {
+    let mut stmt = conn.prepare(
+        "SELECT block_blob
+         FROM _loam_rejected_log
+         WHERE reason = 'unanchored_stale_parent'
+         ORDER BY hlc_ts ASC, cid ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut blocks = Vec::new();
+    for row in rows {
+        blocks.push(decode_event_block(&row?)?);
+    }
+    Ok(blocks)
 }
 
 pub(crate) fn insert_rejected_block_in_tx(

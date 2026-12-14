@@ -198,13 +198,13 @@ impl<K: Into<MapKey>, V: Into<Value>> From<LoamMap<K, V>> for Value {
     }
 }
 
-impl<T> From<Id<T>> for Value {
+impl<T: CollectionName> From<Id<T>> for Value {
     fn from(v: Id<T>) -> Self {
         Self::Text(v.id)
     }
 }
 
-impl<T> From<&Id<T>> for Value {
+impl<T: CollectionName> From<&Id<T>> for Value {
     fn from(v: &Id<T>) -> Self {
         Self::Text(v.id.clone())
     }
@@ -567,7 +567,7 @@ impl<T> Serialize for Id<T> {
     }
 }
 
-impl<'de, T> Deserialize<'de> for Id<T> {
+impl<'de> Deserialize<'de> for Id<Fields> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = IdWire::deserialize(deserializer)?;
         Ok(Self {
@@ -654,6 +654,22 @@ impl EventBlock {
         Ok(block)
     }
 
+    pub(crate) fn compute_cid_from_parts(
+        canonical_parents: &[Cid],
+        ops_bytes: &[u8],
+        hlc_ts: Hlc,
+        node_id: NodeId,
+    ) -> Result<Cid, CoreError> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"loam:event:v1:");
+        hasher.update(encode_parents(canonical_parents)?);
+        hasher.update(ops_bytes);
+        hasher.update(hlc_ts.to_bytes());
+        hasher.update(node_id.0);
+        let digest: [u8; 32] = hasher.finalize().into();
+        Ok(Cid(digest))
+    }
+
     /// Computes the canonical SHA-256 [`Cid`] over `(parents, mutations, hlc_ts, node_id)`.
     ///
     /// # Errors
@@ -663,15 +679,8 @@ impl EventBlock {
         let mut canonical_parents = self.parents.clone();
         canonical_parents.sort_unstable();
         canonical_parents.dedup();
-
-        let mut hasher = Sha256::new();
-        hasher.update(b"loam:event:v1:");
-        hasher.update(encode_parents(&canonical_parents)?);
-        hasher.update(encode_mutations(&self.mutations)?);
-        hasher.update(self.hlc_ts.to_bytes());
-        hasher.update(self.node_id.0);
-        let digest: [u8; 32] = hasher.finalize().into();
-        Ok(Cid(digest))
+        let ops_bytes = encode_mutations(&self.mutations)?;
+        Self::compute_cid_from_parts(&canonical_parents, &ops_bytes, self.hlc_ts, self.node_id)
     }
 
     /// Verifies structural invariants (canonical sorted `parents` and SHA-256 `cid`).
@@ -695,8 +704,14 @@ impl EventBlock {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidEncoding`] if `parents.len()` exceeds `u32::MAX`.
+    /// Returns [`CoreError::InvalidEncoding`] if `parents` is not strictly sorted/deduplicated or
+    /// `parents.len()` exceeds `u32::MAX`.
     pub fn encode_parents_blob(&self) -> Result<Vec<u8>, CoreError> {
+        if !self.parents.windows(2).all(|w| w[0] < w[1]) {
+            return Err(CoreError::InvalidEncoding(
+                "EventBlock parents must be strictly sorted and deduplicated".to_string(),
+            ));
+        }
         encode_parents(&self.parents)
     }
 

@@ -52,7 +52,7 @@ fn authority_handle_reader_sql_guard_pinning_and_leave() {
     let recs = vec![
         AuthorityRecord::live("app/cfg", 2, r#"{"mode":"prod","limit":42}"#).expect("rec"),
         AuthorityRecord::live("app/old", 3, r#"{"flag":true}"#).expect("old"),
-        AuthorityRecord::tombstone("app/old", 4),
+        AuthorityRecord::tombstone("app/old", 4).expect("tombstone"),
     ];
     db.authority().apply_records(&recs).expect("apply records");
     assert_eq!(db.authority().max_consensus_version().unwrap(), 4);
@@ -389,8 +389,9 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
         Err(LoamError::Authority(_))
     ));
     assert!(matches!(
-        db.authority()
-            .apply_records(&[AuthorityRecord::tombstone(AUTHORITY_HORIZON_KEY, 11)]),
+        db.authority().apply_records(&[
+            AuthorityRecord::tombstone(AUTHORITY_HORIZON_KEY, 11).expect("tombstone")
+        ]),
         Err(LoamError::Authority(_))
     ));
     assert!(matches!(
@@ -415,4 +416,129 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
         )
         .expect("dormant row");
     assert_eq!(dormant_stable, 1);
+}
+
+#[test]
+fn hot_doc_stability_projection_batch_push_and_snapshot_record_guards() {
+    use loam_core::{AUTHORITY_SNAPSHOT_KEY, SnapshotMeta};
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut db = LoamDb::open_in_memory_with_config(
+        LoamConfig::new(NodeId([0x01; 32])).with_clock(Arc::clone(&clock)),
+    )
+    .expect("open");
+    db.register_collection(&docs_schema()).expect("register");
+
+    // 1. Hot doc has pre-horizon map key tombstone (h=1_050) AND post-horizon scalar edit (h=2_000).
+    let mut m1 = LoamMap::new();
+    m1.insert(MapKey::from("k"), Value::Integer(1));
+    db.put(
+        &Id::raw("docs", "hot"),
+        &Fields::new()
+            .set("title", "pre")
+            .set("score", 10i64)
+            .set("prefs", m1),
+    )
+    .expect("put hot");
+    clock.set_ms(1_050);
+    let mut remove_k = loam_core::MapDelta::default();
+    remove_k
+        .ops
+        .insert(MapKey::from("k"), loam_core::MapOp::Remove);
+    let patch_block = EventBlock::new(
+        db.sync().frontier(),
+        std::collections::BTreeMap::from([(
+            Id::raw("docs", "hot"),
+            DocOp::Patch {
+                fields: std::collections::BTreeMap::new(),
+                maps: std::collections::BTreeMap::from([("prefs".into(), remove_k)]),
+            },
+        )]),
+        Hlc::new(1_050, 0),
+        NodeId([0x02; 32]),
+    )
+    .unwrap();
+    db.sync()
+        .load_blocks([patch_block])
+        .expect("load map remove");
+
+    clock.set_ms(2_000);
+    db.patch(&Id::raw("docs", "hot"), Fields::new().set("score", 99i64))
+        .expect("post-horizon hot patch");
+
+    // Also stage an unmaterialized block (missing parent) that must be excluded from prepare_push_batch.
+    let unmaterialized = EventBlock::new(
+        vec![Cid([0xFE; 32])],
+        std::collections::BTreeMap::from([(
+            Id::raw("docs", "parked"),
+            DocOp::Upsert(Fields::new().set("title", "x").set("score", 1i64).into()),
+        )]),
+        Hlc::new(2_100, 0),
+        NodeId([0x03; 32]),
+    )
+    .unwrap();
+    db.ingest_blocks([unmaterialized.clone()])
+        .expect("stage parked");
+
+    // apply_horizon(1_200) must still promote hot doc's pre-horizon tombstone so compaction flattens it,
+    // leaving `_loam_deltas IS NULL` after the post-horizon score edit's stability vs tombstone cleanup?
+    // Wait: post-horizon score is tentative (`_loam_deltas` still holds field stability for tentative field),
+    // but compact_to_horizon must succeed and pre-horizon map tombstone is pruned cleanly.
+    db.authority()
+        .apply_horizon(HorizonState {
+            horizon_hlc: Hlc::new(1_200, 0),
+            sealed_hlc: Hlc::new(1_200, 0),
+            sealed_seq: 0,
+        })
+        .expect("horizon 1200");
+    let compact_rep = db.authority().compact_to_horizon().expect("compact");
+    assert!(compact_rep.blocks_removed >= 2);
+
+    // 2. prepare_push_batch paginates materialized blocks > after_hlc and excludes unmaterialized blocks.
+    let batch1 = db
+        .authority()
+        .prepare_push_batch(None, 1, usize::MAX)
+        .expect("batch1")
+        .expect("has post-horizon block");
+    assert_eq!(batch1.blocks.len(), 1);
+    assert_ne!(batch1.blocks[0].cid, unmaterialized.cid);
+    db.authority()
+        .record_pushed_hlc(batch1.blocks[0].hlc_ts)
+        .expect("record pushed");
+    assert_eq!(
+        db.authority().last_pushed_hlc().unwrap(),
+        batch1.blocks[0].hlc_ts
+    );
+    assert!(
+        db.authority()
+            .prepare_push_batch(None, 10, usize::MAX)
+            .unwrap()
+            .is_none(),
+        "unmaterialized parked block must not be pushed"
+    );
+
+    // 3. apply_records rejects `_loam/snapshot` deletion and horizon regression cleanly.
+    assert!(matches!(
+        db.authority()
+            .apply_records(&[AuthorityRecord::tombstone(AUTHORITY_SNAPSHOT_KEY, 1).unwrap()]),
+        Err(LoamError::Authority(_))
+    ));
+    let s200 = serde_json::to_string(&SnapshotMeta {
+        horizon_hlc: Hlc::new(1_200, 0),
+        snapshot_sha256: [0x11; 32],
+    })
+    .unwrap();
+    db.authority()
+        .apply_records(&[AuthorityRecord::live(AUTHORITY_SNAPSHOT_KEY, 5, s200).unwrap()])
+        .expect("record snapshot v5");
+    let s_old = serde_json::to_string(&SnapshotMeta {
+        horizon_hlc: Hlc::new(1_000, 0),
+        snapshot_sha256: [0x22; 32],
+    })
+    .unwrap();
+    assert!(matches!(
+        db.authority()
+            .apply_records(&[AuthorityRecord::live(AUTHORITY_SNAPSHOT_KEY, 6, s_old).unwrap()]),
+        Err(LoamError::Authority(_))
+    ));
 }

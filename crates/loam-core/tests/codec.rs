@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 
 use loam_core::{
     AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AuthorityApiError, AuthorityRecord,
-    AuthorityStatusResponse, Cid, ConsensusAckRequest, ConsensusAckResponse,
+    AuthorityStatusResponse, Cid, Clock, ConsensusAckRequest, ConsensusAckResponse,
     ConsensusKvListResponse, ConsensusKvPutRequest, CoreError, DocOp, EventBlock, Hlc,
-    HorizonState, Id, JoinNodeRequest, JoinNodeResponse, KeyInterval, LoamMap, MapDelta, MapKey,
-    MapOp, MstKey, NodeId, ReconcileItem, RelayBlockEnvelope, RelayPullResponse, RelayPushRequest,
-    RelayPushResponse, SNAPSHOT_WIRE_VERSION, SnapshotBlock, SnapshotCollection, SnapshotDocument,
-    SnapshotField, SnapshotMapEntry, SnapshotMeta, SnapshotResponse, SnapshotStamp,
-    SnapshotUploadRequest, SubtreeSummary, SyncMessage, Value, decode_event_block,
+    HorizonState, Id, JoinNodeRequest, JoinNodeResponse, KeyInterval, LoamMap, ManualClock,
+    MapDelta, MapKey, MapOp, MstKey, NodeId, ReconcileItem, RelayBlockEnvelope, RelayPullResponse,
+    RelayPushRequest, RelayPushResponse, SNAPSHOT_WIRE_VERSION, SnapshotBlock, SnapshotCollection,
+    SnapshotDocument, SnapshotField, SnapshotMapEntry, SnapshotMeta, SnapshotResponse,
+    SnapshotStamp, SnapshotUploadRequest, SubtreeSummary, SyncMessage, Value, decode_event_block,
     decode_event_blocks, decode_frontier, decode_snapshot_block, decode_sync_message,
     encode_event_block, encode_event_blocks, encode_frontier, encode_snapshot_block,
     encode_sync_message,
@@ -539,7 +539,7 @@ fn authority_rest_dtos_golden_json_and_round_trip() {
         kv_revision: 13,
         records: vec![
             AuthorityRecord::live(AUTHORITY_HORIZON_KEY, 13, r#"{"horizon_hlc":"0000019b1847f6800000","sealed_hlc":"0000019b184800000003","sealed_seq":42}"#).expect("live rec"),
-            AuthorityRecord::tombstone("app/old", 11),
+            AuthorityRecord::tombstone("app/old", 11).expect("tombstone rec"),
         ],
     };
     let kv_list_json = serde_json::to_string(&kv_list).expect("serialize kv list");
@@ -782,4 +782,119 @@ fn snapshot_block_binary_wire_round_trip_sha256_and_malformed_rejection() {
         decode_snapshot_block(&oom_frame),
         Err(CoreError::InvalidEncoding(_))
     ));
+}
+
+#[test]
+fn clock_bounds_canonical_floats_unsorted_wire_keys_and_authority_invariants() {
+    // 1. Hlc::observe_bounded & ManualClock::advance_ms saturation.
+    let mut hlc = Hlc::new(1_000, 0);
+    hlc.observe_bounded(Hlc::new(1_500, 0), 1_000, 500)
+        .expect("within drift");
+    assert_eq!(hlc.physical_ms, 1_500);
+    assert!(matches!(
+        hlc.observe_bounded(Hlc::new(1_501, 0), 1_000, 500),
+        Err(CoreError::InvalidHlc(_))
+    ));
+    let clock = ManualClock::new(u64::MAX - 5);
+    clock.advance_ms(100);
+    assert_eq!(clock.now_ms(), u64::MAX);
+
+    // 2. Non-canonical f64 (-0.0 bits) in EventBlock ops rejected on decode.
+    let real_block = EventBlock::new(
+        vec![],
+        BTreeMap::from([(
+            Id::raw("metrics", "m1"),
+            DocOp::Upsert(BTreeMap::from([("v".into(), Value::Real(1.25))])),
+        )]),
+        Hlc::new(100, 0),
+        NodeId([0x01; 32]),
+    )
+    .expect("block");
+    let mut bad_real_wire = encode_event_block(&real_block).expect("encode");
+    let canonical_bits = 1.25_f64.to_be_bytes();
+    let pos = bad_real_wire
+        .windows(8)
+        .position(|w| w == canonical_bits)
+        .expect("f64 bytes");
+    bad_real_wire[pos..pos + 8].copy_from_slice(&(-0.0_f64).to_bits().to_be_bytes());
+    assert!(matches!(
+        decode_event_block(&bad_real_wire),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    // 3. Duplicate parent CIDs on wire rejected on decode.
+    let dup_parent = Cid([0x55; 32]);
+    let one_parent_block = EventBlock::new(
+        vec![dup_parent],
+        BTreeMap::from([(Id::raw("metrics", "m2"), DocOp::DeleteDoc)]),
+        Hlc::new(101, 0),
+        NodeId([0x01; 32]),
+    )
+    .expect("parented");
+    let valid_wire = encode_event_block(&one_parent_block).expect("encode");
+    let dup_wire_pos = valid_wire
+        .windows(32)
+        .rposition(|w| w == dup_parent.0)
+        .expect("parent bytes");
+    let count_offset = dup_wire_pos - 4;
+    let mut dup_wire = valid_wire[..dup_wire_pos + 32].to_vec();
+    dup_wire[count_offset..count_offset + 4].copy_from_slice(&2u32.to_be_bytes());
+    dup_wire.extend_from_slice(&dup_parent.0);
+    dup_wire.extend_from_slice(&valid_wire[dup_wire_pos + 32..]);
+    assert!(matches!(
+        decode_event_block(&dup_wire),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    // 4. AuthorityRecord::tombstone rejects empty key & HorizonState rejects sealed < horizon.
+    assert!(AuthorityRecord::tombstone("", 1).is_err());
+    assert!(
+        serde_json::from_str::<HorizonState>(
+            r#"{"horizon_hlc":"0000000000000000000a","sealed_hlc":"00000000000000000005","sealed_seq":1}"#
+        )
+        .is_err()
+    );
+
+    // 5. Empty SnapshotDocument and empty SnapshotMapEntry rejected on encode/validate.
+    let empty_doc_snap = SnapshotBlock {
+        version: SNAPSHOT_WIRE_VERSION,
+        horizon_hlc: Hlc::new(10, 0),
+        frontier: vec![],
+        boundary_anchors: vec![],
+        collections: vec![SnapshotCollection {
+            collection: "c".into(),
+            documents: vec![SnapshotDocument {
+                doc_id: "d".into(),
+                fields: BTreeMap::new(),
+                map_fields: BTreeMap::new(),
+                tombstone: None,
+            }],
+        }],
+    };
+    assert!(empty_doc_snap.validate().is_err());
+
+    let empty_entry_snap = SnapshotBlock {
+        version: SNAPSHOT_WIRE_VERSION,
+        horizon_hlc: Hlc::new(10, 0),
+        frontier: vec![],
+        boundary_anchors: vec![],
+        collections: vec![SnapshotCollection {
+            collection: "c".into(),
+            documents: vec![SnapshotDocument {
+                doc_id: "d".into(),
+                fields: BTreeMap::new(),
+                map_fields: BTreeMap::from([(
+                    "m".into(),
+                    SnapshotMapEntry {
+                        scalar: None,
+                        tombstone: None,
+                        map_stamp: None,
+                        entries: BTreeMap::new(),
+                    },
+                )]),
+                tombstone: None,
+            }],
+        }],
+    };
+    assert!(empty_entry_snap.validate().is_err());
 }

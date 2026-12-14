@@ -2,14 +2,15 @@ mod dag;
 mod materialize;
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use loam_core::{Cid, EventBlock, Hlc};
+use loam_core::{Cid, EventBlock, Hlc, MstKey};
 use rusqlite::Connection;
 
-pub(crate) use self::dag::{ReactorState, ValidatedBatch};
+pub(crate) use self::dag::{QuarantineReason, ReactorState, ValidatedBatch};
 use self::materialize::materialize_batch_in_tx;
 use crate::error::LoamError;
 use crate::storage::{CollectionCatalog, DocMetaStore, RollbackCache};
@@ -122,14 +123,16 @@ pub(crate) struct ReactorShared {
     write_lock: Mutex<()>,
     state: Mutex<ReactorState>,
     wake: Condvar,
-    catalog: RwLock<CollectionCatalog>,
+    catalog: RwLock<Arc<CollectionCatalog>>,
     commit_state: Mutex<SharedCommitState>,
+    worker_alive: AtomicBool,
+    worker_error: Mutex<Option<String>>,
 }
 
 impl ReactorShared {
     pub(crate) fn new(
         state: ReactorState,
-        catalog: CollectionCatalog,
+        catalog: Arc<CollectionCatalog>,
         frontier: BTreeSet<Cid>,
     ) -> Self {
         Self {
@@ -141,6 +144,8 @@ impl ReactorShared {
                 frontier,
                 commit_gen: 0,
             }),
+            worker_alive: AtomicBool::new(false),
+            worker_error: Mutex::new(None),
         }
     }
 
@@ -187,6 +192,54 @@ impl ReactorShared {
         self.lock_state()?.validate_and_filter_batch(blocks)
     }
 
+    pub(crate) fn is_worker_alive(&self) -> bool {
+        self.worker_alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_worker_error(&self) -> Option<String> {
+        self.worker_error
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    fn set_worker_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.worker_error.lock() {
+            *guard = err;
+        }
+    }
+
+    fn catalog_ptr(&self) -> Result<usize, LoamError> {
+        let guard = self
+            .catalog
+            .read()
+            .map_err(|_| LoamError::Internal("catalog lock poisoned".to_string()))?;
+        Ok(Arc::as_ptr(&*guard) as usize)
+    }
+
+    pub(crate) fn is_known_or_compacted(&self, key: &MstKey) -> Result<bool, LoamError> {
+        Ok(self.lock_state()?.is_known_or_compacted(key))
+    }
+
+    pub(crate) fn collect_unblocked_rejected_cids(
+        &self,
+        newly_admitted: &[EventBlock],
+    ) -> Result<Vec<Cid>, LoamError> {
+        Ok(self
+            .lock_state()?
+            .collect_unblocked_rejected_cids(newly_admitted))
+    }
+
+    pub(crate) fn filter_valid_readmitted(
+        &self,
+        candidates: Vec<EventBlock>,
+        already_admitted: &[EventBlock],
+    ) -> Result<Vec<EventBlock>, LoamError> {
+        Ok(self
+            .lock_state()?
+            .filter_valid_readmitted(candidates, already_admitted))
+    }
+
     pub(crate) fn count_pending(&self, cids: &[Cid]) -> Result<usize, LoamError> {
         let guard = self.lock_state()?;
         Ok(cids.iter().filter(|cid| guard.is_pending(cid)).count())
@@ -195,12 +248,12 @@ impl ReactorShared {
     pub(crate) fn register_ingested_batch(
         &self,
         admitted: &[EventBlock],
-        quarantined_cids: &[Cid],
+        quarantined: &[(EventBlock, QuarantineReason)],
         wake_worker: bool,
     ) -> Result<(usize, usize, u64), LoamError> {
         let (ready, pending, should_wake) = {
             let mut guard = self.lock_state()?;
-            let (ready, pending) = guard.register_ingested_batch(admitted, quarantined_cids);
+            let (ready, pending) = guard.register_ingested_batch(admitted, quarantined);
             // Wake the worker if new roots entered ReadyQueue OR if new pending descendants
             // extended an already-ready subgraph (which may now cross the immediate-flush threshold).
             let should_wake = wake_worker && (ready > 0 || (pending > 0 && guard.has_ready_work()));
@@ -219,20 +272,38 @@ impl ReactorShared {
         hlc_ts: Hlc,
         frontier: BTreeSet<Cid>,
     ) -> Result<u64, LoamError> {
-        self.lock_state()?.register_local_materialized(cid, hlc_ts);
+        let should_wake = {
+            let mut guard = self.lock_state()?;
+            guard.register_local_materialized(cid, hlc_ts);
+            guard.has_ready_work()
+        };
         let mut commit = self.lock_commit_state()?;
         commit.frontier = frontier;
         commit.commit_gen = commit.commit_gen.wrapping_add(1);
-        Ok(commit.commit_gen)
+        let gen_now = commit.commit_gen;
+        drop(commit);
+        if should_wake {
+            self.wake.notify_all();
+        }
+        Ok(gen_now)
     }
 
-    pub(crate) fn seed_anchors(
+    pub(crate) fn apply_compaction(
         &self,
         horizon_hlc: Hlc,
-        anchors: impl IntoIterator<Item = Cid>,
+        purged_cids: &[Cid],
+        retained_anchors: &[Cid],
     ) -> Result<u64, LoamError> {
-        self.lock_state()?.seed_anchors(horizon_hlc, anchors);
-        self.bump_commit_gen()
+        let should_wake = {
+            let mut guard = self.lock_state()?;
+            guard.apply_compaction(horizon_hlc, purged_cids, retained_anchors);
+            guard.has_ready_work()
+        };
+        let next_gen = self.bump_commit_gen()?;
+        if should_wake {
+            self.wake.notify_all();
+        }
+        Ok(next_gen)
     }
 
     pub(crate) fn reset_from_snapshot(
@@ -252,7 +323,7 @@ impl ReactorShared {
 
     pub(crate) fn record_catalog_update(
         &self,
-        catalog: CollectionCatalog,
+        catalog: Arc<CollectionCatalog>,
     ) -> Result<u64, LoamError> {
         {
             let mut cat_guard = self
@@ -261,7 +332,9 @@ impl ReactorShared {
                 .map_err(|_| LoamError::Internal("catalog lock poisoned".to_string()))?;
             *cat_guard = catalog;
         }
-        self.bump_commit_gen()
+        let next_gen = self.bump_commit_gen()?;
+        self.wake.notify_all();
+        Ok(next_gen)
     }
 
     fn bump_commit_gen(&self) -> Result<u64, LoamError> {
@@ -313,27 +386,26 @@ impl ReactorShared {
             return Ok(None);
         }
 
-        let owned_catalog;
-        let catalog = match catalog_override {
-            Some(c) => c,
-            None => {
-                owned_catalog = self
-                    .catalog
-                    .read()
-                    .map_err(|_| LoamError::Internal("catalog lock poisoned".to_string()))?
-                    .clone();
-                &owned_catalog
-            }
-        };
+        let shared_catalog: Arc<CollectionCatalog>;
+        let catalog =
+            match catalog_override {
+                Some(c) => c,
+                None => {
+                    shared_catalog =
+                        Arc::clone(&*self.catalog.read().map_err(|_| {
+                            LoamError::Internal("catalog lock poisoned".to_string())
+                        })?);
+                    shared_catalog.as_ref()
+                }
+            };
 
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         let mat_res = (|| -> Result<BTreeSet<Cid>, LoamError> {
             let current_gen = self.commit_gen()?;
-            if current_gen != *seen_gen {
-                doc_meta.replace(DocMetaStore::load(conn)?);
-                *seen_gen = current_gen;
-            }
             let meta_ref = doc_meta.ensure_loaded(|| DocMetaStore::load(conn))?;
+            if current_gen != *seen_gen {
+                meta_ref.refresh_has_dormant(conn)?;
+            }
             materialize_batch_in_tx(conn, catalog, meta_ref, &batch)
         })();
 
@@ -375,12 +447,24 @@ impl ReactorWorkerHandle {
         initial_gen: u64,
     ) -> Result<Self, LoamError> {
         shared.lock_state()?.shutdown = false;
-        let doc_meta = RollbackCache::new(DocMetaStore::load(&conn)?);
+        shared.set_worker_error(None);
+        shared.worker_alive.store(true, Ordering::Release);
+        let doc_meta = match DocMetaStore::load(&conn) {
+            Ok(meta) => RollbackCache::new(meta),
+            Err(err) => {
+                shared.worker_alive.store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
         config.max_batch_blocks = config.max_batch_blocks.max(1);
 
+        let shared_for_thread = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("loam-reactor-worker".to_string())
-            .spawn(move || run_worker_loop(conn, doc_meta, shared, config, initial_gen))
+            .spawn(move || run_worker_loop(conn, doc_meta, shared_for_thread, config, initial_gen))
+            .inspect_err(|_| {
+                shared.worker_alive.store(false, Ordering::Release);
+            })
             .map_err(|e| LoamError::Internal(format!("failed to spawn reactor worker: {e}")))?;
 
         Ok(Self {
@@ -406,6 +490,25 @@ impl ReactorWorkerHandle {
     }
 }
 
+struct WorkerAliveGuard(Arc<ReactorShared>);
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.0.worker_alive.store(false, Ordering::Release);
+    }
+}
+
+fn is_transient_sqlite_busy(err: &LoamError) -> bool {
+    matches!(
+        err,
+        LoamError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _))
+            if matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 fn run_worker_loop(
     conn: Connection,
     mut doc_meta: RollbackCache<DocMetaStore>,
@@ -413,6 +516,7 @@ fn run_worker_loop(
     config: ReactorWorkerConfig,
     mut seen_gen: u64,
 ) -> Result<(), LoamError> {
+    let _alive_guard = WorkerAliveGuard(Arc::clone(&shared));
     let mut batch_deadline: Option<Instant> = None;
 
     loop {
@@ -454,12 +558,31 @@ fn run_worker_loop(
             return Ok(());
         }
 
-        shared.execute_materialization_batch(
+        let catalog_before = shared.catalog_ptr()?;
+        match shared.execute_materialization_batch(
             &conn,
             None,
             &mut doc_meta,
             &mut seen_gen,
             config.max_batch_blocks,
-        )?;
+        ) {
+            Ok(_) => {}
+            Err(ref err) if is_transient_sqlite_busy(err) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(LoamError::UnknownSchemaItem(_)) => {
+                let mut guard = shared.lock_state()?;
+                while !guard.shutdown && shared.catalog_ptr()? == catalog_before {
+                    guard = shared
+                        .wake
+                        .wait(guard)
+                        .map_err(|_| LoamError::Internal("reactor lock poisoned".to_string()))?;
+                }
+            }
+            Err(err) => {
+                shared.set_worker_error(Some(err.to_string()));
+                return Err(err);
+            }
+        }
     }
 }

@@ -244,32 +244,98 @@ impl MapStampNode {
         changed
     }
 
+    /// Returns the highest non-tombstone write stamp (map creation or descendant write) in this
+    /// map node's nested subtree (`map_stamp` or `entries`), excluding `self.scalar_stamp`.
+    fn max_nested_write_field_stamp(&self) -> Option<FieldStamp> {
+        let child_max = self
+            .entries
+            .values()
+            .filter_map(Self::max_any_write_field_stamp)
+            .max_by_key(|fs| fs.stamp);
+        max_field_stamp_opt(self.map_stamp, child_max)
+    }
+
+    fn max_any_write_field_stamp(&self) -> Option<FieldStamp> {
+        max_field_stamp_opt(self.scalar_stamp, self.max_nested_write_field_stamp())
+    }
+
     /// Flattens stable pre-horizon tombstones (`is_stable && hlc_ts <= horizon`) and prunes
     /// any shadowed stamps or empty child nodes, returning `true` if modified.
     pub fn flatten_pre_horizon_tombstones(&mut self, horizon: Hlc) -> bool {
+        self.flatten_with_cutoff(horizon, None)
+    }
+
+    fn flatten_with_cutoff(&mut self, horizon: Hlc, ancestor_cutoff: Option<LwwStamp>) -> bool {
         let mut changed = false;
-        if let Some(tomb) = self.tombstone
-            && tomb.is_stable
-            && tomb.stamp.hlc_ts <= horizon
+        let effective_tomb = max_opt(ancestor_cutoff, self.tombstone.map(|t| t.stamp));
+        if let Some(tomb) = effective_tomb
+            && self.scalar_stamp.is_some_and(|s| s.stamp <= tomb)
         {
-            if self.scalar_stamp.is_some_and(|s| s.stamp <= tomb.stamp) {
-                self.scalar_stamp = None;
-            }
-            if self.map_stamp.is_some_and(|m| m.stamp <= tomb.stamp) {
-                self.map_stamp = None;
-            }
-            self.tombstone = None;
+            self.scalar_stamp = None;
+            changed = true;
+        }
+        let child_cutoff = max_opt(effective_tomb, self.scalar_stamp.map(|s| s.stamp));
+        let pre_nested_write = self.max_nested_write_field_stamp();
+
+        if let Some(cut) = child_cutoff
+            && self.map_stamp.is_some_and(|m| m.stamp <= cut)
+        {
+            self.map_stamp = None;
             changed = true;
         }
         for child in self.entries.values_mut() {
-            changed |= child.flatten_pre_horizon_tombstones(horizon);
+            changed |= child.flatten_with_cutoff(horizon, child_cutoff);
         }
         let before = self.entries.len();
         self.entries.retain(|_, child| child.has_any());
         if self.entries.len() != before {
             changed = true;
         }
+
+        // Preserve empty `{}` submaps created via `MapDelta::patch` (`map_stamp == None`): if a
+        // descendant write previously beat `child_cutoff` and pruning tombstoned children cleared
+        // all descendant writes, promote that winning write witness onto `self.map_stamp`.
+        if let Some(pw) = pre_nested_write
+            && child_cutoff.is_none_or(|c| pw.stamp > c)
+            && self
+                .max_nested_write_field_stamp()
+                .is_none_or(|nw| child_cutoff.is_some_and(|c| nw.stamp <= c))
+            && merge_stamp_slot(&mut self.map_stamp, pw)
+        {
+            changed = true;
+        }
+
+        if let Some(ms) = self.map_stamp
+            && ms.is_stable
+            && ms.stamp.hlc_ts <= horizon
+            && self.scalar_stamp.is_some_and(|s| s.stamp < ms.stamp)
+        {
+            self.scalar_stamp = None;
+            changed = true;
+        }
+
+        if let Some(tomb) = self.tombstone
+            && tomb.is_stable
+            && tomb.stamp.hlc_ts <= horizon
+        {
+            self.tombstone = None;
+            changed = true;
+        }
         changed
+    }
+}
+
+fn max_field_stamp_opt(a: Option<FieldStamp>, b: Option<FieldStamp>) -> Option<FieldStamp> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if x.stamp >= y.stamp {
+                Some(x)
+            } else {
+                Some(y)
+            }
+        }
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
     }
 }
 
@@ -307,12 +373,17 @@ impl MapState {
     /// anywhere in this subtree.
     #[must_use]
     fn max_write_stamp(&self) -> Option<LwwStamp> {
+        self.max_write_field_stamp().map(|fs| fs.stamp)
+    }
+
+    #[must_use]
+    fn max_write_field_stamp(&self) -> Option<FieldStamp> {
         let child_max = self
             .entries
             .values()
-            .filter_map(MapEntryState::max_write_stamp)
-            .max();
-        max_opt(self.stamp.map(|s| s.stamp), child_max)
+            .filter_map(MapEntryState::max_write_field_stamp)
+            .max_by_key(|fs| fs.stamp);
+        max_field_stamp_opt(self.stamp, child_max)
     }
 }
 
@@ -469,10 +540,18 @@ impl MapEntryState {
     }
 
     #[must_use]
-    fn max_write_stamp(&self) -> Option<LwwStamp> {
-        let scalar = self.scalar.as_ref().map(|s| s.stamp);
-        let nested = self.nested.as_ref().and_then(MapState::max_write_stamp);
-        max_opt(scalar, nested)
+    pub(crate) fn max_write_stamp(&self) -> Option<LwwStamp> {
+        self.max_write_field_stamp().map(|fs| fs.stamp)
+    }
+
+    #[must_use]
+    fn max_write_field_stamp(&self) -> Option<FieldStamp> {
+        let scalar = self.scalar.as_ref().map(FieldWinner::field_stamp);
+        let nested = self
+            .nested
+            .as_ref()
+            .and_then(MapState::max_write_field_stamp);
+        max_field_stamp_opt(scalar, nested)
     }
 
     /// Returns the maximum [`LwwStamp`] present anywhere in this entry or its nested children.
@@ -561,6 +640,7 @@ impl MapEntryState {
         }
         let child_cutoff = max_opt(effective_tomb, self.scalar.as_ref().map(|s| s.stamp));
         if let Some(nested) = &mut self.nested {
+            let pre_write = nested.max_write_field_stamp();
             if let Some(cut) = child_cutoff
                 && nested.stamp.is_some_and(|ms| ms.stamp <= cut)
             {
@@ -573,6 +653,25 @@ impl MapEntryState {
             let before = nested.entries.len();
             nested.entries.retain(|_, c| !c.is_empty());
             if nested.entries.len() != before {
+                changed = true;
+            }
+            // Promote winning descendant write witness onto `nested.stamp` if pruning tombstoned
+            // children removed the last witness that kept a patch-created empty `{}` map live.
+            if let Some(pw) = pre_write
+                && child_cutoff.is_none_or(|c| pw.stamp > c)
+                && nested
+                    .max_write_field_stamp()
+                    .is_none_or(|nw| child_cutoff.is_some_and(|c| nw.stamp <= c))
+                && merge_stamp_slot(&mut nested.stamp, pw)
+            {
+                changed = true;
+            }
+            if let Some(ms) = nested.stamp
+                && ms.is_stable
+                && ms.stamp.hlc_ts <= horizon
+                && self.scalar.as_ref().is_some_and(|s| s.stamp < ms.stamp)
+            {
+                self.scalar = None;
                 changed = true;
             }
             if nested.stamp.is_none() && nested.entries.is_empty() {
@@ -625,10 +724,14 @@ impl MapEntryState {
     ) -> Self {
         let tombstone = node.tombstone;
         let scalar = match val {
-            Some(v) if !matches!(v, Value::Map(_)) => node
-                .scalar_stamp
-                .or(inherited_stamp)
-                .map(|fs| FieldWinner::from_stamp(fs, v.clone())),
+            Some(v) if !matches!(v, Value::Map(_)) => {
+                let scalar_stamp = if node.has_any() {
+                    node.scalar_stamp
+                } else {
+                    inherited_stamp
+                };
+                scalar_stamp.map(|fs| FieldWinner::from_stamp(fs, v.clone()))
+            }
             _ => node
                 .scalar_stamp
                 .map(|fs| FieldWinner::from_stamp(fs, Value::Null)),

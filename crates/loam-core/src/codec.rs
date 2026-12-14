@@ -10,7 +10,7 @@ const MAP_BLOB_VERSION: u8 = 1;
 const FRONTIER_WIRE_VERSION: u8 = 1;
 const EVENT_BLOCK_WIRE_VERSION: u8 = 1;
 const EVENT_BLOCK_BATCH_WIRE_VERSION: u8 = 1;
-pub(crate) const MIN_EVENT_BLOCK_BODY_BYTES: usize = 32 + 10 + 32 + 4 + 4;
+pub(crate) const MIN_EVENT_BLOCK_BODY_BYTES: usize = 32 + 10 + 32 + 4 + 4 + 4;
 
 const MAP_KEY_TAG_BOOL: u8 = 0;
 const MAP_KEY_TAG_INTEGER: u8 = 1;
@@ -272,8 +272,15 @@ fn decode_map_entries_depth(
     check_map_depth(depth, "LoamMap")?;
     let count = reader.read_u32()? as usize;
     let mut entries = BTreeMap::new();
+    let mut prev_key: Option<MapKey> = None;
     for _ in 0..count {
         let key = decode_map_key(reader)?;
+        if prev_key.as_ref().is_some_and(|p| p >= &key) {
+            return Err(CoreError::InvalidEncoding(
+                "LoamMap keys must be strictly sorted and deduplicated".to_string(),
+            ));
+        }
+        prev_key = Some(key.clone());
         let val = decode_value_depth(reader, depth + 1)?;
         entries.insert(key, val);
     }
@@ -291,6 +298,33 @@ pub fn encode_map(map: &LoamMap) -> Result<Vec<u8>, CoreError> {
     let mut buf = Vec::new();
     buf.push(MAP_BLOB_VERSION);
     encode_map_entries_depth(&mut buf, map, 0)?;
+    Ok(buf)
+}
+
+pub(crate) fn encode_typed_map<K, V>(map: &BTreeMap<K, V>) -> Result<Vec<u8>, CoreError>
+where
+    K: Clone + Into<MapKey>,
+    V: Clone + Into<Value>,
+{
+    let mut buf = Vec::new();
+    buf.push(MAP_BLOB_VERSION);
+    // Keys may re-order under `K -> MapKey` if custom `K::Ord` differs from `MapKey::Ord`;
+    // collect canonical `(MapKey, Value)` pairs if needed, or encode directly when `K` matches.
+    // Using a `BTreeMap<MapKey, Value>` ensures canonical `MapKey` ordering without duplicating
+    // if `K` already orders identically; however to guarantee canonical `MapKey` order for any `K`,
+    // build a sorted `Vec<(MapKey, Value)>` in one pass with no intermediate tree nodes.
+    let mut canonical: Vec<(MapKey, Value)> = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        canonical.push((k.clone().into(), v.clone().into()));
+    }
+    canonical.sort_by(|(a, _), (b, _)| a.cmp(b));
+    canonical.dedup_by(|(a, _), (b, _)| a == b);
+    check_map_depth(0, "LoamMap")?;
+    put_len(&mut buf, canonical.len())?;
+    for (key, val) in &canonical {
+        encode_map_key(&mut buf, key)?;
+        encode_value_depth(&mut buf, val, 1)?;
+    }
     Ok(buf)
 }
 
@@ -379,7 +413,16 @@ fn decode_value_depth(reader: &mut BinaryReader<'_>, depth: usize) -> Result<Val
             ))),
         },
         VALUE_TAG_INTEGER => Ok(Value::Integer(reader.read_i64()?)),
-        VALUE_TAG_REAL => Ok(Value::Real(f64::from_bits(reader.read_u64()?))),
+        VALUE_TAG_REAL => {
+            let bits = reader.read_u64()?;
+            let float = f64::from_bits(bits);
+            if bits != Value::canonical_f64_bits(float) {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "non-canonical f64 bit pattern 0x{bits:016x}"
+                )));
+            }
+            Ok(Value::Real(float))
+        }
         VALUE_TAG_TEXT => Ok(Value::Text(reader.read_str()?)),
         VALUE_TAG_BYTES => Ok(Value::Bytes(reader.read_vec()?)),
         VALUE_TAG_MAP => Ok(Value::Map(decode_map_entries_depth(reader, depth)?)),
@@ -449,8 +492,15 @@ fn decode_map_delta_depth(
     };
     let count = reader.read_u32()? as usize;
     let mut ops = BTreeMap::new();
+    let mut prev_key: Option<MapKey> = None;
     for _ in 0..count {
         let key = decode_map_key(reader)?;
+        if prev_key.as_ref().is_some_and(|p| p >= &key) {
+            return Err(CoreError::InvalidEncoding(
+                "MapDelta keys must be strictly sorted and deduplicated".to_string(),
+            ));
+        }
+        prev_key = Some(key.clone());
         let op = match reader.read_u8()? {
             MAP_OP_TAG_REMOVE => MapOp::Remove,
             MAP_OP_TAG_SET => MapOp::Set(decode_value_depth(reader, depth + 1)?),
@@ -472,8 +522,11 @@ fn decode_map_delta_depth(
 ///
 /// Returns [`CoreError::InvalidEncoding`] if `parents.len()` exceeds `u32::MAX`.
 pub fn encode_parents(parents: &[Cid]) -> Result<Vec<u8>, CoreError> {
-    let mut buf = Vec::with_capacity(4 + parents.len() * 32);
-    put_len(&mut buf, parents.len())?;
+    let len_u32 = u32::try_from(parents.len()).map_err(|_| {
+        CoreError::InvalidEncoding(format!("length {} exceeds u32::MAX", parents.len()))
+    })?;
+    let mut buf = Vec::with_capacity(4usize.saturating_add(parents.len().saturating_mul(32)));
+    put_u32(&mut buf, len_u32);
     for parent in parents {
         buf.extend_from_slice(&parent.0);
     }
@@ -517,7 +570,7 @@ pub(crate) fn read_cid_vec(
 pub fn decode_parents(bytes: &[u8]) -> Result<Vec<Cid>, CoreError> {
     let mut reader = BinaryReader::new(bytes);
     let count = reader.read_u32()? as usize;
-    let out = read_cid_vec(&mut reader, count, false)?;
+    let out = read_cid_vec(&mut reader, count, true)?;
     if !reader.is_empty() {
         return Err(CoreError::InvalidEncoding(
             "trailing bytes in parents_blob".to_string(),
@@ -555,9 +608,12 @@ pub fn encode_frontier(frontier: &[Cid]) -> Result<Vec<u8>, CoreError> {
         Cow::Owned(sorted)
     };
 
-    let mut buf = Vec::with_capacity(1 + 4 + canonical.len() * 32);
+    let len_u32 = u32::try_from(canonical.len()).map_err(|_| {
+        CoreError::InvalidEncoding(format!("length {} exceeds u32::MAX", canonical.len()))
+    })?;
+    let mut buf = Vec::with_capacity(5usize.saturating_add(canonical.len().saturating_mul(32)));
     buf.push(FRONTIER_WIRE_VERSION);
-    put_len(&mut buf, canonical.len())?;
+    put_u32(&mut buf, len_u32);
     for cid in canonical.iter() {
         buf.extend_from_slice(&cid.0);
     }
@@ -602,7 +658,17 @@ pub(crate) fn encode_event_block_body(
     buf: &mut Vec<u8>,
     block: &EventBlock,
 ) -> Result<(), CoreError> {
-    block.verify()?;
+    if !block.parents.windows(2).all(|w| w[0] < w[1]) {
+        return Err(CoreError::InvalidEncoding(
+            "EventBlock parents must be strictly sorted and deduplicated".to_string(),
+        ));
+    }
+    let ops = encode_mutations(&block.mutations)?;
+    let computed_cid =
+        EventBlock::compute_cid_from_parts(&block.parents, &ops, block.hlc_ts, block.node_id)?;
+    if computed_cid != block.cid {
+        return Err(CoreError::CidMismatch);
+    }
     buf.extend_from_slice(&block.cid.0);
     buf.extend_from_slice(&block.hlc_ts.to_bytes());
     buf.extend_from_slice(&block.node_id.0);
@@ -610,7 +676,6 @@ pub(crate) fn encode_event_block_body(
     for parent in &block.parents {
         buf.extend_from_slice(&parent.0);
     }
-    let ops = encode_mutations(&block.mutations)?;
     put_bytes(buf, &ops)?;
     Ok(())
 }
@@ -622,19 +687,21 @@ pub(crate) fn decode_event_block_body(
     let hlc_ts = Hlc::from_bytes(reader.read_array::<10>()?);
     let node_id = NodeId(reader.read_array::<32>()?);
     let parent_count = reader.read_u32()? as usize;
-    let parents = read_cid_vec(reader, parent_count, false)?;
+    let parents = read_cid_vec(reader, parent_count, true)?;
     let ops_len = reader.read_u32()? as usize;
     let ops_slice = reader.read_exact(ops_len)?;
     let mutations = decode_mutations(ops_slice)?;
-    let block = EventBlock {
+    let computed_cid = EventBlock::compute_cid_from_parts(&parents, ops_slice, hlc_ts, node_id)?;
+    if computed_cid != cid {
+        return Err(CoreError::CidMismatch);
+    }
+    Ok(EventBlock {
         cid,
         parents,
         mutations,
         hlc_ts,
         node_id,
-    };
-    block.verify()?;
-    Ok(block)
+    })
 }
 
 /// Encodes a single verified [`EventBlock`] into canonical, versioned wire bytes.
@@ -705,6 +772,49 @@ pub fn decode_event_block(bytes: &[u8]) -> Result<EventBlock, CoreError> {
     Ok(block)
 }
 
+/// Verifies the outer envelope framing, header `(cid, hlc_ts)`, strictly ordered `parents_blob`,
+/// and canonical SHA-256 `Cid` digest of a single encoded [`EventBlock`] frame without parsing
+/// the opaque `ops_bytes` payload.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if framing, version, `parents`, or trailing bytes are
+/// invalid, or [`CoreError::CidMismatch`] if the header `(cid, hlc_ts)` or SHA-256 preimage
+/// disagrees with the wire bytes.
+pub fn verify_event_block_envelope_header(
+    expected_cid: Cid,
+    expected_hlc: Hlc,
+    bytes: &[u8],
+) -> Result<(), CoreError> {
+    let mut reader = BinaryReader::new(bytes);
+    let version = reader.read_u8()?;
+    if version != EVENT_BLOCK_WIRE_VERSION {
+        return Err(CoreError::InvalidEncoding(format!(
+            "unsupported EventBlock wire version {version}"
+        )));
+    }
+    let cid = Cid(reader.read_array::<32>()?);
+    let hlc_ts = Hlc::from_bytes(reader.read_array::<10>()?);
+    if cid != expected_cid || hlc_ts != expected_hlc {
+        return Err(CoreError::CidMismatch);
+    }
+    let node_id = NodeId(reader.read_array::<32>()?);
+    let parent_count = reader.read_u32()? as usize;
+    let parents = read_cid_vec(&mut reader, parent_count, true)?;
+    let ops_len = reader.read_u32()? as usize;
+    let ops_slice = reader.read_exact(ops_len)?;
+    if !reader.is_empty() {
+        return Err(CoreError::InvalidEncoding(
+            "trailing bytes in EventBlock payload".to_string(),
+        ));
+    }
+    let computed = EventBlock::compute_cid_from_parts(&parents, ops_slice, hlc_ts, node_id)?;
+    if computed != cid {
+        return Err(CoreError::CidMismatch);
+    }
+    Ok(())
+}
+
 /// Encodes a slice of verified [`EventBlock`]s into a canonical, versioned binary batch frame,
 /// preserving the caller's slice order.
 ///
@@ -723,9 +833,14 @@ pub fn decode_event_block(bytes: &[u8]) -> Result<EventBlock, CoreError> {
 ///
 /// Returns [`CoreError`] if any block fails verification or if counts/payloads exceed `u32::MAX`.
 pub fn encode_event_blocks(blocks: &[EventBlock]) -> Result<Vec<u8>, CoreError> {
-    let mut buf = Vec::with_capacity(1 + 4 + blocks.len() * MIN_EVENT_BLOCK_BODY_BYTES);
+    let len_u32 = u32::try_from(blocks.len()).map_err(|_| {
+        CoreError::InvalidEncoding(format!("length {} exceeds u32::MAX", blocks.len()))
+    })?;
+    let mut buf = Vec::with_capacity(
+        5usize.saturating_add(blocks.len().saturating_mul(MIN_EVENT_BLOCK_BODY_BYTES)),
+    );
     buf.push(EVENT_BLOCK_BATCH_WIRE_VERSION);
-    put_len(&mut buf, blocks.len())?;
+    put_u32(&mut buf, len_u32);
     for block in blocks {
         encode_event_block_body(&mut buf, block)?;
     }
@@ -786,8 +901,18 @@ fn encode_fields(buf: &mut Vec<u8>, fields: &BTreeMap<String, Value>) -> Result<
 fn decode_fields(reader: &mut BinaryReader<'_>) -> Result<BTreeMap<String, Value>, CoreError> {
     let field_count = reader.read_u32()? as usize;
     let mut fields = BTreeMap::new();
+    let mut prev_name: Option<String> = None;
     for _ in 0..field_count {
         let field_name = reader.read_str()?;
+        if prev_name
+            .as_deref()
+            .is_some_and(|p| p >= field_name.as_str())
+        {
+            return Err(CoreError::InvalidEncoding(
+                "DocOp field names must be strictly sorted and deduplicated".to_string(),
+            ));
+        }
+        prev_name = Some(field_name.clone());
         let val = decode_value(reader)?;
         fields.insert(field_name, val);
     }
@@ -839,9 +964,17 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> 
     let mut reader = BinaryReader::new(bytes);
     let count = reader.read_u32()? as usize;
     let mut map = BTreeMap::new();
+    let mut prev_id: Option<Id> = None;
     for _ in 0..count {
         let collection = reader.read_str()?;
         let id = reader.read_str()?;
+        let key = Id::raw(collection, id);
+        if prev_id.as_ref().is_some_and(|p| p >= &key) {
+            return Err(CoreError::InvalidEncoding(
+                "EventBlock mutation keys must be strictly sorted and deduplicated".to_string(),
+            ));
+        }
+        prev_id = Some(key.clone());
         let op = match reader.read_u8()? {
             DOC_OP_TAG_DELETE_DOC => DocOp::DeleteDoc,
             DOC_OP_TAG_UPSERT => DocOp::Upsert(decode_fields(&mut reader)?),
@@ -849,8 +982,19 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> 
                 let fields = decode_fields(&mut reader)?;
                 let map_count = reader.read_u32()? as usize;
                 let mut maps = BTreeMap::new();
+                let mut prev_map_field: Option<String> = None;
                 for _ in 0..map_count {
                     let field_name = reader.read_str()?;
+                    if prev_map_field
+                        .as_deref()
+                        .is_some_and(|p| p >= field_name.as_str())
+                    {
+                        return Err(CoreError::InvalidEncoding(
+                            "DocOp::Patch map field names must be strictly sorted and deduplicated"
+                                .to_string(),
+                        ));
+                    }
+                    prev_map_field = Some(field_name.clone());
                     if fields.contains_key(&field_name) {
                         return Err(CoreError::InvalidEncoding(format!(
                             "DocOp::Patch field '{field_name}' appears in both fields and maps"
@@ -867,7 +1011,7 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> 
                 )));
             }
         };
-        map.insert(Id::raw(collection, id), op);
+        map.insert(key, op);
     }
     if !reader.is_empty() {
         return Err(CoreError::InvalidEncoding(

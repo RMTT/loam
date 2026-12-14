@@ -102,9 +102,9 @@ Its internal modules divide into seven areas:
 - `schema.rs` and `document.rs` create `STRICT` Present Tables, non-unique B-tree indexes, and `<collection>_meta` views, and apply additive `ALTER TABLE ADD COLUMN` and `CREATE INDEX` changes when `register()` runs.
 - `hooks.rs` connects SQLite's C preupdate and rollback callbacks to Rust without holding mutex guards across SQLite calls.
 - `doc_state.rs`, `map_state.rs`, `bitpack.rs`, and `storage.rs` manage inline `DocStamps`, value-free `MapStampNode` trees under `FLAG_HAS_MAP_META`, dormant `DocState` records for tombstones and incomplete `NOT NULL` Documents, `PeerCache` interning, and size-guarded zstd history framing.
-- `reactor/mod.rs`, `reactor/dag.rs`, and `reactor/materialize.rs` implement the Pipelined Causal Reactor. They handle `ingest_blocks`, `materialize_step`, `flush_reactor`, startup `PendingPool` rehydration, per-column and recursive `LoamMap` LWW materialization, `NOT NULL`-safe delete and revival, partial-root withholding, and the optional `std::thread` background WAL worker with 50-block and 25ms micro-batching.
+- `reactor/mod.rs`, `reactor/dag.rs`, and `reactor/materialize.rs` implement the Pipelined Causal Reactor. They handle `ingest_blocks`, `materialize_step`, `flush_reactor`, startup `PendingPool` rehydration, automatic re-admission of quarantined post-horizon blocks once missing parents arrive, per-column and recursive `LoamMap` LWW materialization, `NOT NULL`-safe delete and revival, partial-root withholding, and the optional `std::thread` background WAL worker with 50-block and 25ms micro-batching.
 - `mst_store.rs` stores base-16 MST nodes in normal SQLite tables with a 512-node LRU cache, pinned right-spine ancestors, and linear startup verification and rebuild.
-- `query.rs` and `sql.rs` provide the typed and raw `Query` builder, a re-entrant `PRAGMA query_only = ON` guard, and a single-pass SQL tokenizer that blocks mutations to `_loam_*` columns, internal tables, and transaction-control statements.
+- `query.rs` and `sql.rs` provide the typed and raw `Query` builder, a re-entrant `PRAGMA query_only = ON` guard, and defense-in-depth SQL protection combining a single-pass SQL tokenizer, a per-statement SQLite `authorizer` allowlist, and statement savepoint rollback to block mutations to `_loam_*` columns, internal tables, DDL/connection-state SQL, `OR ROLLBACK`/`OR FAIL`, and transaction-control statements.
 
 #### Operations to storage mapping
 
@@ -118,7 +118,7 @@ Its internal modules divide into seven areas:
 | `sync_root_hash`, `mst_range`, and `rebuild_mst` | Off | `_loam_meta` (`mst_meta`) and `_mst_nodes`, plus `_loam_history_log` during rebuild. |
 | `db.sync().frontier()`, `export_since`, `export_cids` | Off | `_loam_meta` (`materialized_frontier`) and `_loam_history_log` ordered by `(hlc_ts, cid)`. |
 | `db.sync().load_blocks` | Off | `_loam_peers`, `_loam_history_log`, `_mst_nodes`, `<collection>`, `_loam_dormant_state`, and `_loam_meta` via the causal reactor. |
-| `db.sync().initiate()`, `responder()`, `step()` | Off | `_loam_meta` (`mst_meta`), `_mst_nodes`, `_loam_history_log`, and full causal reactor materialization per chunk. |
+| `db.sync().initiate()`, `responder()`, `step()` | Off | `_loam_meta` (`mst_meta`), `_mst_nodes`, `_loam_history_log`, and full causal reactor materialization per chunk (enforcing phase order, round/request limits, and optional `max_clock_drift_ms`). |
 | `ingest_blocks` | Off | `_loam_peers`, `_loam_history_log` with `is_materialized = 0`, `_mst_nodes`, and `_loam_meta`. |
 | `materialize_step`, `flush_reactor`, and background WAL worker | Off | `<collection>` inline `_loam_*` and domain columns, `_loam_peers`, `_loam_dormant_state`, `_loam_history_log` with `is_materialized = 1`, and `_loam_meta`. |
 
@@ -126,11 +126,11 @@ Its internal modules divide into seven areas:
 
 ### 4.1. Embedded SQLite database
 
-Each replica stores all durable state in an embedded SQLite 3 database bundled through `rusqlite`. File-backed databases run in WAL mode with `busy_timeout = 5000`, `synchronous` defaulting to `NORMAL`, and `wal_autocheckpoint` defaulting to 4000 pages through `LoamConfig`. Tests and ephemeral replicas can also open in-memory databases.
+Each replica stores all durable state in an embedded SQLite 3 database bundled through `rusqlite`. File-backed databases run in WAL mode with `busy_timeout = 5000`, `synchronous` defaulting to `NORMAL`, `wal_autocheckpoint` defaulting to 4000 pages, and optional bounded remote clock drift (`max_clock_drift_ms`) through `LoamConfig`. Tests and ephemeral replicas can also open in-memory databases.
 
 The database contains eight table and view structures:
 
-- `<collection>` is a `STRICT` Present Table. Column 0 is `_id TEXT PRIMARY KEY NOT NULL`. Replicated Collections place `_loam_hlc`, `_loam_peer`, `_loam_flags`, and `_loam_deltas` at columns 1 through 4, followed by declared domain fields starting at column 5. `LoamMap` fields store canonical binary `BLOB`s. Local-only Collections omit the four `_loam_*` columns.
+- `<collection>` is a `STRICT` Present Table. Column 0 is `_id TEXT PRIMARY KEY NOT NULL CHECK(length("_id") > 0)`. Replicated Collections place `_loam_hlc`, `_loam_peer`, `_loam_flags`, and `_loam_deltas` at columns 1 through 4, followed by declared domain fields starting at column 5. `LoamMap` fields store canonical binary `BLOB`s. Local-only Collections omit the four `_loam_*` columns. During `apply_horizon`, stability projection scans all uncommitted (`(_loam_flags & 1) = 0`) delta rows and uncommitted dormant rows (`is_stable = 0`) so hot documents flatten pre-horizon tombstones cleanly; `export_snapshot` rejects unmaterialized blocks at or below `horizon_hlc`.
 - `<collection>_meta` is a SQL view created for replicated Collections. It joins `<collection>` with `_loam_peers` to expose `_id`, `updated_hlc`, `updated_by`, and `is_stable` without SQLite user-defined functions.
 - `_loam_peers` is a `STRICT` table that maps each 32-byte `node_id` to an integer `peer_id`.
 - `_loam_dormant_state` is a `STRICT, WITHOUT ROWID` table keyed by `(collection_id, doc_id)`. It holds full `DocState` blobs only for tombstoned Documents and incomplete `NOT NULL` Documents. Live Documents have no rows in this table.

@@ -18,8 +18,8 @@ use crate::schema::{
 };
 use crate::storage::{
     CollectionCatalog, DocMetaStore, delete_meta_keys, load_history_blocks_after_hlc,
-    load_meta_bytes, load_rejected_blocks, update_inline_meta_row, upsert_meta_bytes,
-    with_immediate_tx,
+    load_history_blocks_after_hlc_limit, load_meta_bytes, load_rejected_blocks,
+    update_inline_meta_row, upsert_meta_bytes, with_immediate_tx,
 };
 use crate::sync::IngestReport;
 
@@ -27,6 +27,7 @@ pub use snapshot::{CompactionReport, FastForwardReport};
 
 const META_AUTHORITY_ID: &str = "authority_id";
 const META_LAST_PULLED_SEQ: &str = "authority_last_pulled_seq";
+const META_LAST_PUSHED_HLC: &str = "authority_last_pushed_hlc";
 
 /// Read-only handle for inspecting pinned **Authority** identity, **Stability Horizon**,
 /// snapshot metadata, and `_loam_authority` consensus KV records against a SQLite snapshot
@@ -300,8 +301,9 @@ impl<'a> LoamAuthority<'a> {
         })
     }
 
-    /// Builds a [`RelayPushRequest`] containing all local/relayed **EventBlock**s strictly above
-    /// the current `horizon_hlc` in ascending `(hlc_ts, cid)` order, or `None` if none qualify.
+    /// Builds a [`RelayPushRequest`] containing all materialized local/relayed **EventBlock**s
+    /// strictly above the current `horizon_hlc` in ascending `(hlc_ts, cid)` order, or `None` if
+    /// none qualify.
     ///
     /// # Errors
     ///
@@ -315,6 +317,72 @@ impl<'a> LoamAuthority<'a> {
         let mut envelopes = Vec::with_capacity(blocks.len());
         for block in &blocks {
             envelopes.push(RelayBlockEnvelope::from_event_block(block)?);
+        }
+        Ok(Some(RelayPushRequest {
+            node_id: self.db.config().node_id,
+            blocks: envelopes,
+        }))
+    }
+
+    /// Returns the highest persisted `authority_last_pushed_hlc` cursor from `_loam_meta`
+    /// (`Hlc::ZERO` initially).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if `_loam_meta` cannot be read or contains malformed HLC bytes.
+    pub fn last_pushed_hlc(&self) -> Result<Hlc, LoamError> {
+        read_last_pushed_hlc(&self.db.conn)
+    }
+
+    /// Advances the persisted `authority_last_pushed_hlc` cursor to `max(prev, pushed_hlc)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if `_loam_meta` cannot be read or updated.
+    pub fn record_pushed_hlc(&mut self, pushed_hlc: Hlc) -> Result<(), LoamError> {
+        let _write_guard = self.db.reactor.lock_write();
+        with_immediate_tx(&self.db.conn, |conn| {
+            let prev = read_last_pushed_hlc(conn)?;
+            let next = prev.max(pushed_hlc);
+            upsert_meta_bytes(conn, META_LAST_PUSHED_HLC, &next.to_bytes())
+        })
+    }
+
+    /// Builds a bounded [`RelayPushRequest`] containing materialized **EventBlock**s with
+    /// `hlc_ts > after_hlc.unwrap_or(max(horizon_hlc, last_pushed_hlc))` capped at `max_blocks`
+    /// blocks and roughly `max_bytes` payload bytes (always admitting at least the first block so
+    /// oversized single blocks still make forward progress).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if `_loam_history_log` or binary block encoding fails.
+    pub fn prepare_push_batch(
+        &self,
+        after_hlc: Option<Hlc>,
+        max_blocks: usize,
+        max_bytes: usize,
+    ) -> Result<Option<RelayPushRequest>, LoamError> {
+        let after = match after_hlc {
+            Some(hlc) => hlc,
+            None => {
+                let horizon_hlc = self.horizon()?.map_or(Hlc::ZERO, |h| h.horizon_hlc);
+                horizon_hlc.max(self.last_pushed_hlc()?)
+            }
+        };
+        let blocks = load_history_blocks_after_hlc_limit(&self.db.conn, after, max_blocks.max(1))?;
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        let mut envelopes = Vec::with_capacity(blocks.len());
+        let mut total_bytes = 0usize;
+        for block in &blocks {
+            let env = RelayBlockEnvelope::from_event_block(block)?;
+            let entry_bytes = env.payload.len();
+            if !envelopes.is_empty() && total_bytes.saturating_add(entry_bytes) > max_bytes {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+            envelopes.push(env);
         }
         Ok(Some(RelayPushRequest {
             node_id: self.db.config().node_id,
@@ -390,9 +458,12 @@ impl<'a> LoamAuthority<'a> {
         for env in &resp.blocks {
             blocks.push(env.decode_event_block()?);
         }
-        let report = self.db.load_blocks_atomic(blocks)?;
+        let reactor = Arc::clone(&self.db.reactor);
+        let write_guard = reactor.lock_write();
+        let report = self
+            .db
+            .load_blocks_atomic_locked(&reactor, &write_guard, blocks)?;
 
-        let _write_guard = self.db.reactor.lock_write();
         with_immediate_tx(&self.db.conn, |conn| {
             let prev = read_last_pulled_seq(conn)?;
             if resp.next_seq > prev {
@@ -409,13 +480,14 @@ impl<'a> LoamAuthority<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if any record fails validation, `_loam/horizon` is deleted or would
-    /// regress, or SQLite persistence fails.
+    /// Returns [`LoamError`] if any record fails validation, `_loam/horizon` or `_loam/snapshot` is
+    /// deleted or would regress, or SQLite persistence fails.
     pub fn apply_records(&mut self, records: &[AuthorityRecord]) -> Result<(), LoamError> {
         if records.is_empty() {
             return Ok(());
         }
         let mut parsed_horizon_rec: Option<(u64, HorizonState)> = None;
+        let mut parsed_snapshot_rec: Option<(u64, SnapshotMeta)> = None;
         for rec in records {
             rec.validate()?;
             if rec.key == AUTHORITY_HORIZON_KEY {
@@ -436,77 +508,121 @@ impl<'a> LoamAuthority<'a> {
                 {
                     parsed_horizon_rec = Some((rec.version, parsed));
                 }
-            } else if rec.key == AUTHORITY_SNAPSHOT_KEY && !rec.deleted {
+            } else if rec.key == AUTHORITY_SNAPSHOT_KEY {
+                if rec.deleted {
+                    return Err(LoamError::Authority(
+                        "cannot delete '_loam/snapshot'".to_string(),
+                    ));
+                }
                 let raw = rec.value.as_deref().ok_or_else(|| {
                     LoamError::Authority("live '_loam/snapshot' record has NULL value".to_string())
                 })?;
-                let _: SnapshotMeta = serde_json::from_str(raw).map_err(|e| {
+                let parsed: SnapshotMeta = serde_json::from_str(raw).map_err(|e| {
                     LoamError::Authority(format!("invalid '_loam/snapshot' JSON: {e}"))
                 })?;
-            }
-        }
-
-        let advanced_hlc = self.with_authority_write_tx(|db| {
-            let conn = &db.conn;
-            let (old_version, old_horizon) = read_horizon_row(conn)?;
-            let old_hlc = old_horizon.map_or(Hlc::ZERO, |h| h.horizon_hlc);
-
-            if let Some((new_ver, new_horizon)) = parsed_horizon_rec
-                && new_ver >= old_version.unwrap_or(0)
-                && new_horizon.horizon_hlc < old_hlc
-            {
-                return Err(LoamError::Authority(format!(
-                    "cannot regress Stability Horizon from {:?} to {:?}",
-                    old_hlc, new_horizon.horizon_hlc
-                )));
-            }
-
-            {
-                let mut stmt = conn.prepare_cached(
-                    "INSERT INTO _loam_authority (key, version, deleted, value)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(key) DO UPDATE SET
-                         version = excluded.version,
-                         deleted = excluded.deleted,
-                         value = excluded.value
-                     WHERE excluded.version >= _loam_authority.version",
-                )?;
-                for rec in records {
-                    let version_i64 = i64::try_from(rec.version).map_err(|_| {
-                        LoamError::Authority(format!(
-                            "AuthorityRecord version {} exceeds i64::MAX",
-                            rec.version
-                        ))
-                    })?;
-                    stmt.execute(params![
-                        rec.key,
-                        version_i64,
-                        i64::from(rec.deleted),
-                        rec.value.as_deref(),
-                    ])?;
+                if parsed_snapshot_rec
+                    .as_ref()
+                    .is_none_or(|(prev_v, _)| rec.version >= *prev_v)
+                {
+                    parsed_snapshot_rec = Some((rec.version, parsed));
                 }
             }
-
-            let (_, updated_horizon) = read_horizon_row(conn)?;
-            let new_hlc = updated_horizon.map_or(Hlc::ZERO, |h| h.horizon_hlc);
-            if new_hlc > old_hlc && new_hlc > Hlc::ZERO {
-                let doc_meta = db
-                    .cache
-                    .doc_meta
-                    .ensure_loaded(|| DocMetaStore::load(conn))?;
-                project_horizon_stability_in_tx(conn, &db.catalog, doc_meta, new_hlc)?;
-                return Ok(Some(new_hlc));
-            }
-            Ok(None)
-        })?;
-        if let Some(hlc) = advanced_hlc {
-            self.db.cache.hlc.observe(hlc);
         }
-        Ok(())
+
+        self.with_authority_write_tx_post(
+            |db| {
+                let conn = &db.conn;
+                let (old_version, old_horizon) = read_horizon_row(conn)?;
+                let old_hlc = old_horizon.as_ref().map_or(Hlc::ZERO, |h| h.horizon_hlc);
+                let (old_snap_version, old_snap_meta) = read_snapshot_row(conn)?;
+                let old_snap_hlc = old_snap_meta.map_or(Hlc::ZERO, |s| s.horizon_hlc);
+
+                if let Some((new_ver, new_snap)) = parsed_snapshot_rec
+                    && new_ver >= old_snap_version.unwrap_or(0)
+                    && new_snap.horizon_hlc < old_snap_hlc
+                {
+                    return Err(LoamError::Authority(format!(
+                        "cannot regress '_loam/snapshot' horizon from {:?} to {:?}",
+                        old_snap_hlc, new_snap.horizon_hlc
+                    )));
+                }
+
+                let mut preserve_horizon_value: Option<String> = None;
+                if let Some((new_ver, new_horizon)) = parsed_horizon_rec
+                    && new_ver >= old_version.unwrap_or(0)
+                    && new_horizon.horizon_hlc < old_hlc
+                {
+                    if old_version == Some(0)
+                        && let Some(ref existing) = old_horizon
+                    {
+                        preserve_horizon_value =
+                            Some(serde_json::to_string(existing).map_err(|e| {
+                                LoamError::Authority(format!(
+                                    "failed to serialize HorizonState: {e}"
+                                ))
+                            })?);
+                    } else {
+                        return Err(LoamError::Authority(format!(
+                            "cannot regress Stability Horizon from {:?} to {:?}",
+                            old_hlc, new_horizon.horizon_hlc
+                        )));
+                    }
+                }
+
+                {
+                    let mut stmt = conn.prepare_cached(
+                        "INSERT INTO _loam_authority (key, version, deleted, value)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(key) DO UPDATE SET
+                             version = excluded.version,
+                             deleted = excluded.deleted,
+                             value = excluded.value
+                         WHERE excluded.version >= _loam_authority.version",
+                    )?;
+                    for rec in records {
+                        let version_i64 = i64::try_from(rec.version).map_err(|_| {
+                            LoamError::Authority(format!(
+                                "AuthorityRecord version {} exceeds i64::MAX",
+                                rec.version
+                            ))
+                        })?;
+                        let val_override = if rec.key == AUTHORITY_HORIZON_KEY {
+                            preserve_horizon_value.as_deref().or(rec.value.as_deref())
+                        } else {
+                            rec.value.as_deref()
+                        };
+                        stmt.execute(params![
+                            rec.key,
+                            version_i64,
+                            i64::from(rec.deleted),
+                            val_override,
+                        ])?;
+                    }
+                }
+
+                let (_, updated_horizon) = read_horizon_row(conn)?;
+                let new_hlc = updated_horizon.map_or(Hlc::ZERO, |h| h.horizon_hlc);
+                if new_hlc > old_hlc && new_hlc > Hlc::ZERO {
+                    let doc_meta = db
+                        .cache
+                        .doc_meta
+                        .ensure_loaded(|| DocMetaStore::load(conn))?;
+                    project_horizon_stability_in_tx(conn, &db.catalog, doc_meta, new_hlc)?;
+                    return Ok(Some(new_hlc));
+                }
+                Ok(None)
+            },
+            |db, advanced_hlc| {
+                if let Some(hlc) = advanced_hlc {
+                    db.cache.hlc.observe(hlc);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Updates `_loam/horizon` in `_loam_authority` and incrementally projects `is_stable = 1`
-    /// across `_loam_history_log`, live replicated **Present Table** rows (`_loam_hlc <= T`), and
+    /// across `_loam_history_log`, live replicated **Present Table** rows, and
     /// `_loam_dormant_state`.
     ///
     /// # Errors
@@ -517,50 +633,67 @@ impl<'a> LoamAuthority<'a> {
         let horizon_json = serde_json::to_string(&horizon)
             .map_err(|e| LoamError::Authority(format!("failed to serialize HorizonState: {e}")))?;
 
-        self.with_authority_write_tx(|db| {
-            let conn = &db.conn;
-            let (existing_version, existing_horizon) = read_horizon_row(conn)?;
-            let old_hlc = existing_horizon.map_or(Hlc::ZERO, |h| h.horizon_hlc);
-            if horizon.horizon_hlc < old_hlc {
-                return Err(LoamError::Authority(format!(
-                    "cannot regress Stability Horizon from {:?} to {:?}",
-                    old_hlc, horizon.horizon_hlc
-                )));
-            }
+        self.with_authority_write_tx_post(
+            |db| {
+                let conn = &db.conn;
+                let (existing_version, existing_horizon) = read_horizon_row(conn)?;
+                let old_hlc = existing_horizon.map_or(Hlc::ZERO, |h| h.horizon_hlc);
+                if horizon.horizon_hlc < old_hlc {
+                    return Err(LoamError::Authority(format!(
+                        "cannot regress Stability Horizon from {:?} to {:?}",
+                        old_hlc, horizon.horizon_hlc
+                    )));
+                }
 
-            let store_version = existing_version.unwrap_or(0);
-            let version_i64 = i64::try_from(store_version).map_err(|_| {
-                LoamError::Authority(format!(
-                    "horizon record version {store_version} exceeds i64::MAX"
-                ))
-            })?;
-            conn.execute(
-                "INSERT INTO _loam_authority (key, version, deleted, value)
-                 VALUES (?1, ?2, 0, ?3)
-                 ON CONFLICT(key) DO UPDATE SET
-                     version = excluded.version,
-                     deleted = 0,
-                     value = excluded.value",
-                params![AUTHORITY_HORIZON_KEY, version_i64, horizon_json],
-            )?;
+                let store_version = existing_version.unwrap_or(0);
+                let version_i64 = i64::try_from(store_version).map_err(|_| {
+                    LoamError::Authority(format!(
+                        "horizon record version {store_version} exceeds i64::MAX"
+                    ))
+                })?;
+                conn.execute(
+                    "INSERT INTO _loam_authority (key, version, deleted, value)
+                     VALUES (?1, ?2, 0, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                         version = excluded.version,
+                         deleted = 0,
+                         value = excluded.value",
+                    params![AUTHORITY_HORIZON_KEY, version_i64, horizon_json],
+                )?;
 
-            if horizon.horizon_hlc > Hlc::ZERO {
-                let doc_meta = db
-                    .cache
-                    .doc_meta
-                    .ensure_loaded(|| DocMetaStore::load(conn))?;
-                project_horizon_stability_in_tx(conn, &db.catalog, doc_meta, horizon.horizon_hlc)?;
-            }
-            Ok(())
-        })?;
-        self.db.cache.hlc.observe(horizon.horizon_hlc);
-        Ok(())
+                if horizon.horizon_hlc > Hlc::ZERO {
+                    let doc_meta = db
+                        .cache
+                        .doc_meta
+                        .ensure_loaded(|| DocMetaStore::load(conn))?;
+                    project_horizon_stability_in_tx(
+                        conn,
+                        &db.catalog,
+                        doc_meta,
+                        horizon.horizon_hlc,
+                    )?;
+                }
+                Ok(())
+            },
+            |db, ()| {
+                db.cache.hlc.observe(horizon.horizon_hlc);
+                Ok(())
+            },
+        )
     }
 
     pub(super) fn with_authority_write_tx<T>(
         &mut self,
         f: impl FnOnce(&mut LoamDb) -> Result<T, LoamError>,
     ) -> Result<T, LoamError> {
+        self.with_authority_write_tx_post(f, |_db, val| Ok(val))
+    }
+
+    pub(super) fn with_authority_write_tx_post<T, U>(
+        &mut self,
+        f: impl FnOnce(&mut LoamDb) -> Result<T, LoamError>,
+        post_commit: impl FnOnce(&mut LoamDb, T) -> Result<U, LoamError>,
+    ) -> Result<U, LoamError> {
         let reactor = Arc::clone(&self.db.reactor);
         let _write_guard = reactor.lock_write();
         self.db.conn.execute_batch("BEGIN IMMEDIATE;")?;
@@ -575,7 +708,7 @@ impl<'a> LoamAuthority<'a> {
                     self.db.recover_after_rollback();
                     return Err(LoamError::Sqlite(err));
                 }
-                Ok(val)
+                post_commit(self.db, val)
             }
             Err(err) => {
                 let _ = self.db.conn.execute_batch("ROLLBACK;");
@@ -585,9 +718,9 @@ impl<'a> LoamAuthority<'a> {
         }
     }
 
-    /// Clears all `_loam_authority` rows and removes `authority_id` and
-    /// `authority_last_pulled_seq` from `_loam_meta` atomically while leaving all local
-    /// **Present Table**s, history, and **MST** state intact.
+    /// Clears all `_loam_authority` rows and removes `authority_id`,
+    /// `authority_last_pulled_seq`, and `authority_last_pushed_hlc` from `_loam_meta` atomically
+    /// while leaving all local **Present Table**s, history, and **MST** state intact.
     ///
     /// # Errors
     ///
@@ -596,7 +729,14 @@ impl<'a> LoamAuthority<'a> {
         let _write_guard = self.db.reactor.lock_write();
         with_immediate_tx(&self.db.conn, |conn| {
             conn.execute("DELETE FROM _loam_authority", [])?;
-            delete_meta_keys(conn, &[META_AUTHORITY_ID, META_LAST_PULLED_SEQ])?;
+            delete_meta_keys(
+                conn,
+                &[
+                    META_AUTHORITY_ID,
+                    META_LAST_PULLED_SEQ,
+                    META_LAST_PUSHED_HLC,
+                ],
+            )?;
             Ok(())
         })
     }
@@ -643,6 +783,13 @@ fn read_last_pulled_seq(conn: &Connection) -> Result<u64, LoamError> {
     Ok(u64::from_be_bytes(arr))
 }
 
+fn read_last_pushed_hlc(conn: &Connection) -> Result<Hlc, LoamError> {
+    let Some(bytes) = load_meta_bytes(conn, META_LAST_PUSHED_HLC)? else {
+        return Ok(Hlc::ZERO);
+    };
+    Ok(Hlc::from_slice(&bytes)?)
+}
+
 fn pin_authority_id_in_tx(conn: &Connection, authority_id: &str) -> Result<(), LoamError> {
     if let Some(existing) = read_authority_id(conn)? {
         if existing != authority_id {
@@ -671,6 +818,23 @@ pub(super) fn read_horizon_row(
     })?;
     let parsed: HorizonState = serde_json::from_str(&raw)
         .map_err(|e| LoamError::Authority(format!("invalid '_loam/horizon' JSON: {e}")))?;
+    Ok((Some(version), Some(parsed)))
+}
+
+fn read_snapshot_row(conn: &Connection) -> Result<(Option<u64>, Option<SnapshotMeta>), LoamError> {
+    let reader = LoamAuthorityReader::new(conn);
+    let Some(rec) = reader.consensus_get(AUTHORITY_SNAPSHOT_KEY)? else {
+        return Ok((None, None));
+    };
+    let version = rec.version;
+    if rec.deleted {
+        return Ok((Some(version), None));
+    }
+    let raw = rec.value.ok_or_else(|| {
+        LoamError::Authority("live '_loam/snapshot' record has NULL value".to_string())
+    })?;
+    let parsed: SnapshotMeta = serde_json::from_str(&raw)
+        .map_err(|e| LoamError::Authority(format!("invalid '_loam/snapshot' JSON: {e}")))?;
     Ok((Some(version), Some(parsed)))
 }
 
@@ -716,17 +880,17 @@ fn project_horizon_stability_in_tx(
         conn.execute(&fast_sql, params![horizon_bytes.as_slice()])?;
 
         // Delta rows (`_loam_deltas IS NOT NULL`) decode inline stamps, promote stamps <= T, and
-        // re-encode `_loam_flags` / `_loam_deltas`.
+        // re-encode `_loam_flags` / `_loam_deltas`. Scan all rows with `(_loam_flags & 1) = 0` so
+        // hot documents touched after `T` still promote pre-horizon fields and tombstones.
         let select_sql = format!(
             "SELECT \"{DOC_ID_COLUMN}\", \"{LOAM_HLC_COLUMN}\", \"{LOAM_PEER_COLUMN}\", \"{LOAM_FLAGS_COLUMN}\", \"{LOAM_DELTAS_COLUMN}\"
-             FROM \"{table}\"
-             WHERE \"{LOAM_HLC_COLUMN}\" <= ?1
-               AND (\"{LOAM_FLAGS_COLUMN}\" & 1) = 0
+             FROM \"main\".\"{table}\"
+             WHERE (\"{LOAM_FLAGS_COLUMN}\" & 1) = 0
                AND \"{LOAM_DELTAS_COLUMN}\" IS NOT NULL"
         );
         let rows: Vec<(String, InlineMetaRow)> = {
             let mut stmt = conn.prepare(&select_sql)?;
-            let mapped = stmt.query_map(params![horizon_bytes.as_slice()], |r| {
+            let mapped = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
@@ -760,17 +924,16 @@ fn project_horizon_stability_in_tx(
         }
     }
 
-    // 3. Incrementally update `_loam_dormant_state` rows with `updated_hlc <= T` and `is_stable = 0`.
+    // 3. Incrementally update tentative `_loam_dormant_state` rows (`is_stable = 0`) regardless
+    //    of `updated_hlc` so hot dormant documents also flatten pre-horizon entries.
     if doc_meta.has_dormant {
         let dormant_rows: Vec<(i64, String, Vec<u8>)> = {
             let mut stmt = conn.prepare_cached(
                 "SELECT collection_id, doc_id, state_blob
                  FROM _loam_dormant_state
-                 WHERE updated_hlc <= ?1 AND is_stable = 0",
+                 WHERE is_stable = 0",
             )?;
-            let mapped = stmt.query_map(params![horizon_bytes.as_slice()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let mut out = Vec::new();
             for item in mapped {
                 out.push(item?);

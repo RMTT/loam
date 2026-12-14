@@ -213,7 +213,14 @@ impl CollectionSchema {
         let mut seen_indexes = std::collections::HashSet::new();
         for idx in &self.indexes {
             validate_ident(&idx.name, "index")?;
-            if !seen_indexes.insert(idx.name.to_ascii_lowercase()) {
+            let lower_idx = idx.name.to_ascii_lowercase();
+            if lower_idx.starts_with("idx_loam_") || lower_idx.starts_with("sqlite_") {
+                return Err(LoamError::InvalidSchema(format!(
+                    "index name '{}' in Collection '{}' uses a reserved prefix",
+                    idx.name, self.name
+                )));
+            }
+            if !seen_indexes.insert(lower_idx) {
                 return Err(LoamError::InvalidSchema(format!(
                     "duplicate index '{}' in Collection '{}' (SQLite index names are case-insensitive)",
                     idx.name, self.name
@@ -241,13 +248,23 @@ impl CollectionSchema {
     /// Generates `CREATE TABLE ... STRICT`, `CREATE INDEX`, and `CREATE VIEW <collection>_meta`.
     #[must_use]
     pub fn ddl_statements(&self) -> Vec<String> {
+        self.build_ddl_statements(true)
+    }
+
+    pub(crate) fn ddl_statements_for_create(&self) -> Vec<String> {
+        self.build_ddl_statements(false)
+    }
+
+    fn build_ddl_statements(&self, if_not_exists: bool) -> Vec<String> {
         let extra_meta_cols = if self.replicated {
             REPLICATED_META_COLUMNS.len()
         } else {
             0
         };
         let mut col_defs = Vec::with_capacity(1 + extra_meta_cols + self.fields.len());
-        col_defs.push(format!("\"{DOC_ID_COLUMN}\" TEXT PRIMARY KEY NOT NULL"));
+        col_defs.push(format!(
+            "\"{DOC_ID_COLUMN}\" TEXT PRIMARY KEY NOT NULL CHECK(length(\"{DOC_ID_COLUMN}\") > 0)"
+        ));
         if self.replicated {
             for (col_name, col_spec) in REPLICATED_META_COLUMNS {
                 col_defs.push(format!("\"{col_name}\" {col_spec}"));
@@ -263,19 +280,20 @@ impl CollectionSchema {
             ));
         }
 
+        let ine = if if_not_exists { "IF NOT EXISTS " } else { "" };
         let mut stmts = vec![format!(
-            "CREATE TABLE IF NOT EXISTS \"{}\" ({}) STRICT;",
+            "CREATE TABLE {ine}\"{}\" ({}) STRICT;",
             self.name,
             col_defs.join(", ")
         )];
 
         for idx in &self.indexes {
-            stmts.push(idx.create_ddl(&self.name, true));
+            stmts.push(idx.create_ddl(&self.name, if_not_exists));
         }
 
         if self.replicated {
             stmts.push(format!(
-                "CREATE VIEW IF NOT EXISTS \"{name}_meta\" AS \
+                "CREATE VIEW {ine}\"{name}_meta\" AS \
                  SELECT t.\"{id_col}\", t.\"{hlc_col}\" AS updated_hlc, \
                         p.node_id AS updated_by, (t.\"{flags_col}\" & 1) AS is_stable \
                  FROM \"{name}\" t \
@@ -287,7 +305,6 @@ impl CollectionSchema {
                 flags_col = LOAM_FLAGS_COLUMN,
             ));
         }
-
         stmts
     }
 
@@ -552,12 +569,14 @@ impl CollectionSchema {
                 CoreError::InvalidEncoding("trailing bytes in schema_blob".to_string()).into(),
             );
         }
-        Ok(Self {
+        let schema = Self {
             name,
             fields,
             indexes,
             replicated,
-        })
+        };
+        schema.validate()?;
+        Ok(schema)
     }
 }
 
@@ -576,7 +595,8 @@ pub(crate) fn is_internal_table_name(table_name: &str) -> bool {
 
 fn validate_collection_name(name: &str) -> Result<(), LoamError> {
     validate_ident(name, "collection")?;
-    if is_internal_table_name(name) || name.ends_with("_meta") {
+    let is_meta_suffix = name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case("_meta");
+    if is_internal_table_name(name) || is_meta_suffix {
         return Err(LoamError::InvalidSchema(format!(
             "Collection name '{name}' is reserved by Loam"
         )));

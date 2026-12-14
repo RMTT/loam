@@ -472,3 +472,58 @@ fn mst_interval_summary_split_and_zero_descendant_read_root_prefetch() {
         }
     }
 }
+
+#[test]
+fn mst_persisted_next_id_check_and_atomic_rollback_on_store_error() {
+    #[derive(Default)]
+    struct FailingStore {
+        inner: MemoryMstStore,
+        fail_loads: bool,
+    }
+
+    impl MstStore for FailingStore {
+        fn load_node(&mut self, id: MstNodeId) -> Result<Option<MstNode>, CoreError> {
+            if self.fail_loads {
+                return Err(CoreError::InvalidEncoding("injected I/O error".to_string()));
+            }
+            self.inner.load_node(id)
+        }
+    }
+
+    let mut backing = MemoryMstStore::default();
+    let mut mst = Mst::default();
+    let mut keys: Vec<MstKey> = (0..120).map(|i| make_key(100 + i, 0, i)).collect();
+    keys.sort();
+    let delta = mst.rebuild_sorted(keys.iter().copied()).expect("rebuild");
+    for (id, node) in delta.dirty_nodes {
+        backing.nodes.insert(id, node);
+    }
+    let meta = mst.meta();
+    assert!(meta.next_id > meta.root_id);
+
+    // Persisted `next_id <= root_id` must be rejected cleanly on load.
+    let mut bad_meta = meta;
+    bad_meta.next_id = bad_meta.root_id;
+    assert!(matches!(
+        Mst::from_persisted(&mut backing, bad_meta),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    // Re-open with valid meta on a store that starts failing node loads midway through insert/delete:
+    // state and root hash remain untouched on error.
+    let mut store = FailingStore {
+        inner: backing,
+        fail_loads: false,
+    };
+    let mut reloaded = Mst::from_persisted(&mut store, meta).expect("valid persisted");
+    let before_meta = reloaded.meta();
+    let before_hash = reloaded.root_hash();
+    store.fail_loads = true;
+    let new_key = make_key(105, 1, 999);
+    assert!(reloaded.insert(&mut store, new_key).is_err());
+    assert_eq!(reloaded.meta(), before_meta);
+    assert_eq!(reloaded.root_hash(), before_hash);
+    assert!(reloaded.delete(&mut store, keys[0]).is_err());
+    assert_eq!(reloaded.meta(), before_meta);
+    assert_eq!(reloaded.root_hash(), before_hash);
+}

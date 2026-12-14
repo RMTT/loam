@@ -281,6 +281,16 @@ impl<'a, T> Query<'a, T> {
 
         match (&mut self.params, parsed) {
             (_, ParsedParams::Empty) => {
+                let shifted = shift_positional_placeholders(&raw_sql, existing_pos_offset);
+                self.filters.push(shifted);
+            }
+            (slot @ ParsedParams::Empty, ParsedParams::Named(incoming)) => {
+                let mut deduped = Vec::with_capacity(incoming.len());
+                if let Err(err) = append_unique_named(&mut deduped, incoming) {
+                    self.record_err(err);
+                    return self;
+                }
+                *slot = ParsedParams::Named(deduped);
                 self.filters.push(raw_sql);
             }
             (slot @ ParsedParams::Empty, incoming) => {
@@ -293,14 +303,9 @@ impl<'a, T> Query<'a, T> {
                 self.filters.push(shifted);
             }
             (ParsedParams::Named(existing), ParsedParams::Named(incoming)) => {
-                for (name, val) in incoming {
-                    if existing.iter().any(|(k, _)| k == &name) {
-                        self.record_err(LoamError::InvalidQuery(format!(
-                            "duplicate named parameter '{name}' across chained filters"
-                        )));
-                        return self;
-                    }
-                    existing.push((name, val));
+                if let Err(err) = append_unique_named(existing, incoming) {
+                    self.record_err(err);
+                    return self;
                 }
                 self.filters.push(raw_sql);
             }
@@ -440,7 +445,7 @@ impl<T: DocTarget> Query<'_, T> {
     pub fn count(self) -> Result<usize, LoamError> {
         let count_i64: i64 = self.run_query(
             |q, projection| {
-                let mut sql = format!("SELECT COUNT(*) FROM \"{}\"", projection.name);
+                let mut sql = format!("SELECT COUNT(*) FROM \"main\".\"{}\"", projection.name);
                 q.append_where_clause(&mut sql);
                 sql
             },
@@ -462,7 +467,7 @@ impl<T: DocTarget> Query<'_, T> {
         self.run_query(
             |q, projection| {
                 let cols = select_fields_csv(projection);
-                let mut sql = format!("SELECT {cols} FROM \"{}\"", projection.name);
+                let mut sql = format!("SELECT {cols} FROM \"main\".\"{}\"", projection.name);
                 q.append_where_clause(&mut sql);
                 if !q.order_by.is_empty() {
                     sql.push_str(" ORDER BY ");
@@ -492,6 +497,21 @@ impl<T: DocTarget> Query<'_, T> {
             },
         )
     }
+}
+
+fn append_unique_named(
+    target: &mut Vec<(String, SqlValue)>,
+    incoming: Vec<(String, SqlValue)>,
+) -> Result<(), LoamError> {
+    for (name, val) in incoming {
+        if target.iter().any(|(k, _)| k == &name) {
+            return Err(LoamError::InvalidQuery(format!(
+                "duplicate named parameter '{name}' across filters"
+            )));
+        }
+        target.push((name, val));
+    }
+    Ok(())
 }
 
 fn query_with_parsed_params<'s>(

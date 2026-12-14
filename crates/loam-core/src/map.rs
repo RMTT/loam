@@ -4,7 +4,7 @@ use std::ops::{Deref, DerefMut};
 
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{decode_map, encode_map};
+use crate::codec::{decode_map, encode_typed_map};
 use crate::error::CoreError;
 use crate::model::{CollectionName, Id, Value};
 
@@ -95,13 +95,13 @@ impl From<&[u8]> for MapKey {
     }
 }
 
-impl<T> From<Id<T>> for MapKey {
+impl<T: CollectionName> From<Id<T>> for MapKey {
     fn from(v: Id<T>) -> Self {
         Self::Text(v.as_str().to_owned())
     }
 }
 
-impl<T> From<&Id<T>> for MapKey {
+impl<T: CollectionName> From<&Id<T>> for MapKey {
     fn from(v: &Id<T>) -> Self {
         Self::Text(v.as_str().to_owned())
     }
@@ -268,7 +268,7 @@ where
     /// Returns [`CoreError::InvalidEncoding`] if any string or byte slice exceeds `u32::MAX` bytes
     /// or nesting depth exceeds [`MAX_MAP_DEPTH`].
     pub fn to_bytes(&self) -> Result<Vec<u8>, CoreError> {
-        encode_map(&self.to_untyped())
+        encode_typed_map(&self.0)
     }
 }
 
@@ -312,6 +312,10 @@ impl LoamMap<MapKey, Value> {
     /// both maps are identical.
     #[must_use]
     pub fn diff(old: &Self, new: &Self) -> Option<MapDelta> {
+        Self::diff_depth(old, new, 0)
+    }
+
+    fn diff_depth(old: &Self, new: &Self, depth: usize) -> Option<MapDelta> {
         let mut ops = BTreeMap::new();
         for key in old.0.keys() {
             if !new.0.contains_key(key) {
@@ -324,9 +328,10 @@ impl LoamMap<MapKey, Value> {
                     ops.insert(key.clone(), MapOp::Set(new_val.clone()));
                 }
                 Some(old_val) if old_val == new_val => {}
-                Some(Value::Map(old_child)) => {
+                Some(Value::Map(old_child)) if depth + 1 < MAX_MAP_DEPTH => {
                     if let Value::Map(new_child) = new_val {
-                        if let Some(child_delta) = Self::diff(old_child, new_child) {
+                        if let Some(child_delta) = Self::diff_depth(old_child, new_child, depth + 1)
+                        {
                             ops.insert(key.clone(), MapOp::Patch(child_delta));
                         }
                     } else {
@@ -354,6 +359,10 @@ impl LoamMap<MapKey, Value> {
     /// stamp.
     #[must_use]
     pub fn revival_delta(old: &Self, new: &Self) -> MapDelta {
+        Self::revival_delta_depth(old, new, 0)
+    }
+
+    fn revival_delta_depth(old: &Self, new: &Self, depth: usize) -> MapDelta {
         let mut ops = BTreeMap::new();
         for key in old.0.keys() {
             if !new.0.contains_key(key) {
@@ -362,10 +371,12 @@ impl LoamMap<MapKey, Value> {
         }
         for (key, new_val) in &new.0 {
             match (old.0.get(key), new_val) {
-                (Some(Value::Map(old_child)), Value::Map(new_child)) => {
+                (Some(Value::Map(old_child)), Value::Map(new_child))
+                    if depth + 1 < MAX_MAP_DEPTH =>
+                {
                     ops.insert(
                         key.clone(),
-                        MapOp::Patch(Self::revival_delta(old_child, new_child)),
+                        MapOp::Patch(Self::revival_delta_depth(old_child, new_child, depth + 1)),
                     );
                 }
                 _ => {
@@ -530,11 +541,17 @@ impl MapDelta {
     /// Returns `true` if this delta (or any nested [`MapOp::Patch`]) contains a [`MapOp::Remove`].
     #[must_use]
     pub fn contains_remove(&self) -> bool {
-        self.ops.values().any(|op| match op {
-            MapOp::Remove => true,
-            MapOp::Patch(child) => child.contains_remove(),
-            MapOp::Set(_) => false,
-        })
+        let mut stack = vec![self];
+        while let Some(cur) = stack.pop() {
+            for op in cur.ops.values() {
+                match op {
+                    MapOp::Remove => return true,
+                    MapOp::Patch(child) => stack.push(child),
+                    MapOp::Set(_) => {}
+                }
+            }
+        }
+        false
     }
 }
 

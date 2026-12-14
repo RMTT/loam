@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{CachedStatement, Connection};
 
 use crate::error::LoamError;
@@ -71,11 +72,19 @@ pub(crate) fn validate_exec_sql(
     schemas: &HashMap<String, CollectionSchema>,
 ) -> Result<(), LoamError> {
     let tokens = tokenize_sql(sql);
-    if first_non_semicolon_token(&tokens).is_some_and(is_tx_control_token) {
-        return Err(LoamError::Aborted(
-            "raw transaction/savepoint SQL is forbidden in sql_exec; use LoamDb::tx or LoamTx::savepoint"
-                .to_string(),
-        ));
+    if let Some(first) = first_non_semicolon_token(&tokens) {
+        if is_tx_control_token(first) {
+            return Err(LoamError::Aborted(
+                "raw transaction/savepoint SQL is forbidden in sql_exec; use LoamDb::tx or LoamTx::savepoint"
+                    .to_string(),
+            ));
+        }
+        if is_forbidden_exec_verb(first) {
+            return Err(LoamError::InvalidQuery(
+                "DDL, PRAGMA, ATTACH/DETACH, VACUUM, REINDEX, and ANALYZE statements are forbidden in sql_exec"
+                    .to_string(),
+            ));
+        }
     }
     if tokens_have_extra_or_leading_semicolon(&tokens) {
         return Err(LoamError::InvalidQuery(
@@ -84,6 +93,69 @@ pub(crate) fn validate_exec_sql(
     }
     validate_no_protected_loam_write_targets(&tokens, schemas)?;
     Ok(())
+}
+
+/// RAII authorizer guard installed during `LoamTx::exec_sql` so arbitrary SQL cannot bypass
+/// parser checks to mutate internal Loam/MST tables, attach databases, alter pragmas, or run DDL.
+pub(crate) struct SqlExecAuthorizerGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> SqlExecAuthorizerGuard<'a> {
+    pub(crate) fn install(
+        conn: &'a Connection,
+        schemas: &HashMap<String, CollectionSchema>,
+    ) -> Self {
+        let allowed_tables: Vec<String> = schemas.keys().map(|k| k.to_ascii_lowercase()).collect();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            let main_or_none = ctx
+                .database_name
+                .is_none_or(|db| db.eq_ignore_ascii_case("main"));
+            match ctx.action {
+                AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => {
+                    let lower = table_name.to_ascii_lowercase();
+                    if main_or_none && allowed_tables.contains(&lower) {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Update {
+                    table_name,
+                    column_name,
+                } => {
+                    let lower = table_name.to_ascii_lowercase();
+                    if main_or_none
+                        && allowed_tables.contains(&lower)
+                        && protected_loam_meta_col(column_name).is_none()
+                    {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Read { .. } => {
+                    if main_or_none {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Select | AuthAction::Function { .. } | AuthAction::Recursive => {
+                    Authorization::Allow
+                }
+                _ => Authorization::Deny,
+            }
+        }));
+        Self { conn }
+    }
+}
+
+impl Drop for SqlExecAuthorizerGuard<'_> {
+    fn drop(&mut self) {
+        self.conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
 }
 
 fn first_non_semicolon_token<'a>(tokens: &'a [SqlToken<'a>]) -> Option<&'a SqlToken<'a>> {
@@ -103,6 +175,16 @@ fn is_connection_state_token(tok: &SqlToken<'_>) -> bool {
     tok.is_keyword("PRAGMA") || tok.is_keyword("ATTACH") || tok.is_keyword("DETACH")
 }
 
+fn is_forbidden_exec_verb(tok: &SqlToken<'_>) -> bool {
+    is_connection_state_token(tok)
+        || tok.is_keyword("VACUUM")
+        || tok.is_keyword("CREATE")
+        || tok.is_keyword("DROP")
+        || tok.is_keyword("ALTER")
+        || tok.is_keyword("REINDEX")
+        || tok.is_keyword("ANALYZE")
+}
+
 fn tokens_have_extra_or_leading_semicolon(tokens: &[SqlToken<'_>]) -> bool {
     if let Some(first_semi) = tokens.iter().position(|t| *t == SqlToken::Punct(b';')) {
         return first_semi == 0 || first_semi + 1 < tokens.len();
@@ -114,9 +196,11 @@ fn tokens_have_extra_or_leading_semicolon(tokens: &[SqlToken<'_>]) -> bool {
 enum SqlToken<'a> {
     /// Unquoted keyword or identifier (borrowed from `sql`) or unquoted text of a quoted ident.
     Ident { text: Cow<'a, str>, quoted: bool },
+    /// Single-quoted literal `'...'` (SQLite also permits this in table/column identifier slots).
+    SingleQuoted(Cow<'a, str>),
     /// Single punctuation character (`(`, `)`, `,`, `=`, `.`, `;`).
     Punct(u8),
-    /// String literal, numeric literal, bind parameter (`:p`, `@p`, `$p`, `?`), or other operator.
+    /// Numeric literal, hex blob (`X'...'`), bind parameter (`:p`, `@p`, `$p`, `?`), or operator.
     Other,
 }
 
@@ -127,7 +211,7 @@ impl SqlToken<'_> {
 
     fn as_ident(&self) -> Option<&str> {
         match self {
-            Self::Ident { text, .. } => Some(text.as_ref()),
+            Self::Ident { text, .. } | Self::SingleQuoted(text) => Some(text.as_ref()),
             _ => None,
         }
     }
@@ -147,7 +231,7 @@ fn unquote_sql_ident(raw: &str) -> Cow<'_, str> {
     };
     match open {
         b'[' => Cow::Borrowed(raw[1..].strip_suffix(']').unwrap_or(&raw[1..])),
-        b'"' | b'`' => {
+        b'\'' | b'"' | b'`' => {
             // Fast zero-copy path when properly closed with no doubled-quote escapes inside.
             if bytes.len() >= 2 && bytes.last() == Some(&open) {
                 let inner = &raw[1..raw.len() - 1];
@@ -195,15 +279,17 @@ fn tokenize_sql(sql: &str) -> Vec<SqlToken<'_>> {
             i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
             continue;
         }
-        // Single-quoted string literals and hex blobs X'...' are non-identifier values.
-        if bytes[i] == b'\'' {
-            i = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
-            tokens.push(SqlToken::Other);
-            continue;
-        }
+        // Single-quoted literals `'...'` (kept as `SingleQuoted` because SQLite accepts `'name'` in
+        // table/column slots when double-quoted syntax is omitted), after hex-blob `X'...'` check.
         if matches!(bytes[i], b'x' | b'X') && i + 1 < len && bytes[i + 1] == b'\'' {
             i = skip_sql_literal_or_comment(bytes, i + 1).unwrap_or(len);
             tokens.push(SqlToken::Other);
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let next = skip_sql_literal_or_comment(bytes, i).unwrap_or(len);
+            tokens.push(SqlToken::SingleQuoted(unquote_sql_ident(&sql[i..next])));
+            i = next;
             continue;
         }
         // Quoted SQL identifiers: "...", `...`, [...] (reusing skip_sql_literal_or_comment).
@@ -227,11 +313,13 @@ fn tokenize_sql(sql: &str) -> Vec<SqlToken<'_>> {
             tokens.push(SqlToken::Other);
             continue;
         }
-        // Unquoted keywords / identifiers.
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        // Unquoted keywords / identifiers (including UTF-8 multi-byte characters >= 0x80).
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] >= 0x80 {
             let start = i;
             i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80)
+            {
                 i += 1;
             }
             tokens.push(SqlToken::Ident {
@@ -362,6 +450,15 @@ fn validate_no_protected_loam_write_targets(
         // Advance past `INSERT [OR <action>] INTO` or `REPLACE INTO`.
         i += 1;
         if tokens.get(i).is_some_and(|t| t.is_keyword("OR")) {
+            if tokens
+                .get(i + 1)
+                .is_some_and(|t| t.is_keyword("FAIL") || t.is_keyword("ROLLBACK"))
+            {
+                return Err(LoamError::InvalidQuery(
+                    "INSERT OR FAIL / OR ROLLBACK conflict clauses are forbidden in sql_exec"
+                        .to_string(),
+                ));
+            }
             i += 2;
         }
         if tokens.get(i).is_some_and(|t| t.is_keyword("INTO")) {
@@ -393,6 +490,15 @@ fn validate_no_protected_loam_write_targets(
     } else if verb.is_keyword("UPDATE") {
         i += 1;
         if tokens.get(i).is_some_and(|t| t.is_keyword("OR")) {
+            if tokens
+                .get(i + 1)
+                .is_some_and(|t| t.is_keyword("FAIL") || t.is_keyword("ROLLBACK"))
+            {
+                return Err(LoamError::InvalidQuery(
+                    "UPDATE OR FAIL / OR ROLLBACK conflict clauses are forbidden in sql_exec"
+                        .to_string(),
+                ));
+            }
             i += 2;
         }
         let (target_table, next_i) = extract_table_name(tokens, i);
@@ -496,8 +602,8 @@ fn check_paren_column_list(
         match &tokens[i] {
             SqlToken::Punct(b'(') => depth += 1,
             SqlToken::Punct(b')') => depth -= 1,
-            SqlToken::Ident { text, .. } if depth == 1 => {
-                if let Some(col) = protected_loam_meta_col(text) {
+            SqlToken::Ident { .. } | SqlToken::SingleQuoted(_) if depth == 1 => {
+                if let Some(col) = tokens[i].as_ident().and_then(protected_loam_meta_col) {
                     return Err(LoamError::InvalidQuery(format!(
                         "cannot target internal Loam CRDT column '{col}' in {context}"
                     )));

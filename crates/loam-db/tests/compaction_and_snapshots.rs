@@ -3,10 +3,10 @@ use std::sync::Arc;
 use loam_core::{
     AuthorityRecord, Cid, DocOp, EMPTY_ROOT_HASH, EventBlock, FieldType, Fields, Hlc, HorizonState,
     Id, LoamMap, ManualClock, MapDelta, MapKey, NodeId, RelayBlockEnvelope, RelayPullResponse,
-    Value, decode_snapshot_block, encode_snapshot_block,
+    SNAPSHOT_WIRE_VERSION, SnapshotBlock, Value, decode_snapshot_block, encode_snapshot_block,
 };
 use loam_db::rusqlite::{Connection, params};
-use loam_db::{CollectionSchema, FieldDef, LoamConfig, LoamDb, ReactorStatus};
+use loam_db::{CollectionSchema, FieldDef, LoamConfig, LoamDb, LoamError, ReactorStatus};
 use tempfile::tempdir;
 
 fn docs_schema() -> CollectionSchema {
@@ -846,4 +846,302 @@ fn stale_tentative_quarantine_and_fast_forward_recovery_preserve_local_only_and_
     assert!(!remaining_rejected.contains(&lagging_anchored_post.cid));
     assert!(remaining_rejected.contains(&stale_pre_cid));
     assert_eq!(remaining_rejected.len(), ff.evicted_blocks.len() - 1);
+}
+
+#[test]
+fn cold_start_from_snapshot_rejects_sha256_mismatch_atomically_without_mutation() {
+    let mut db = LoamDb::open_in_memory(NodeId([0x01; 32])).expect("open");
+    db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "title",
+        FieldType::Text,
+        false,
+    )))
+    .expect("register");
+
+    let snap = SnapshotBlock {
+        version: SNAPSHOT_WIRE_VERSION,
+        horizon_hlc: Hlc::new(1_000, 0),
+        frontier: vec![Cid([0xAA; 32])],
+        boundary_anchors: vec![Cid([0xBB; 32])],
+        collections: Vec::new(),
+    };
+    let wrong_sha = [0xFF; 32];
+    let err = db
+        .authority()
+        .cold_start_from_snapshot(&snap, wrong_sha)
+        .expect_err("wrong sha256 must fail");
+    assert!(matches!(err, LoamError::Authority(_)));
+
+    assert!(db.authority().horizon().unwrap().is_none());
+    assert!(db.authority().snapshot_meta().unwrap().is_none());
+    assert!(db.sync().frontier().is_empty());
+
+    let good_sha = snap.sha256().expect("sha");
+    db.put(
+        &Id::raw("items", "i1"),
+        &Fields::new().set("title", "local"),
+    )
+    .expect("put local");
+    let non_empty_err = db
+        .authority()
+        .cold_start_from_snapshot(&snap, good_sha)
+        .expect_err("non-empty history must fail");
+    assert!(matches!(non_empty_err, LoamError::Authority(_)));
+    assert!(db.authority().horizon().unwrap().is_none());
+}
+
+#[test]
+fn cold_start_from_snapshot_rejects_already_initialized_replica_without_history() {
+    let mut db = LoamDb::open_in_memory(NodeId([0x01; 32])).expect("open");
+    db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "title",
+        FieldType::Text,
+        false,
+    )))
+    .expect("register");
+
+    let snap1 = SnapshotBlock {
+        version: SNAPSHOT_WIRE_VERSION,
+        horizon_hlc: Hlc::new(500, 0),
+        frontier: vec![Cid([0x01; 32])],
+        boundary_anchors: Vec::new(),
+        collections: Vec::new(),
+    };
+    let sha1 = snap1.sha256().expect("sha1");
+    db.authority()
+        .cold_start_from_snapshot(&snap1, sha1)
+        .expect("initial cold start");
+
+    // Second cold_start_from_snapshot with a newer horizon must be rejected atomically even
+    // though `_loam_history_log` is still empty.
+    let snap2 = SnapshotBlock {
+        version: SNAPSHOT_WIRE_VERSION,
+        horizon_hlc: Hlc::new(1_000, 0),
+        frontier: vec![Cid([0x02; 32])],
+        boundary_anchors: Vec::new(),
+        collections: Vec::new(),
+    };
+    let sha2 = snap2.sha256().expect("sha2");
+    let err = db
+        .authority()
+        .cold_start_from_snapshot(&snap2, sha2)
+        .expect_err("second cold start must fail");
+    assert!(matches!(err, LoamError::Authority(_)));
+    assert_eq!(
+        db.authority().horizon().unwrap().unwrap().horizon_hlc,
+        Hlc::new(500, 0)
+    );
+    assert_eq!(db.sync().frontier(), vec![Cid([0x01; 32])]);
+}
+
+#[test]
+fn export_snapshot_reconstructs_exact_horizon_state_excluding_post_horizon_mutations() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let mut db = LoamDb::open_with_config(
+        dir.path().join("reconstruct.sqlite"),
+        LoamConfig::new(NodeId([0x01; 32])).with_clock(Arc::clone(&clock)),
+    )
+    .expect("open");
+    db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "title",
+        FieldType::Text,
+        false,
+    )))
+    .expect("register");
+
+    // Pre-horizon baseline: i1="KeepV1", i2="PreDeleteTarget", i3="TombstonedBefore".
+    db.put(
+        &Id::raw("items", "i1"),
+        &Fields::new().set("title", "KeepV1"),
+    )
+    .expect("put i1");
+    clock.set_ms(1_050);
+    db.put(
+        &Id::raw("items", "i2"),
+        &Fields::new().set("title", "PreDeleteTarget"),
+    )
+    .expect("put i2");
+    clock.set_ms(1_080);
+    db.put(
+        &Id::raw("items", "i3"),
+        &Fields::new().set("title", "TombstonedBefore"),
+    )
+    .expect("put i3");
+    clock.set_ms(1_100);
+    db.delete(&Id::raw("items", "i3")).expect("del i3 pre");
+
+    // Commit Stability Horizon at 1_100.
+    db.authority()
+        .apply_horizon(HorizonState {
+            horizon_hlc: Hlc::new(1_100, 0),
+            sealed_hlc: Hlc::new(1_100, 0),
+            sealed_seq: 0,
+        })
+        .expect("apply 1100");
+
+    // Mutate locally post-horizon: overwrite i1, delete i2, insert i4.
+    clock.set_ms(1_200);
+    db.put(
+        &Id::raw("items", "i1"),
+        &Fields::new().set("title", "PostV2"),
+    )
+    .expect("overwrite i1 post");
+    clock.set_ms(1_250);
+    db.delete(&Id::raw("items", "i2")).expect("del i2 post");
+    clock.set_ms(1_300);
+    db.put(
+        &Id::raw("items", "i4"),
+        &Fields::new().set("title", "PostNew"),
+    )
+    .expect("put i4 post");
+
+    // export_snapshot() at 1_100 must exclude all > 1_100 mutations AND keep pre-horizon i2!
+    let snap = db.authority().export_snapshot().expect("export 1100");
+    assert!(snap.validate().is_ok());
+    assert_eq!(snap.collections.len(), 1);
+    let docs = &snap.collections[0].documents;
+    assert_eq!(docs.len(), 2);
+    assert_eq!(docs[0].doc_id, "i1");
+    assert_eq!(
+        docs[0].fields["title"].value,
+        Value::Text("KeepV1".to_string())
+    );
+    assert_eq!(docs[1].doc_id, "i2");
+    assert_eq!(
+        docs[1].fields["title"].value,
+        Value::Text("PreDeleteTarget".to_string())
+    );
+
+    // Running `compact_to_horizon()` without a persisted snapshot while post-horizon
+    // mutations are materialized makes reconstructing the pre-horizon baseline impossible.
+    clock.set_ms(1_000);
+    let mut db2 = LoamDb::open_with_config(
+        dir.path().join("reconstruct2.sqlite"),
+        LoamConfig::new(NodeId([0x02; 32])).with_clock(Arc::clone(&clock)),
+    )
+    .expect("open2");
+    db2.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "title",
+        FieldType::Text,
+        false,
+    )))
+    .expect("reg2");
+    db2.put(&Id::raw("items", "a"), &Fields::new().set("title", "V1"))
+        .expect("put a");
+    db2.authority()
+        .apply_horizon(HorizonState {
+            horizon_hlc: Hlc::new(1_100, 0),
+            sealed_hlc: Hlc::new(1_100, 0),
+            sealed_seq: 0,
+        })
+        .expect("horizon 1100");
+    clock.set_ms(1_200);
+    db2.put(&Id::raw("items", "a"), &Fields::new().set("title", "V2"))
+        .expect("put a post");
+    db2.authority()
+        .compact_to_horizon()
+        .expect("compact without snapshot");
+    let missing_hist_err = db2
+        .authority()
+        .export_snapshot()
+        .expect_err("cannot export snapshot without base snapshot or pre-horizon history");
+    assert!(matches!(missing_hist_err, LoamError::Authority(_)));
+}
+
+#[test]
+fn fast_forward_to_snapshot_rejects_bad_sha256_or_older_horizon_atomically_without_mutation() {
+    let mut db = LoamDb::open_in_memory(NodeId([0x01; 32])).expect("open");
+    db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+        "title",
+        FieldType::Text,
+        false,
+    )))
+    .expect("register");
+    db.put(
+        &Id::raw("items", "local-item"),
+        &Fields::new().set("title", "KeepMe"),
+    )
+    .expect("put local");
+    db.authority()
+        .apply_horizon(HorizonState {
+            horizon_hlc: Hlc::new(2_000, 0),
+            sealed_hlc: Hlc::new(2_000, 0),
+            sealed_seq: 0,
+        })
+        .expect("apply 2000");
+
+    let newer_snap = SnapshotBlock {
+        version: SNAPSHOT_WIRE_VERSION,
+        horizon_hlc: Hlc::new(2_500, 0),
+        frontier: vec![Cid([0xAA; 32])],
+        boundary_anchors: Vec::new(),
+        collections: Vec::new(),
+    };
+    let wrong_sha_err = db
+        .authority()
+        .fast_forward_to_snapshot(&newer_snap, [0xFF; 32])
+        .expect_err("bad sha256 must fail");
+    assert!(matches!(wrong_sha_err, LoamError::Authority(_)));
+
+    let older_snap = SnapshotBlock {
+        version: SNAPSHOT_WIRE_VERSION,
+        horizon_hlc: Hlc::new(1_500, 0),
+        frontier: vec![Cid([0xBB; 32])],
+        boundary_anchors: Vec::new(),
+        collections: Vec::new(),
+    };
+    let older_sha = older_snap.sha256().expect("older sha");
+    let older_err = db
+        .authority()
+        .fast_forward_to_snapshot(&older_snap, older_sha)
+        .expect_err("older horizon must fail");
+    assert!(matches!(older_err, LoamError::Authority(_)));
+
+    // Local state, horizon, and rejected log remain completely unmutated.
+    assert_eq!(
+        db.get(&Id::raw("items", "local-item"))
+            .unwrap()
+            .unwrap()
+            .get("title"),
+        Some(&Value::Text("KeepMe".to_string()))
+    );
+    assert_eq!(
+        db.authority().horizon().unwrap().unwrap().horizon_hlc,
+        Hlc::new(2_000, 0)
+    );
+    assert!(db.authority().rejected_blocks().unwrap().is_empty());
+}
+
+#[test]
+fn export_snapshot_rejects_unmaterialized_pre_horizon_blocks() {
+    let mut db = LoamDb::open_in_memory(NodeId([0x01; 32])).expect("open");
+    db.register_collection(&docs_schema()).expect("register");
+
+    let parked_pre = EventBlock::new(
+        vec![Cid([0xDE; 32])],
+        [(
+            Id::raw("docs", "d1"),
+            DocOp::Upsert(Fields::new().set("title", "Parked").into_map()),
+        )]
+        .into_iter()
+        .collect(),
+        Hlc::new(100, 0),
+        NodeId([0x02; 32]),
+    )
+    .unwrap();
+    db.ingest_blocks([parked_pre]).expect("ingest pre");
+
+    db.authority()
+        .apply_horizon(HorizonState {
+            horizon_hlc: Hlc::new(200, 0),
+            sealed_hlc: Hlc::new(200, 0),
+            sealed_seq: 0,
+        })
+        .expect("apply horizon");
+
+    assert!(matches!(
+        db.authority().export_snapshot(),
+        Err(LoamError::Authority(_))
+    ));
 }

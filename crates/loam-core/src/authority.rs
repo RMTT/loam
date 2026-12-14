@@ -281,6 +281,33 @@ mod json_text {
     }
 }
 
+#[derive(Deserialize)]
+struct HorizonStateWire {
+    #[serde(with = "hex_hlc")]
+    horizon_hlc: Hlc,
+    #[serde(with = "hex_hlc")]
+    sealed_hlc: Hlc,
+    sealed_seq: u64,
+}
+
+impl TryFrom<HorizonStateWire> for HorizonState {
+    type Error = CoreError;
+
+    fn try_from(wire: HorizonStateWire) -> Result<Self, Self::Error> {
+        if wire.sealed_hlc < wire.horizon_hlc {
+            return Err(CoreError::InvalidEncoding(format!(
+                "HorizonState sealed_hlc ({:?}) cannot be less than horizon_hlc ({:?})",
+                wire.sealed_hlc, wire.horizon_hlc
+            )));
+        }
+        Ok(Self {
+            horizon_hlc: wire.horizon_hlc,
+            sealed_hlc: wire.sealed_hlc,
+            sealed_seq: wire.sealed_seq,
+        })
+    }
+}
+
 /// Two-stage **Stability Horizon** state agreed by **Authority** consensus (`_loam/horizon`).
 ///
 /// # Examples
@@ -297,6 +324,7 @@ mod json_text {
 /// assert_eq!(serde_json::from_str::<HorizonState>(&json).unwrap(), state);
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "HorizonStateWire")]
 pub struct HorizonState {
     /// Committed **Stability Horizon** timestamp (`hlc_ts <= horizon_hlc` is **Causally Stable**).
     #[serde(with = "hex_hlc")]
@@ -350,7 +378,7 @@ struct AuthorityRecordWire {
 ///
 /// let rec = AuthorityRecord::live("app/config", 1, r#"{"enabled":true}"#).unwrap();
 /// assert!(!rec.deleted);
-/// let tomb = AuthorityRecord::tombstone("app/config", 2);
+/// let tomb = AuthorityRecord::tombstone("app/config", 2).unwrap();
 /// assert!(tomb.deleted);
 /// assert!(tomb.value.is_none());
 /// ```
@@ -388,15 +416,20 @@ impl AuthorityRecord {
         Ok(record)
     }
 
-    /// Constructs a versioned deletion tombstone [`AuthorityRecord`].
-    #[must_use]
-    pub fn tombstone(key: impl Into<String>, version: u64) -> Self {
-        Self {
+    /// Constructs and validates a versioned deletion tombstone [`AuthorityRecord`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidEncoding`] if `key` is empty.
+    pub fn tombstone(key: impl Into<String>, version: u64) -> Result<Self, CoreError> {
+        let record = Self {
             key: key.into(),
             version,
             deleted: true,
             value: None,
-        }
+        };
+        record.validate()?;
+        Ok(record)
     }
 
     /// Validates structural and JSON invariants on this record.

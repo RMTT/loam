@@ -134,10 +134,22 @@ impl Parse for CollectionAttrArgs {
             if key == "name" || key == "collection" {
                 input.parse::<Token![=]>()?;
                 let s: LitStr = input.parse()?;
+                if out.name.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        s,
+                        "duplicate collection name in #[collection(...)]",
+                    ));
+                }
                 out.name = Some(s.value());
             } else if key == "replicated" {
                 input.parse::<Token![=]>()?;
                 let b: LitBool = input.parse()?;
+                if out.replicated.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        b,
+                        "duplicate replicated option in #[collection(...)]",
+                    ));
+                }
                 out.replicated = Some(b.value());
             } else if key == "index" {
                 let content;
@@ -255,7 +267,8 @@ fn impl_document(
     for (idx, field) in fields_named.named.iter().enumerate() {
         let col_idx = idx + 1;
         let f_ident = field.ident.clone().expect("named field");
-        let f_name = f_ident.to_string();
+        let raw_name = f_ident.to_string();
+        let f_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
 
         if f_name == "_id" {
             return Err(syn::Error::new_spanned(

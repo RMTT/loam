@@ -3,7 +3,7 @@
 //! consensus barrier, and linearizable CAS consensus KV of **Authority REST API v1**
 //! (`docs/authority-api.md`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use loam_core::{
     ConsensusKvPutRequest, Hlc, HorizonState, JoinNodeRequest, JoinNodeResponse, NodeId,
     RelayBlockEnvelope, RelayPullResponse, RelayPushRequest, RelayPushResponse, SnapshotMeta,
     SnapshotResponse, SnapshotUploadRequest, validate_json_value,
+    verify_event_block_envelope_header, verify_snapshot_block_header,
 };
 use sha2::{Digest, Sha256};
 
@@ -25,6 +26,24 @@ pub const DEFAULT_MAX_RELAY_BATCH_BLOCKS: usize = 1_024;
 
 /// Maximum `limit` honored by `pull_blocks`.
 pub const MAX_PULL_LIMIT: u32 = 1_024;
+
+/// Default `limit` used by HTTP adapters when a `pull_blocks` request omits `limit`.
+pub const DEFAULT_PULL_LIMIT: u32 = 256;
+
+/// Default maximum size of a single uploaded **SnapshotBlock** payload (128 MiB).
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Default maximum number of historical **SnapshotBlock**s retained in memory.
+pub const DEFAULT_MAX_RETAINED_SNAPSHOTS: usize = 16;
+
+/// Default maximum total payload bytes retained across all relay blocks (256 MiB).
+pub const DEFAULT_MAX_RELAY_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default maximum consensus KV key length in bytes.
+pub const DEFAULT_MAX_KV_KEY_BYTES: usize = 1_024;
+
+/// Default maximum consensus KV JSON value length in bytes (1 MiB).
+pub const DEFAULT_MAX_KV_VALUE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct StoredRelayBlock {
@@ -50,6 +69,11 @@ struct StoredSnapshot {
 ///
 /// Host applications may wrap [`AuthorityService`] in any HTTP server framework (`axum`, `actix`,
 /// `hyper`, etc.) while keeping TLS, authentication, authorization, and tenancy in the HTTP layer.
+///
+/// [`AuthorityService`] keeps all state in process memory and provides no internal
+/// synchronization or durability. Production deployments must serialize access (e.g. behind a
+/// `Mutex`) and persist state externally; restarting a service under the same `authority_id`
+/// without restoring its state breaks every pinned replica.
 ///
 /// # Examples
 ///
@@ -83,6 +107,15 @@ pub struct AuthorityService {
     clock: Arc<dyn Clock>,
     max_batch_bytes: usize,
     max_batch_blocks: usize,
+    max_snapshot_bytes: usize,
+    max_retained_snapshots: usize,
+    max_relay_total_bytes: usize,
+    relay_total_bytes: usize,
+    max_kv_key_bytes: usize,
+    max_kv_value_bytes: usize,
+    verify_wire_headers: bool,
+    require_active_node_for_push: bool,
+    horizon_milestones: BTreeSet<Hlc>,
     horizon: HorizonState,
     latest_snapshot: Option<SnapshotMeta>,
     snapshots_by_hlc: BTreeMap<Hlc, StoredSnapshot>,
@@ -117,13 +150,16 @@ impl AuthorityService {
     ///
     /// # Panics
     ///
-    /// Panics if `HorizonState::default()` fails to serialize to JSON (infallible in practice).
+    /// Panics if `authority_id` is empty, or if `HorizonState::default()` fails to serialize to
+    /// JSON (infallible in practice).
     #[must_use]
     pub fn new(
         authority_id: impl Into<String>,
         max_clock_skew_ms: Option<u64>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let authority_id = authority_id.into();
+        assert!(!authority_id.is_empty(), "authority_id cannot be empty");
         let horizon = HorizonState::default();
         let horizon_json = serde_json::to_string(&horizon).expect("HorizonState serializes");
         let mut kv_store = BTreeMap::new();
@@ -137,11 +173,20 @@ impl AuthorityService {
             },
         );
         Self {
-            authority_id: authority_id.into(),
+            authority_id,
             max_clock_skew_ms,
             clock,
             max_batch_bytes: DEFAULT_MAX_RELAY_BATCH_BYTES,
             max_batch_blocks: DEFAULT_MAX_RELAY_BATCH_BLOCKS,
+            max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
+            max_retained_snapshots: DEFAULT_MAX_RETAINED_SNAPSHOTS,
+            max_relay_total_bytes: DEFAULT_MAX_RELAY_TOTAL_BYTES,
+            relay_total_bytes: 0,
+            max_kv_key_bytes: DEFAULT_MAX_KV_KEY_BYTES,
+            max_kv_value_bytes: DEFAULT_MAX_KV_VALUE_BYTES,
+            verify_wire_headers: false,
+            require_active_node_for_push: false,
+            horizon_milestones: BTreeSet::new(),
             horizon,
             latest_snapshot: None,
             snapshots_by_hlc: BTreeMap::new(),
@@ -168,6 +213,72 @@ impl AuthorityService {
     pub fn with_max_batch_blocks(mut self, max_blocks: usize) -> Self {
         self.max_batch_blocks = max_blocks.max(1);
         self
+    }
+
+    /// Configures the maximum size of a single uploaded **SnapshotBlock** payload.
+    #[must_use]
+    pub fn with_max_snapshot_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_snapshot_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Configures how many historical **SnapshotBlock**s are retained (the latest is always kept).
+    #[must_use]
+    pub fn with_max_retained_snapshots(mut self, max_snapshots: usize) -> Self {
+        self.max_retained_snapshots = max_snapshots.max(1);
+        self
+    }
+
+    /// Configures the maximum total payload bytes retained across all relay blocks.
+    #[must_use]
+    pub fn with_max_relay_total_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_relay_total_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Configures maximum consensus KV key and JSON value lengths in bytes.
+    #[must_use]
+    pub fn with_max_kv_entry_bytes(mut self, max_key_bytes: usize, max_value_bytes: usize) -> Self {
+        self.max_kv_key_bytes = max_key_bytes.max(1);
+        self.max_kv_value_bytes = max_value_bytes.max(1);
+        self
+    }
+
+    /// When `true`, `push_blocks` verifies each envelope's outer **EventBlock** framing and
+    /// SHA-256 `cid` (without parsing `ops_bytes`), and `upload_snapshot` verifies the
+    /// **SnapshotBlock** header. Leave `false` for end-to-end encrypted payloads.
+    #[must_use]
+    pub const fn with_verify_wire_headers(mut self, verify: bool) -> Self {
+        self.verify_wire_headers = verify;
+        self
+    }
+
+    /// When `true`, `push_blocks` rejects pushes from replicas that have not joined.
+    #[must_use]
+    pub const fn with_require_active_node_for_push(mut self, require: bool) -> Self {
+        self.require_active_node_for_push = require;
+        self
+    }
+
+    fn check_clock_skew(
+        &self,
+        hlc: Hlc,
+        now_ms: u64,
+        label: &str,
+    ) -> Result<(), AuthorityApiError> {
+        if let Some(max_skew) = self.max_clock_skew_ms
+            && hlc.physical_ms() > now_ms.saturating_add(max_skew)
+        {
+            return Err(AuthorityApiError::clock_skew_too_large(
+                format!(
+                    "{label} physical_ms {} exceeds server_time_ms {now_ms} + max_clock_skew_ms {max_skew}",
+                    hlc.physical_ms()
+                ),
+                max_skew,
+                now_ms,
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the Authority's discovery metadata (`GET /v1/authority/status`).
@@ -202,6 +313,11 @@ impl AuthorityService {
                 "replica has been evicted; fast-forward to latest snapshot and re-join",
                 self.horizon.horizon_hlc,
                 self.latest_snapshot,
+            ));
+        }
+        if self.require_active_node_for_push && !self.active_nodes.contains_key(&req.node_id) {
+            return Err(AuthorityApiError::node_not_registered(
+                "node_id must join before pushing relay blocks",
             ));
         }
         if req.blocks.is_empty() {
@@ -239,19 +355,16 @@ impl AuthorityService {
                     "relay block payload cannot be empty",
                 ));
             }
-            if let Some(max_skew) = self.max_clock_skew_ms
-                && env.hlc_ts.physical_ms() > now_ms.saturating_add(max_skew)
-            {
-                return Err(AuthorityApiError::clock_skew_too_large(
-                    format!(
-                        "block physical_ms {} exceeds server_time_ms {} + max_clock_skew_ms {}",
-                        env.hlc_ts.physical_ms(),
-                        now_ms,
-                        max_skew
-                    ),
-                    max_skew,
-                    now_ms,
-                ));
+            self.check_clock_skew(env.hlc_ts, now_ms, "block")?;
+            if self.verify_wire_headers {
+                verify_event_block_envelope_header(env.cid, env.hlc_ts, &env.payload).map_err(
+                    |e| {
+                        AuthorityApiError::invalid_request(format!(
+                            "relay block {} failed EventBlock header verification: {e}",
+                            env.cid
+                        ))
+                    },
+                )?;
             }
             if env.hlc_ts <= self.horizon.horizon_hlc {
                 stale_cids.push(env.cid);
@@ -292,6 +405,20 @@ impl AuthorityService {
             ));
         }
 
+        let new_bytes: usize = validated
+            .iter()
+            .filter(|(env, _)| !self.relay_by_cid.contains_key(&env.cid))
+            .map(|(env, _)| env.payload.len())
+            .sum();
+        if self.relay_total_bytes.saturating_add(new_bytes) > self.max_relay_total_bytes {
+            return Err(AuthorityApiError::payload_too_large(format!(
+                "relay storage would exceed limit of {} bytes",
+                self.max_relay_total_bytes
+            )));
+        }
+
+        let seal_pending = self.horizon.sealed_hlc > self.horizon.horizon_hlc;
+        let mut accepted_pre_seal = false;
         let mut accepted_count = 0u64;
         let mut duplicate_count = 0u64;
         for (env, payload_sha256) in validated {
@@ -299,6 +426,10 @@ impl AuthorityService {
                 duplicate_count += 1;
                 continue;
             }
+            if seal_pending && env.hlc_ts <= self.horizon.sealed_hlc {
+                accepted_pre_seal = true;
+            }
+            self.relay_total_bytes = self.relay_total_bytes.saturating_add(env.payload.len());
             self.latest_relay_seq += 1;
             let seq = self.latest_relay_seq;
             self.relay_by_cid.insert(env.cid, seq);
@@ -314,6 +445,13 @@ impl AuthorityService {
             accepted_count += 1;
         }
 
+        // A newly accepted block at or below a pending seal must be pulled by every active node
+        // before Stage 2 may commit that seal, so extend the seal watermark to cover it.
+        if accepted_pre_seal {
+            self.horizon.sealed_seq = self.latest_relay_seq;
+            self.record_horizon_kv();
+        }
+
         Ok(RelayPushResponse {
             accepted_count,
             duplicate_count,
@@ -327,7 +465,8 @@ impl AuthorityService {
     ///
     /// # Errors
     ///
-    /// Returns [`AuthorityApiError`] (`invalid_request`) if `limit == 0`.
+    /// Returns [`AuthorityApiError`] (`invalid_request`) if `limit == 0` or
+    /// `after_seq > latest_relay_seq`.
     pub fn pull_blocks(
         &self,
         after_seq: u64,
@@ -337,6 +476,12 @@ impl AuthorityService {
             return Err(AuthorityApiError::invalid_request(
                 "relay pull limit must be >= 1",
             ));
+        }
+        if after_seq > self.latest_relay_seq {
+            return Err(AuthorityApiError::invalid_request(format!(
+                "after_seq {after_seq} exceeds latest_relay_seq {}",
+                self.latest_relay_seq
+            )));
         }
         let cap = limit.min(MAX_PULL_LIMIT) as usize;
         let mut blocks = Vec::with_capacity(cap);
@@ -359,7 +504,7 @@ impl AuthorityService {
         let next_seq = if has_more {
             blocks.last().and_then(|b| b.relay_seq).unwrap_or(after_seq)
         } else {
-            self.latest_relay_seq.max(after_seq)
+            self.latest_relay_seq
         };
         Ok(RelayPullResponse {
             blocks,
@@ -404,6 +549,25 @@ impl AuthorityService {
             return Err(AuthorityApiError::invalid_request(
                 "snapshot payload cannot be empty",
             ));
+        }
+        if req.snapshot.len() > self.max_snapshot_bytes {
+            return Err(AuthorityApiError::payload_too_large(format!(
+                "snapshot payload size {} bytes exceeds limit {} bytes",
+                req.snapshot.len(),
+                self.max_snapshot_bytes
+            )));
+        }
+        if !self.horizon_milestones.contains(&horizon_hlc) {
+            return Err(AuthorityApiError::invalid_request(format!(
+                "snapshot horizon_hlc {horizon_hlc:?} is not a committed Stability Horizon"
+            )));
+        }
+        if self.verify_wire_headers {
+            verify_snapshot_block_header(horizon_hlc, &req.snapshot).map_err(|e| {
+                AuthorityApiError::invalid_request(format!(
+                    "SnapshotBlock header verification failed: {e}"
+                ))
+            })?;
         }
 
         let snapshot_sha256: [u8; 32] = Sha256::digest(&req.snapshot).into();
@@ -454,13 +618,32 @@ impl AuthorityService {
                 .map(|(&seq, stored)| (seq, stored.cid))
                 .collect();
             for (seq, cid) in pruned {
-                self.relay_by_seq.remove(&seq);
+                if let Some(stored) = self.relay_by_seq.remove(&seq) {
+                    self.relay_total_bytes =
+                        self.relay_total_bytes.saturating_sub(stored.payload.len());
+                }
                 self.relay_by_cid.remove(&cid);
                 self.max_pruned_seq = self.max_pruned_seq.max(seq);
             }
         }
+        self.prune_retained_snapshots();
 
         Ok(meta)
+    }
+
+    fn prune_retained_snapshots(&mut self) {
+        let latest = self.latest_snapshot.map(|m| m.horizon_hlc);
+        while self.snapshots_by_hlc.len() > self.max_retained_snapshots {
+            let Some(oldest) = self
+                .snapshots_by_hlc
+                .keys()
+                .copied()
+                .find(|h| Some(*h) != latest)
+            else {
+                break;
+            };
+            self.snapshots_by_hlc.remove(&oldest);
+        }
     }
 
     /// Fetches the latest stored **SnapshotBlock** (`GET /v1/authority/relay/snapshots/latest`).
@@ -530,6 +713,7 @@ impl AuthorityService {
                 req.pulled_seq, self.latest_relay_seq
             )));
         }
+        self.check_clock_skew(req.pushed_hlc, self.clock.now_ms(), "join pushed_hlc")?;
 
         let expected_sha = self.latest_snapshot.map(|s| s.snapshot_sha256);
         if req.horizon_hlc != self.horizon.horizon_hlc
@@ -557,10 +741,10 @@ impl AuthorityService {
             && let Some(min_pushed) = self.active_nodes.values().map(|n| n.pushed_hlc).min()
             && min_pushed < self.horizon.sealed_hlc
         {
+            // Lowering a pending seal may newly cover relay blocks pushed after the original seal,
+            // so the seal watermark must always extend to the latest relay sequence.
             self.horizon.sealed_hlc = min_pushed.max(self.horizon.horizon_hlc);
-            if self.horizon.sealed_hlc == self.horizon.horizon_hlc {
-                self.horizon.sealed_seq = self.latest_relay_seq;
-            }
+            self.horizon.sealed_seq = self.latest_relay_seq;
         }
 
         Ok(JoinNodeResponse {
@@ -630,6 +814,7 @@ impl AuthorityService {
                 req.pulled_seq, self.latest_relay_seq
             )));
         }
+        self.check_clock_skew(req.pushed_hlc, self.clock.now_ms(), "ack pushed_hlc")?;
 
         let state = self
             .active_nodes
@@ -684,6 +869,11 @@ impl AuthorityService {
     }
 
     fn record_horizon_update(&mut self) {
+        self.horizon_milestones.insert(self.horizon.horizon_hlc);
+        self.record_horizon_kv();
+    }
+
+    fn record_horizon_kv(&mut self) {
         self.kv_revision += 1;
         let value = serde_json::to_string(&self.horizon).expect("HorizonState serializes");
         self.kv_store.insert(
@@ -705,13 +895,18 @@ impl AuthorityService {
         prefix: Option<&str>,
         since_version: Option<u64>,
     ) -> ConsensusKvListResponse {
-        let records = self
-            .kv_store
-            .values()
-            .filter(|rec| prefix.is_none_or(|p| rec.key.starts_with(p)))
-            .filter(|rec| since_version.is_none_or(|v| rec.version > v))
-            .cloned()
-            .collect();
+        let since_ok = |rec: &&AuthorityRecord| since_version.is_none_or(|v| rec.version > v);
+        let records = match prefix.filter(|p| !p.is_empty()) {
+            Some(p) => self
+                .kv_store
+                .range::<str, _>((Bound::Included(p), Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(p))
+                .map(|(_, rec)| rec)
+                .filter(since_ok)
+                .cloned()
+                .collect(),
+            None => self.kv_store.values().filter(since_ok).cloned().collect(),
+        };
         ConsensusKvListResponse {
             kv_revision: self.kv_revision,
             records,
@@ -749,6 +944,20 @@ impl AuthorityService {
         req: &ConsensusKvPutRequest,
     ) -> Result<AuthorityRecord, AuthorityApiError> {
         validate_app_kv_key(key)?;
+        if key.len() > self.max_kv_key_bytes {
+            return Err(AuthorityApiError::invalid_request(format!(
+                "consensus KV key length {} exceeds limit {}",
+                key.len(),
+                self.max_kv_key_bytes
+            )));
+        }
+        if req.value.len() > self.max_kv_value_bytes {
+            return Err(AuthorityApiError::payload_too_large(format!(
+                "consensus KV value length {} exceeds limit {}",
+                req.value.len(),
+                self.max_kv_value_bytes
+            )));
+        }
         validate_json_value(&req.value)
             .map_err(|e| AuthorityApiError::invalid_request(e.to_string()))?;
 
@@ -807,7 +1016,9 @@ impl AuthorityService {
         }
 
         self.kv_revision += 1;
-        let tombstone = AuthorityRecord::tombstone(key, self.kv_revision);
+        let tombstone = AuthorityRecord::tombstone(key, self.kv_revision).map_err(|e| {
+            AuthorityApiError::invalid_request(format!("invalid KV tombstone '{key}': {e}"))
+        })?;
         self.kv_store.insert(key.to_string(), tombstone.clone());
         Ok(tombstone)
     }

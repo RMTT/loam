@@ -31,7 +31,7 @@ pub use authority::{
 pub use clock::{Clock, Hlc, LwwStamp, ManualClock, NodeId, SystemClock};
 pub use codec::{
     decode_event_block, decode_event_blocks, decode_frontier, encode_event_block,
-    encode_event_blocks, encode_frontier,
+    encode_event_blocks, encode_frontier, verify_event_block_envelope_header,
 };
 pub use error::CoreError;
 pub use map::{LoamMap, MAX_MAP_DEPTH, MapDelta, MapKey, MapOp};
@@ -41,10 +41,12 @@ pub use mst::{
     MstRangeEntry, MstStore,
 };
 pub use snapshot::{
-    SNAPSHOT_WIRE_VERSION, SnapshotBlock, SnapshotCollection, SnapshotDocument, SnapshotField,
-    SnapshotMapEntry, SnapshotStamp, decode_snapshot_block, encode_snapshot_block,
+    MAX_SNAPSHOT_MAP_ENTRIES, SNAPSHOT_WIRE_VERSION, SnapshotBlock, SnapshotCollection,
+    SnapshotDocument, SnapshotField, SnapshotMapEntry, SnapshotStamp, decode_snapshot_block,
+    encode_snapshot_block, verify_snapshot_block_header,
 };
 pub use sync::{
-    DEFAULT_SYNC_CHUNK_BLOCKS, KeyInterval, RBSR_TRUNCATION_THRESHOLD, ReconcileItem,
-    SubtreeSummary, SyncMessage, decode_sync_message, encode_sync_message,
+    DEFAULT_SYNC_CHUNK_BLOCKS, KeyInterval, MAX_RECONCILE_ITEMS_PER_MSG, MAX_WANT_KEYS_PER_MSG,
+    RBSR_TRUNCATION_THRESHOLD, ReconcileItem, SubtreeSummary, SyncMessage, decode_sync_message,
+    encode_sync_message,
 };

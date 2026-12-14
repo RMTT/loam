@@ -155,10 +155,8 @@ impl DocReadCtx<'_> {
     where
         F: FnOnce(&mut rusqlite::Statement<'_>) -> Result<R, LoamError>,
     {
-        with_query_only_guard(self.conn, self.query_only_depth, |conn| {
-            let mut stmt = conn.prepare_cached(sql)?;
-            f(&mut stmt)
-        })
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        f(&mut stmt)
     }
 
     fn get_by_id<T, F>(
@@ -171,20 +169,11 @@ impl DocReadCtx<'_> {
     where
         F: Fn(&CollectionSchema, &rusqlite::Row<'_>) -> rusqlite::Result<T>,
     {
-        let mut sql = String::with_capacity(64 + projection.fields.len() * 16);
-        sql.push_str("SELECT \"");
-        sql.push_str(DOC_ID_COLUMN);
-        sql.push('"');
-        for field in &projection.fields {
-            sql.push_str(", \"");
-            sql.push_str(&field.name);
-            sql.push('"');
-        }
-        sql.push_str(" FROM \"");
-        sql.push_str(&projection.name);
-        sql.push_str("\" WHERE \"");
-        sql.push_str(DOC_ID_COLUMN);
-        sql.push_str("\" = ?1");
+        let cols = select_fields_csv(projection);
+        let sql = format!(
+            "SELECT {cols} FROM \"main\".\"{}\" WHERE \"{DOC_ID_COLUMN}\" = ?1",
+            projection.name
+        );
 
         let mut stmt = self.conn.prepare_cached(&sql)?;
         Ok(stmt
@@ -226,10 +215,7 @@ impl DocReadCtx<'_> {
         if !schema.replicated {
             return Ok(None);
         }
-        if let Some(live) = crate::storage::load_live_meta(self.conn, &schema.name, id)? {
-            return Ok(Some(live));
-        }
-        crate::storage::load_dormant_meta(self.conn, &schema.name, id)
+        crate::storage::load_doc_meta_summary(self.conn, &schema.name, &schema.name, id)
     }
 }
 

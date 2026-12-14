@@ -317,6 +317,17 @@ impl MstNode {
                 match child {
                     None => put_u64(&mut buf, EMPTY_CHILD_ID),
                     Some(c) => {
+                        if c.id == EMPTY_CHILD_ID {
+                            return Err(CoreError::InvalidEncoding(
+                                "non-empty MST child cannot have id == EMPTY_CHILD_ID (0)"
+                                    .to_string(),
+                            ));
+                        }
+                        if c.subtree_count == 0 {
+                            return Err(CoreError::InvalidEncoding(
+                                "non-empty MST child cannot have subtree_count == 0".to_string(),
+                            ));
+                        }
                         put_u64(&mut buf, c.id);
                         buf.extend_from_slice(&c.hash);
                         put_u64(&mut buf, c.subtree_count);
@@ -511,7 +522,7 @@ fn compute_node_hash_with(
     hasher.update(subtree_count.to_be_bytes());
     hasher.update(
         u32::try_from(entries.len())
-            .unwrap_or(u32::MAX)
+            .expect("MST node entry count fits in u32")
             .to_be_bytes(),
     );
 
@@ -719,56 +730,186 @@ struct NodeCache {
     lru_clock: u64,
 }
 
+enum CacheUndo {
+    Alloc(MstNodeId),
+    WriteDirty {
+        id: MstNodeId,
+        prev_dirty: Option<MstNode>,
+        was_deleted: bool,
+    },
+    Free {
+        id: MstNodeId,
+        prev_dirty: Option<MstNode>,
+        prev_pinned: Option<MstNode>,
+        was_created_in_tx: bool,
+        was_deleted: bool,
+    },
+}
+
 impl NodeCache {
-    fn alloc(&mut self, next_id: &mut MstNodeId, node: MstNode) -> MstNodeRef {
+    fn alloc_with_undo(
+        &mut self,
+        next_id: &mut MstNodeId,
+        node: MstNode,
+        undo: &mut Vec<CacheUndo>,
+    ) -> Result<MstNodeRef, CoreError> {
         let id = *next_id;
-        *next_id += 1;
+        if id == EMPTY_CHILD_ID {
+            return Err(CoreError::InvalidEncoding(
+                "MST next_id cannot be EMPTY_CHILD_ID (0)".to_string(),
+            ));
+        }
+        let incremented = id.checked_add(1).ok_or_else(|| {
+            CoreError::InvalidEncoding("MST node ID space exhausted (u64::MAX)".to_string())
+        })?;
+        *next_id = incremented;
         let child_ref = node.as_node_ref(id);
         self.dirty.insert(id, node);
         self.created_in_tx.insert(id);
-        child_ref
+        undo.push(CacheUndo::Alloc(id));
+        Ok(child_ref)
     }
 
-    fn write_dirty(&mut self, id: MstNodeId, node: MstNode) -> MstNodeRef {
+    fn write_dirty_with_undo(
+        &mut self,
+        id: MstNodeId,
+        node: MstNode,
+        undo: &mut Vec<CacheUndo>,
+    ) -> MstNodeRef {
         let child_ref = node.as_node_ref(id);
-        self.deleted.remove(&id);
-        self.dirty.insert(id, node);
+        let was_deleted = self.deleted.remove(&id);
+        let prev_dirty = self.dirty.insert(id, node);
+        undo.push(CacheUndo::WriteDirty {
+            id,
+            prev_dirty,
+            was_deleted,
+        });
         child_ref
     }
 
-    fn free(&mut self, id: MstNodeId) {
-        self.dirty.remove(&id);
-        self.pinned_right_spine.remove(&id);
+    fn free_with_undo(&mut self, id: MstNodeId, undo: &mut Vec<CacheUndo>) {
+        let prev_dirty = self.dirty.remove(&id);
+        let prev_pinned = self.pinned_right_spine.remove(&id);
         self.remove_lru(id);
-        if !self.created_in_tx.remove(&id) {
-            self.deleted.insert(id);
+        let was_created_in_tx = self.created_in_tx.remove(&id);
+        let was_deleted = if was_created_in_tx {
+            false
+        } else {
+            !self.deleted.insert(id)
+        };
+        undo.push(CacheUndo::Free {
+            id,
+            prev_dirty,
+            prev_pinned,
+            was_created_in_tx,
+            was_deleted,
+        });
+    }
+
+    fn rollback_undo(&mut self, mut undo: Vec<CacheUndo>) {
+        while let Some(entry) = undo.pop() {
+            match entry {
+                CacheUndo::Alloc(id) => {
+                    self.dirty.remove(&id);
+                    self.created_in_tx.remove(&id);
+                }
+                CacheUndo::WriteDirty {
+                    id,
+                    prev_dirty,
+                    was_deleted,
+                } => {
+                    if let Some(prev) = prev_dirty {
+                        self.dirty.insert(id, prev);
+                    } else {
+                        self.dirty.remove(&id);
+                    }
+                    if was_deleted {
+                        self.deleted.insert(id);
+                    }
+                }
+                CacheUndo::Free {
+                    id,
+                    prev_dirty,
+                    prev_pinned,
+                    was_created_in_tx,
+                    was_deleted,
+                } => {
+                    if let Some(prev) = prev_dirty {
+                        self.dirty.insert(id, prev);
+                    }
+                    if let Some(prev) = prev_pinned {
+                        self.pinned_right_spine.insert(id, prev);
+                    }
+                    if was_created_in_tx {
+                        self.created_in_tx.insert(id);
+                    }
+                    if !was_deleted {
+                        self.deleted.remove(&id);
+                    }
+                }
+            }
         }
     }
 
-    fn get_cloned<S: MstStore>(
+    fn get_verified<S: MstStore>(
         &mut self,
         store: &mut S,
-        id: MstNodeId,
+        expected: MstNodeRef,
+        parent_level: Option<u32>,
     ) -> Result<MstNode, CoreError> {
-        if let Some(node) = self.dirty.get(&id) {
-            return Ok(node.clone());
+        if expected.id == EMPTY_CHILD_ID {
+            return Err(CoreError::InvalidEncoding(
+                "cannot load MST node with EMPTY_CHILD_ID (0)".to_string(),
+            ));
         }
-        if let Some(node) = self.pinned_right_spine.get(&id) {
-            return Ok(node.clone());
-        }
-        if let Some((old_tick, node)) = self.lru.remove(&id) {
+        let node = if let Some(node) = self.dirty.get(&expected.id) {
+            node.clone()
+        } else if let Some(node) = self.pinned_right_spine.get(&expected.id) {
+            node.clone()
+        } else if let Some((old_tick, node)) = self.lru.remove(&expected.id) {
             self.lru_order.remove(&old_tick);
             self.lru_clock += 1;
             let tick = self.lru_clock;
-            self.lru.insert(id, (tick, node.clone()));
-            self.lru_order.insert(tick, id);
-            return Ok(node);
+            self.lru.insert(expected.id, (tick, node.clone()));
+            self.lru_order.insert(tick, expected.id);
+            node
+        } else {
+            let loaded = store.load_node(expected.id)?.ok_or_else(|| {
+                CoreError::InvalidEncoding(format!(
+                    "missing MST node {} in backing store",
+                    expected.id
+                ))
+            })?;
+            self.insert_lru(expected.id, loaded.clone());
+            loaded
+        };
+
+        if node.hash != expected.hash {
+            return Err(CoreError::CidMismatch);
         }
-        let loaded = store.load_node(id)?.ok_or_else(|| {
-            CoreError::InvalidEncoding(format!("missing MST node {id} in backing store"))
-        })?;
-        self.insert_lru(id, loaded.clone());
-        Ok(loaded)
+        if node.subtree_count != expected.subtree_count {
+            return Err(CoreError::InvalidEncoding(format!(
+                "node {} subtree_count {} disagrees with parent {}",
+                expected.id, node.subtree_count, expected.subtree_count
+            )));
+        }
+        if let Some(pl) = parent_level
+            && node.level >= pl
+        {
+            return Err(CoreError::InvalidEncoding(format!(
+                "MST node {} level {} is not strictly below parent level {pl}",
+                expected.id, node.level
+            )));
+        }
+        if node.entries.is_empty() || node.children.len() != node.entries.len() + 1 {
+            return Err(CoreError::InvalidEncoding(format!(
+                "MST node {} has invalid entries/children arity ({}/{})",
+                expected.id,
+                node.entries.len(),
+                node.children.len()
+            )));
+        }
+        Ok(node)
     }
 
     fn insert_lru(&mut self, id: MstNodeId, node: MstNode) {
@@ -798,8 +939,9 @@ impl NodeCache {
         }
     }
 
-    /// Refreshes the pinned right spine starting from `root`, validating every hop's hash and
-    /// `subtree_count` against its parent `MstNodeRef` and returning the rightmost leaf's max `Hlc`.
+    /// Refreshes the pinned right spine starting from `root`, validating every hop's hash,
+    /// `subtree_count`, and strict level descent against its parent `MstNodeRef`, and returning the
+    /// rightmost leaf's max `Hlc`.
     fn refresh_right_spine<S: MstStore>(
         &mut self,
         store: &mut S,
@@ -807,6 +949,7 @@ impl NodeCache {
     ) -> Result<Option<Hlc>, CoreError> {
         let mut new_spine = HashMap::new();
         let mut cur = root;
+        let mut parent_level: Option<u32> = None;
         let mut hops = 0usize;
         let mut rightmost_hlc = None;
 
@@ -817,16 +960,8 @@ impl NodeCache {
                     "MST right spine exceeded maximum depth (65)".to_string(),
                 ));
             }
-            let node = self.get_cloned(store, expected.id)?;
-            if node.hash != expected.hash {
-                return Err(CoreError::CidMismatch);
-            }
-            if node.subtree_count != expected.subtree_count {
-                return Err(CoreError::InvalidEncoding(format!(
-                    "node {} subtree_count {} disagrees with parent {}",
-                    expected.id, node.subtree_count, expected.subtree_count
-                )));
-            }
+            let node = self.get_verified(store, expected, parent_level)?;
+            parent_level = Some(node.level);
             let next = node.children.last().copied().flatten();
             if next.is_none() {
                 rightmost_hlc = node.entries.last().map(MstKey::hlc_ts);
@@ -918,10 +1053,12 @@ impl Mst {
     ///
     /// Returns [`CoreError`] if the persisted metadata is inconsistent with the root or right
     /// spine, or if loading nodes from `store` fails.
-    pub fn from_persisted<S: MstStore>(
-        store: &mut S,
-        mut meta: MstMeta,
-    ) -> Result<Self, CoreError> {
+    pub fn from_persisted<S: MstStore>(store: &mut S, meta: MstMeta) -> Result<Self, CoreError> {
+        if meta.next_id == EMPTY_CHILD_ID {
+            return Err(CoreError::InvalidEncoding(
+                "mst_meta.next_id cannot be 0".to_string(),
+            ));
+        }
         if meta.root_id == EMPTY_CHILD_ID {
             if meta.entry_count != 0 || meta.root_hash != EMPTY_ROOT_HASH || meta.max_hlc.is_some()
             {
@@ -935,7 +1072,6 @@ impl Mst {
             ));
         }
 
-        meta.next_id = meta.next_id.max(1);
         let mut mst = Self {
             meta,
             cache: NodeCache::default(),
@@ -945,6 +1081,22 @@ impl Mst {
             return Err(CoreError::InvalidEncoding(
                 "rightmost MST key Hlc disagrees with mst_meta.max_hlc".to_string(),
             ));
+        }
+        if meta.root_id != EMPTY_CHILD_ID {
+            let max_observed_id = mst
+                .cache
+                .pinned_right_spine
+                .keys()
+                .copied()
+                .max()
+                .unwrap_or(meta.root_id)
+                .max(meta.root_id);
+            if meta.next_id <= max_observed_id {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "mst_meta.next_id {} must exceed observed node id {max_observed_id}",
+                    meta.next_id
+                )));
+            }
         }
         Ok(mst)
     }
@@ -1017,16 +1169,27 @@ impl Mst {
     ///
     /// Returns [`CoreError`] if loading a required backing node fails.
     pub fn insert<S: MstStore>(&mut self, store: &mut S, key: MstKey) -> Result<bool, CoreError> {
-        let (new_root, inserted) = self.insert_into(store, self.root_ref(), key)?;
-        if !inserted {
-            return Ok(false);
+        let saved_meta = self.meta;
+        let mut undo = Vec::new();
+        let res = (|| -> Result<bool, CoreError> {
+            let (new_root, inserted) =
+                self.insert_into(store, self.root_ref(), None, key, &mut undo)?;
+            if !inserted {
+                return Ok(false);
+            }
+            let root = new_root.expect("non-empty root after insert");
+            let max_hlc = self.cache.refresh_right_spine(store, Some(root))?;
+            self.meta.root_id = root.id;
+            self.meta.root_hash = root.hash;
+            self.meta.entry_count = root.subtree_count;
+            self.meta.max_hlc = max_hlc;
+            Ok(true)
+        })();
+        if res.is_err() {
+            self.meta = saved_meta;
+            self.cache.rollback_undo(undo);
         }
-        let root = new_root.expect("non-empty root after insert");
-        self.meta.root_id = root.id;
-        self.meta.root_hash = root.hash;
-        self.meta.entry_count = root.subtree_count;
-        self.meta.max_hlc = self.cache.refresh_right_spine(store, Some(root))?;
-        Ok(true)
+        res
     }
 
     /// Deletes `key` from the **MST**, staging dirty/freed node updates in memory.
@@ -1037,26 +1200,37 @@ impl Mst {
     ///
     /// Returns [`CoreError`] if loading a required backing node fails.
     pub fn delete<S: MstStore>(&mut self, store: &mut S, key: MstKey) -> Result<bool, CoreError> {
-        let (new_root, deleted) = self.delete_from(store, self.root_ref(), key)?;
-        if !deleted {
-            return Ok(false);
-        }
-        match new_root {
-            None => {
-                self.meta.root_id = EMPTY_CHILD_ID;
-                self.meta.root_hash = EMPTY_ROOT_HASH;
-                self.meta.entry_count = 0;
-                self.meta.max_hlc = None;
-                self.cache.pinned_right_spine.clear();
+        let saved_meta = self.meta;
+        let mut undo = Vec::new();
+        let res = (|| -> Result<bool, CoreError> {
+            let (new_root, deleted) =
+                self.delete_from(store, self.root_ref(), None, key, &mut undo)?;
+            if !deleted {
+                return Ok(false);
             }
-            Some(root) => {
-                self.meta.root_id = root.id;
-                self.meta.root_hash = root.hash;
-                self.meta.entry_count = root.subtree_count;
-                self.meta.max_hlc = self.cache.refresh_right_spine(store, Some(root))?;
+            match new_root {
+                None => {
+                    self.meta.root_id = EMPTY_CHILD_ID;
+                    self.meta.root_hash = EMPTY_ROOT_HASH;
+                    self.meta.entry_count = 0;
+                    self.meta.max_hlc = None;
+                    self.cache.pinned_right_spine.clear();
+                }
+                Some(root) => {
+                    let max_hlc = self.cache.refresh_right_spine(store, Some(root))?;
+                    self.meta.root_id = root.id;
+                    self.meta.root_hash = root.hash;
+                    self.meta.entry_count = root.subtree_count;
+                    self.meta.max_hlc = max_hlc;
+                }
             }
+            Ok(true)
+        })();
+        if res.is_err() {
+            self.meta = saved_meta;
+            self.cache.rollback_undo(undo);
         }
-        Ok(true)
+        res
     }
 
     /// Returns the full **MST** root [`SubtreeSummary`] (`hash` + `count`) with zero disk reads.
@@ -1083,7 +1257,7 @@ impl Mst {
         let Some(root_ref) = self.root_ref() else {
             return Ok(None);
         };
-        let root = self.cache.get_cloned(store, root_ref.id)?;
+        let root = self.cache.get_verified(store, root_ref, None)?;
         if root.is_leaf() {
             Ok(Some(ReconcileItem::Keys {
                 interval: KeyInterval::ALL,
@@ -1118,7 +1292,7 @@ impl Mst {
     ) -> Result<SubtreeSummary, CoreError> {
         interval.validate()?;
         Ok(self
-            .interval_summary_in(store, self.root_ref(), KeyInterval::ALL, interval)?
+            .interval_summary_in(store, self.root_ref(), None, KeyInterval::ALL, interval)?
             .unwrap_or(SubtreeSummary::EMPTY))
     }
 
@@ -1136,7 +1310,7 @@ impl Mst {
         interval: KeyInterval,
     ) -> Result<Option<ReconcileItem>, CoreError> {
         interval.validate()?;
-        self.interval_split_in(store, self.root_ref(), KeyInterval::ALL, interval)
+        self.interval_split_in(store, self.root_ref(), None, KeyInterval::ALL, interval)
     }
 
     /// Returns all keys strictly inside `interval` (`(lower, upper)`) in ascending order.
@@ -1152,7 +1326,7 @@ impl Mst {
     ) -> Result<Vec<MstKey>, CoreError> {
         interval.validate()?;
         let mut out = Vec::new();
-        self.collect_open_range_keys(store, self.root_ref(), interval, &mut out)?;
+        self.collect_open_range_keys(store, self.root_ref(), None, interval, &mut out)?;
         Ok(out)
     }
 
@@ -1191,7 +1365,7 @@ impl Mst {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        self.collect_range_meta(store, self.root_ref(), lower, upper, &mut out)?;
+        self.collect_range_meta(store, self.root_ref(), None, lower, upper, &mut out)?;
         Ok(out)
     }
 
@@ -1233,10 +1407,12 @@ impl Mst {
                     *last = right_child;
                 }
                 let id = *next_id;
-                *next_id += 1;
+                *next_id = id.checked_add(1).ok_or_else(|| {
+                    CoreError::InvalidEncoding("MST node ID space exhausted (u64::MAX)".to_string())
+                })?;
                 let node = MstNode::from_parts(open.level, open.entries, open.children);
                 let child_ref = node.as_node_ref(id);
-                (id, node, child_ref)
+                Ok::<_, CoreError>((id, node, child_ref))
             };
 
         for item in sorted_keys {
@@ -1247,7 +1423,8 @@ impl Mst {
                 }
                 if key < prev {
                     return Err(CoreError::InvalidEncoding(
-                        "rebuild_sorted requires keys in ascending (hlc_ts, cid) order".to_string(),
+                        "rebuild_sorted_streaming requires keys in ascending (hlc_ts, cid) order"
+                            .to_string(),
                     )
                     .into());
                 }
@@ -1258,7 +1435,7 @@ impl Mst {
             let mut pending_left = None;
             while stack.last().is_some_and(|top| top.level < k_level) {
                 let popped = stack.pop().expect("checked non-empty");
-                let (id, node, child_ref) = build_node(popped, pending_left, &mut next_id);
+                let (id, node, child_ref) = build_node(popped, pending_left, &mut next_id)?;
                 emit_node(id, &node)?;
                 pending_left = Some(child_ref);
             }
@@ -1284,7 +1461,7 @@ impl Mst {
         let mut root_ref = None;
         let mut right_spine = HashMap::with_capacity(stack.len());
         while let Some(popped) = stack.pop() {
-            let (id, node, child_ref) = build_node(popped, root_ref, &mut next_id);
+            let (id, node, child_ref) = build_node(popped, root_ref, &mut next_id)?;
             emit_node(id, &node)?;
             right_spine.insert(id, node);
             root_ref = Some(child_ref);
@@ -1343,14 +1520,17 @@ impl Mst {
         &mut self,
         store: &mut S,
         node_ref: Option<MstNodeRef>,
+        parent_level: Option<u32>,
         pivot: MstKey,
+        undo: &mut Vec<CacheUndo>,
     ) -> Result<(Option<MstNodeRef>, Option<MstNodeRef>), CoreError> {
         let Some(r) = node_ref else {
             return Ok((None, None));
         };
-        let node = self.cache.get_cloned(store, r.id)?;
+        let node = self.cache.get_verified(store, r, parent_level)?;
         let pos = node.entries.partition_point(|e| *e < pivot);
-        let (mid_left, mid_right) = self.split_subtree(store, node.children[pos], pivot)?;
+        let (mid_left, mid_right) =
+            self.split_subtree(store, node.children[pos], Some(node.level), pivot, undo)?;
 
         let left_entries = node.entries[..pos].to_vec();
         let right_entries = node.entries[pos..].to_vec();
@@ -1360,10 +1540,11 @@ impl Mst {
         } else {
             let mut left_children = node.children[..pos].to_vec();
             left_children.push(mid_left);
-            Some(self.cache.alloc(
+            Some(self.cache.alloc_with_undo(
                 &mut self.meta.next_id,
                 MstNode::from_parts(node.level, left_entries, left_children),
-            ))
+                undo,
+            )?)
         };
 
         let right = if right_entries.is_empty() {
@@ -1372,13 +1553,14 @@ impl Mst {
             let mut right_children = Vec::with_capacity(right_entries.len() + 1);
             right_children.push(mid_right);
             right_children.extend_from_slice(&node.children[pos + 1..]);
-            Some(self.cache.alloc(
+            Some(self.cache.alloc_with_undo(
                 &mut self.meta.next_id,
                 MstNode::from_parts(node.level, right_entries, right_children),
-            ))
+                undo,
+            )?)
         };
 
-        self.cache.free(r.id);
+        self.cache.free_with_undo(r.id, undo);
         Ok((left, right))
     }
 
@@ -1387,41 +1569,55 @@ impl Mst {
         store: &mut S,
         left_ref: Option<MstNodeRef>,
         right_ref: Option<MstNodeRef>,
+        parent_level: Option<u32>,
+        undo: &mut Vec<CacheUndo>,
     ) -> Result<Option<MstNodeRef>, CoreError> {
         let (Some(l_ref), Some(r_ref)) = (left_ref, right_ref) else {
             return Ok(left_ref.or(right_ref));
         };
-        let mut left = self.cache.get_cloned(store, l_ref.id)?;
-        let mut right = self.cache.get_cloned(store, r_ref.id)?;
+        let mut left = self.cache.get_verified(store, l_ref, parent_level)?;
+        let mut right = self.cache.get_verified(store, r_ref, parent_level)?;
 
         match left.level.cmp(&right.level) {
             Ordering::Equal => {
+                let l_level = left.level;
                 let l_last = left.children.pop().flatten();
                 let r_first = right.children.remove(0);
-                let mid = self.merge_subtrees(store, l_last, r_first)?;
+                let mid = self.merge_subtrees(store, l_last, r_first, Some(l_level), undo)?;
 
                 left.entries.extend(right.entries);
                 left.children.push(mid);
                 left.children.extend(right.children);
                 left.recompute();
 
-                self.cache.free(r_ref.id);
-                Ok(Some(self.cache.write_dirty(l_ref.id, left)))
+                self.cache.free_with_undo(r_ref.id, undo);
+                Ok(Some(self.cache.write_dirty_with_undo(l_ref.id, left, undo)))
             }
             Ordering::Greater => {
+                let l_level = left.level;
                 let l_last = left.children.last().copied().flatten();
-                let merged = self.merge_subtrees(store, l_last, Some(r_ref))?;
+                let merged =
+                    self.merge_subtrees(store, l_last, Some(r_ref), Some(l_level), undo)?;
                 if let Some(slot) = left.children.last_mut() {
                     *slot = merged;
                 }
                 left.recompute();
-                Ok(Some(self.cache.write_dirty(l_ref.id, left)))
+                Ok(Some(self.cache.write_dirty_with_undo(l_ref.id, left, undo)))
             }
             Ordering::Less => {
-                let merged = self.merge_subtrees(store, Some(l_ref), right.children[0])?;
+                let r_level = right.level;
+                let merged = self.merge_subtrees(
+                    store,
+                    Some(l_ref),
+                    right.children[0],
+                    Some(r_level),
+                    undo,
+                )?;
                 right.children[0] = merged;
                 right.recompute();
-                Ok(Some(self.cache.write_dirty(r_ref.id, right)))
+                Ok(Some(
+                    self.cache.write_dirty_with_undo(r_ref.id, right, undo),
+                ))
             }
         }
     }
@@ -1430,46 +1626,58 @@ impl Mst {
         &mut self,
         store: &mut S,
         node_ref: Option<MstNodeRef>,
+        parent_level: Option<u32>,
         key: MstKey,
+        undo: &mut Vec<CacheUndo>,
     ) -> Result<(Option<MstNodeRef>, bool), CoreError> {
         let k_level = key.level();
         let Some(r) = node_ref else {
-            let created = self.cache.alloc(
+            let created = self.cache.alloc_with_undo(
                 &mut self.meta.next_id,
                 MstNode::from_entries(k_level, vec![key]),
-            );
+                undo,
+            )?;
             return Ok((Some(created), true));
         };
-        let mut node = self.cache.get_cloned(store, r.id)?;
+        let mut node = self.cache.get_verified(store, r, parent_level)?;
         match k_level.cmp(&node.level) {
             Ordering::Greater => {
-                let (left, right) = self.split_subtree(store, Some(r), key)?;
-                let created = self.cache.alloc(
+                let (left, right) = self.split_subtree(store, Some(r), parent_level, key, undo)?;
+                let created = self.cache.alloc_with_undo(
                     &mut self.meta.next_id,
                     MstNode::from_parts(k_level, vec![key], vec![left, right]),
-                );
+                    undo,
+                )?;
                 Ok((Some(created), true))
             }
             Ordering::Equal => match node.entries.binary_search(&key) {
                 Ok(_) => Ok((Some(r), false)),
                 Err(pos) => {
-                    let (left, right) = self.split_subtree(store, node.children[pos], key)?;
+                    let (left, right) =
+                        self.split_subtree(store, node.children[pos], Some(node.level), key, undo)?;
                     node.entries.insert(pos, key);
                     node.children[pos] = left;
                     node.children.insert(pos + 1, right);
                     node.recompute();
-                    Ok((Some(self.cache.write_dirty(r.id, node)), true))
+                    Ok((
+                        Some(self.cache.write_dirty_with_undo(r.id, node, undo)),
+                        true,
+                    ))
                 }
             },
             Ordering::Less => {
                 let pos = node.entries.partition_point(|e| *e < key);
-                let (new_child, inserted) = self.insert_into(store, node.children[pos], key)?;
+                let (new_child, inserted) =
+                    self.insert_into(store, node.children[pos], Some(node.level), key, undo)?;
                 if !inserted {
                     return Ok((Some(r), false));
                 }
                 node.children[pos] = new_child;
                 node.recompute();
-                Ok((Some(self.cache.write_dirty(r.id, node)), true))
+                Ok((
+                    Some(self.cache.write_dirty_with_undo(r.id, node, undo)),
+                    true,
+                ))
             }
         }
     }
@@ -1478,40 +1686,54 @@ impl Mst {
         &mut self,
         store: &mut S,
         node_ref: Option<MstNodeRef>,
+        parent_level: Option<u32>,
         key: MstKey,
+        undo: &mut Vec<CacheUndo>,
     ) -> Result<(Option<MstNodeRef>, bool), CoreError> {
         let Some(r) = node_ref else {
             return Ok((None, false));
         };
-        let mut node = self.cache.get_cloned(store, r.id)?;
+        let mut node = self.cache.get_verified(store, r, parent_level)?;
         match key.level().cmp(&node.level) {
             Ordering::Greater => Ok((Some(r), false)),
             Ordering::Equal => match node.entries.binary_search(&key) {
                 Err(_) => Ok((Some(r), false)),
                 Ok(pos) => {
-                    let merged =
-                        self.merge_subtrees(store, node.children[pos], node.children[pos + 1])?;
+                    let merged = self.merge_subtrees(
+                        store,
+                        node.children[pos],
+                        node.children[pos + 1],
+                        Some(node.level),
+                        undo,
+                    )?;
                     node.entries.remove(pos);
                     node.children[pos] = merged;
                     node.children.remove(pos + 1);
                     if node.entries.is_empty() {
-                        self.cache.free(r.id);
+                        self.cache.free_with_undo(r.id, undo);
                         Ok((merged, true))
                     } else {
                         node.recompute();
-                        Ok((Some(self.cache.write_dirty(r.id, node)), true))
+                        Ok((
+                            Some(self.cache.write_dirty_with_undo(r.id, node, undo)),
+                            true,
+                        ))
                     }
                 }
             },
             Ordering::Less => {
                 let pos = node.entries.partition_point(|e| *e < key);
-                let (new_child, deleted) = self.delete_from(store, node.children[pos], key)?;
+                let (new_child, deleted) =
+                    self.delete_from(store, node.children[pos], Some(node.level), key, undo)?;
                 if !deleted {
                     return Ok((Some(r), false));
                 }
                 node.children[pos] = new_child;
                 node.recompute();
-                Ok((Some(self.cache.write_dirty(r.id, node)), true))
+                Ok((
+                    Some(self.cache.write_dirty_with_undo(r.id, node, undo)),
+                    true,
+                ))
             }
         }
     }
@@ -1520,6 +1742,7 @@ impl Mst {
         &mut self,
         store: &mut S,
         node_ref: Option<MstNodeRef>,
+        parent_level: Option<u32>,
         lower: Option<MstKey>,
         upper: Option<MstKey>,
         out: &mut Vec<MstRangeEntry>,
@@ -1527,10 +1750,17 @@ impl Mst {
         let Some(r) = node_ref else {
             return Ok(());
         };
-        let node = self.cache.get_cloned(store, r.id)?;
+        let node = self.cache.get_verified(store, r, parent_level)?;
         for (idx, &entry) in node.entries.iter().enumerate() {
             if lower.is_none_or(|lo| lo < entry) {
-                self.collect_range_meta(store, node.children[idx], lower, upper, out)?;
+                self.collect_range_meta(
+                    store,
+                    node.children[idx],
+                    Some(node.level),
+                    lower,
+                    upper,
+                    out,
+                )?;
             }
             if lower.is_none_or(|lo| entry >= lo) && upper.is_none_or(|hi| entry <= hi) {
                 out.push(MstRangeEntry {
@@ -1544,13 +1774,21 @@ impl Mst {
                 return Ok(());
             }
         }
-        self.collect_range_meta(store, node.children[node.entries.len()], lower, upper, out)
+        self.collect_range_meta(
+            store,
+            node.children[node.entries.len()],
+            Some(node.level),
+            lower,
+            upper,
+            out,
+        )
     }
 
     fn interval_summary_in<S: MstStore>(
         &mut self,
         store: &mut S,
         node_ref: Option<MstNodeRef>,
+        parent_level: Option<u32>,
         node_bounds: KeyInterval,
         target: KeyInterval,
     ) -> Result<Option<SubtreeSummary>, CoreError> {
@@ -1560,7 +1798,7 @@ impl Mst {
         if bounds_within(node_bounds, target) {
             return Ok(Some(r.summary()));
         }
-        let node = self.cache.get_cloned(store, r.id)?;
+        let node = self.cache.get_verified(store, r, parent_level)?;
         let (start, end) = partition_interval(&node.entries, target);
         if start > end {
             return Ok(None);
@@ -1569,6 +1807,7 @@ impl Mst {
             return self.interval_summary_in(
                 store,
                 node.children[start],
+                Some(node.level),
                 child_bounds(&node.entries, node_bounds, start),
                 target,
             );
@@ -1588,13 +1827,14 @@ impl Mst {
         &mut self,
         store: &mut S,
         node_ref: Option<MstNodeRef>,
+        parent_level: Option<u32>,
         node_bounds: KeyInterval,
         target: KeyInterval,
     ) -> Result<Option<ReconcileItem>, CoreError> {
         let Some(r) = node_ref else {
             return Ok(None);
         };
-        let node = self.cache.get_cloned(store, r.id)?;
+        let node = self.cache.get_verified(store, r, parent_level)?;
         let (start, end) = partition_interval(&node.entries, target);
         if start > end {
             return Ok(None);
@@ -1603,6 +1843,7 @@ impl Mst {
             return self.interval_split_in(
                 store,
                 node.children[start],
+                Some(node.level),
                 child_bounds(&node.entries, node_bounds, start),
                 target,
             );
@@ -1638,6 +1879,7 @@ impl Mst {
         child_summaries.push(self.interval_summary_in(
             store,
             node.children[start],
+            Some(node.level),
             child_bounds(&node.entries, node_bounds, start),
             KeyInterval {
                 lower: target.lower,
@@ -1650,6 +1892,7 @@ impl Mst {
         child_summaries.push(self.interval_summary_in(
             store,
             node.children[end],
+            Some(node.level),
             child_bounds(&node.entries, node_bounds, end),
             KeyInterval {
                 lower: Some(node.entries[end - 1]),
@@ -1663,22 +1906,29 @@ impl Mst {
         &mut self,
         store: &mut S,
         node_ref: Option<MstNodeRef>,
+        parent_level: Option<u32>,
         interval: KeyInterval,
         out: &mut Vec<MstKey>,
     ) -> Result<(), CoreError> {
         let Some(r) = node_ref else {
             return Ok(());
         };
-        let node = self.cache.get_cloned(store, r.id)?;
+        let node = self.cache.get_verified(store, r, parent_level)?;
         let (start, end) = partition_interval(&node.entries, interval);
         if start > end {
             return Ok(());
         }
         for idx in start..end {
-            self.collect_open_range_keys(store, node.children[idx], interval, out)?;
+            self.collect_open_range_keys(
+                store,
+                node.children[idx],
+                Some(node.level),
+                interval,
+                out,
+            )?;
             out.push(node.entries[idx]);
         }
-        self.collect_open_range_keys(store, node.children[end], interval, out)
+        self.collect_open_range_keys(store, node.children[end], Some(node.level), interval, out)
     }
 }
 

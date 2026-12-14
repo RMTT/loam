@@ -39,6 +39,15 @@ pub struct IngestReport {
     pub duplicates: usize,
 }
 
+/// Default maximum number of round-trip steps permitted per [`SyncSession`].
+pub const DEFAULT_SYNC_MAX_ROUNDS: usize = 64;
+
+/// Default maximum number of consecutive peer `has_more_blocks = true` steps without progress.
+pub const DEFAULT_SYNC_MAX_EMPTY_MORE_STEPS: usize = 8;
+
+/// Default maximum number of distinct block keys a [`SyncSession`] will request from its peer.
+pub const DEFAULT_SYNC_MAX_REQUESTED_KEYS: usize = 65_536;
+
 /// Configuration for a Sans-I/O bidirectional RBSR [`SyncSession`].
 ///
 /// # Examples
@@ -60,6 +69,12 @@ pub struct SyncConfig {
     /// RBSR truncation cutoff: divergent subtrees with `< truncation_threshold` entries emit raw
     /// `(hlc_ts, cid)` keys directly rather than splitting further.
     pub truncation_threshold: u64,
+    /// Maximum protocol steps processed in a single [`SyncSession`] before aborting.
+    pub max_rounds: usize,
+    /// Maximum consecutive `has_more_blocks = true` steps without new blocks, ranges, or wants.
+    pub max_empty_more_steps: usize,
+    /// Maximum total unique keys this side may request from its peer during one [`SyncSession`].
+    pub max_requested_keys: usize,
 }
 
 impl Default for SyncConfig {
@@ -67,6 +82,9 @@ impl Default for SyncConfig {
         Self {
             chunk_size: DEFAULT_SYNC_CHUNK_BLOCKS,
             truncation_threshold: RBSR_TRUNCATION_THRESHOLD,
+            max_rounds: DEFAULT_SYNC_MAX_ROUNDS,
+            max_empty_more_steps: DEFAULT_SYNC_MAX_EMPTY_MORE_STEPS,
+            max_requested_keys: DEFAULT_SYNC_MAX_REQUESTED_KEYS,
         }
     }
 }
@@ -84,6 +102,29 @@ impl SyncConfig {
     #[must_use]
     pub fn with_truncation_threshold(mut self, threshold: u64) -> Self {
         self.truncation_threshold = threshold.max(1);
+        self
+    }
+
+    /// Sets the maximum protocol rounds allowed per [`SyncSession`] (clamped to at least `1`).
+    #[must_use]
+    pub fn with_max_rounds(mut self, max_rounds: usize) -> Self {
+        self.max_rounds = max_rounds.max(1);
+        self
+    }
+
+    /// Sets the maximum consecutive empty `has_more_blocks = true` steps allowed before aborting
+    /// (clamped to at least `1`).
+    #[must_use]
+    pub fn with_max_empty_more_steps(mut self, max_steps: usize) -> Self {
+        self.max_empty_more_steps = max_steps.max(1);
+        self
+    }
+
+    /// Sets the maximum number of unique keys this side may request from its peer
+    /// (clamped to at least `1`).
+    #[must_use]
+    pub fn with_max_requested_keys(mut self, max_keys: usize) -> Self {
+        self.max_requested_keys = max_keys.max(1);
         self
     }
 }
@@ -116,6 +157,13 @@ enum SyncRole {
     Responder,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncPhase {
+    AwaitingHello,
+    Active,
+    Complete,
+}
+
 /// Sans-I/O state machine for bidirectional RBSR peer reconciliation and topological streaming.
 ///
 /// Created via [`LoamSync::initiate`] or [`LoamSync::responder`] and driven purely through
@@ -123,34 +171,43 @@ enum SyncRole {
 #[derive(Debug, Clone)]
 pub struct SyncSession {
     role: SyncRole,
+    phase: SyncPhase,
     config: SyncConfig,
     stats: SyncStats,
     push_keys: BTreeSet<MstKey>,
     sent_keys: HashSet<MstKey>,
     requested_keys: HashSet<MstKey>,
-    complete: bool,
+    empty_more_steps: usize,
 }
 
 impl SyncSession {
     fn new(role: SyncRole, config: SyncConfig) -> Self {
+        let initial_phase = match role {
+            SyncRole::Initiator => SyncPhase::Active,
+            SyncRole::Responder => SyncPhase::AwaitingHello,
+        };
         Self {
             role,
+            phase: initial_phase,
             config: SyncConfig {
                 chunk_size: config.chunk_size.max(1),
                 truncation_threshold: config.truncation_threshold.max(1),
+                max_rounds: config.max_rounds.max(1),
+                max_empty_more_steps: config.max_empty_more_steps.max(1),
+                max_requested_keys: config.max_requested_keys.max(1),
             },
             stats: SyncStats::default(),
             push_keys: BTreeSet::new(),
             sent_keys: HashSet::new(),
             requested_keys: HashSet::new(),
-            complete: false,
+            empty_more_steps: 0,
         }
     }
 
     /// Returns `true` once both reconciliation and chunked payload streaming have completed.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
-        self.complete
+        matches!(self.phase, SyncPhase::Complete)
     }
 
     /// Returns cumulative message, round-trip, and block counters for this session.
@@ -171,8 +228,17 @@ impl SyncSession {
         self.requested_keys.insert(key);
     }
 
-    fn mark_requested(&mut self, key: MstKey) -> bool {
-        self.requested_keys.insert(key)
+    fn mark_requested(&mut self, key: MstKey) -> Result<bool, LoamError> {
+        if self.requested_keys.contains(&key) {
+            return Ok(false);
+        }
+        if self.requested_keys.len() >= self.config.max_requested_keys {
+            return Err(LoamError::InvalidQuery(format!(
+                "SyncSession exceeded max_requested_keys ({})",
+                self.config.max_requested_keys
+            )));
+        }
+        Ok(self.requested_keys.insert(key))
     }
 }
 
@@ -389,26 +455,43 @@ impl LoamSync<'_> {
         incoming: SyncMessage,
     ) -> Result<Option<SyncMessage>, LoamError> {
         incoming.validate()?;
-        if session.complete {
-            return Ok(None);
+        if matches!(session.phase, SyncPhase::Complete) {
+            return Err(LoamError::InvalidQuery(
+                "SyncSession is already complete".to_string(),
+            ));
         }
-        session.stats.messages_received += 1;
-        session.stats.rounds += 1;
+        if session.stats.rounds >= session.config.max_rounds {
+            return Err(LoamError::InvalidQuery(format!(
+                "SyncSession exceeded max_rounds ({})",
+                session.config.max_rounds
+            )));
+        }
 
         match incoming {
             SyncMessage::Done => {
-                session.complete = true;
+                if session.phase == SyncPhase::AwaitingHello {
+                    return Err(LoamError::InvalidQuery(
+                        "responder SyncSession expected SyncMessage::Hello before Done".to_string(),
+                    ));
+                }
+                session.stats.messages_received += 1;
+                session.stats.rounds += 1;
+                session.phase = SyncPhase::Complete;
                 Ok(None)
             }
             SyncMessage::Hello { root, root_split } => {
-                if session.role != SyncRole::Responder {
+                if session.role != SyncRole::Responder || session.phase != SyncPhase::AwaitingHello
+                {
                     return Err(LoamError::InvalidQuery(
-                        "only a responder SyncSession can accept SyncMessage::Hello".to_string(),
+                        "unexpected SyncMessage::Hello for SyncSession state".to_string(),
                     ));
                 }
+                session.stats.messages_received += 1;
+                session.stats.rounds += 1;
+                session.phase = SyncPhase::Active;
                 let local_root = self.db.mst_root_summary()?;
                 if root == local_root {
-                    session.complete = true;
+                    session.phase = SyncPhase::Complete;
                     session.stats.messages_sent += 1;
                     return Ok(Some(SyncMessage::Done));
                 }
@@ -450,16 +533,48 @@ impl LoamSync<'_> {
                 blocks,
                 has_more_blocks,
             } => {
-                if !blocks.is_empty() {
-                    let received_count = blocks.len();
-                    for block in &blocks {
-                        session.mark_received(MstKey::new(block.hlc_ts, block.cid));
+                if session.phase != SyncPhase::Active {
+                    return Err(LoamError::InvalidQuery(
+                        "responder SyncSession expected SyncMessage::Hello before Step".to_string(),
+                    ));
+                }
+
+                let received_keys: Vec<MstKey> = blocks
+                    .iter()
+                    .map(|b| MstKey::new(b.hlc_ts, b.cid))
+                    .collect();
+                let received_count = received_keys.len();
+                let report = if blocks.is_empty() {
+                    IngestReport::default()
+                } else {
+                    self.load_blocks(blocks)?
+                };
+
+                session.stats.messages_received += 1;
+                session.stats.rounds += 1;
+                if received_count > 0 {
+                    for key in received_keys {
+                        session.mark_received(key);
                     }
-                    let report = self.load_blocks(blocks)?;
                     session.stats.blocks_received += received_count;
                     session.stats.blocks_applied += report.applied;
-                    session.stats.blocks_pending = report.pending;
                     session.stats.blocks_duplicates += report.duplicates;
+                }
+                session.stats.blocks_pending = self.db.reactor_status().pending;
+
+                let new_non_dup = received_count.saturating_sub(report.duplicates);
+                let made_progress =
+                    !reconcile.is_empty() || !want_keys.is_empty() || new_non_dup > 0;
+                if has_more_blocks && !made_progress {
+                    session.empty_more_steps += 1;
+                    if session.empty_more_steps > session.config.max_empty_more_steps {
+                        return Err(LoamError::InvalidQuery(format!(
+                            "SyncSession exceeded max_empty_more_steps ({})",
+                            session.config.max_empty_more_steps
+                        )));
+                    }
+                } else {
+                    session.empty_more_steps = 0;
                 }
 
                 for key in want_keys {
@@ -500,7 +615,7 @@ impl LoamSync<'_> {
             || out_has_more;
 
         if !we_have_work && !peer_has_more_blocks {
-            session.complete = true;
+            session.phase = SyncPhase::Complete;
             return Ok(None);
         }
 
@@ -509,7 +624,7 @@ impl LoamSync<'_> {
             && !out_has_more
             && !peer_has_more_blocks
         {
-            session.complete = true;
+            session.phase = SyncPhase::Complete;
         }
 
         session.stats.messages_sent += 1;
@@ -554,8 +669,9 @@ impl LoamSync<'_> {
                 children,
             } => {
                 for &entry in &entries {
-                    if !storage::history_contains_cid(&self.db.conn, entry.cid())?
-                        && session.mark_requested(entry)
+                    if !self.db.reactor.is_known_or_compacted(&entry)?
+                        && !storage::history_contains_cid(&self.db.conn, entry.cid())?
+                        && session.mark_requested(entry)?
                     {
                         out_wants.insert(entry);
                     }
@@ -607,7 +723,7 @@ impl LoamSync<'_> {
                     .with_mst_store(|mst, store| mst.open_range_keys(store, interval))?;
                 let push_keys = &mut session.push_keys;
                 let sent_keys = &session.sent_keys;
-                let requested_keys = &mut session.requested_keys;
+                let mut remote_only_keys = Vec::new();
                 diff_sorted_keys(
                     &local_keys,
                     &remote_keys,
@@ -616,12 +732,15 @@ impl LoamSync<'_> {
                             push_keys.insert(local_only);
                         }
                     },
-                    |remote_only| {
-                        if requested_keys.insert(remote_only) {
-                            out_wants.insert(remote_only);
-                        }
-                    },
+                    |remote_only| remote_only_keys.push(remote_only),
                 );
+                for remote_only in remote_only_keys {
+                    if !self.db.reactor.is_known_or_compacted(&remote_only)?
+                        && session.mark_requested(remote_only)?
+                    {
+                        out_wants.insert(remote_only);
+                    }
+                }
             }
             ReconcileItem::NeedRange { interval } => {
                 for key in self

@@ -223,4 +223,48 @@ fn snapshot_upload_idempotency_conflict_not_found_and_gated_relay_pruning() {
         },
     )
     .expect("valid cold-start join");
+
+    // Uploading a snapshot for a non-milestone horizon (e.g., 450 when only 500 was committed)
+    // is rejected with 400 invalid_request, and size/retention caps are enforced.
+    let bad_milestone = svc
+        .upload_snapshot(
+            Hlc::new(450, 0),
+            &SnapshotUploadRequest {
+                snapshot: b"non-milestone".to_vec(),
+            },
+        )
+        .expect_err("non-milestone snapshot horizon must fail");
+    assert_eq!(bad_milestone.error.code, "invalid_request");
+
+    let mut capped = AuthorityService::new("auth-cap", None, Arc::new(ManualClock::new(100)))
+        .with_max_snapshot_bytes(4);
+    let cap_n = NodeId([0x09; 32]);
+    capped
+        .join_node(
+            cap_n,
+            &JoinNodeRequest {
+                protocol_version: AUTHORITY_PROTOCOL_VERSION,
+                horizon_hlc: Hlc::ZERO,
+                snapshot_sha256: None,
+                pushed_hlc: Hlc::new(100, 0),
+                pulled_seq: 0,
+            },
+        )
+        .expect("cap join");
+    capped
+        .ack(&ConsensusAckRequest {
+            node_id: cap_n,
+            pushed_hlc: Hlc::new(100, 0),
+            pulled_seq: 0,
+        })
+        .expect("cap ack");
+    let too_big = capped
+        .upload_snapshot(
+            Hlc::new(100, 0),
+            &SnapshotUploadRequest {
+                snapshot: vec![1, 2, 3, 4, 5],
+            },
+        )
+        .expect_err("oversized snapshot must fail");
+    assert_eq!(too_big.error.code, "payload_too_large");
 }

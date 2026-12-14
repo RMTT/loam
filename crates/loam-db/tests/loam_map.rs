@@ -505,3 +505,104 @@ fn dormant_revival_to_empty_map_and_schema_blob_round_trip() {
         );
     }
 }
+
+#[test]
+fn flatten_preserves_empty_submap_witness_revived_fields_and_dormant_tombstone_only_deltas() {
+    let n1 = NodeId([0x01; 32]);
+    let n2 = NodeId([0x02; 32]);
+    let nullable_schema = CollectionSchema::new("items")
+        .field(FieldDef::new("note", FieldType::Text, true))
+        .field(FieldDef::new("meta", FieldType::Map, true));
+
+    // 1. Tombstone-only MapDelta on an all-nullable schema must stay dormant (not live).
+    let mut tomb_only_delta = MapDelta::default();
+    tomb_only_delta
+        .ops
+        .insert(MapKey::from("k"), loam_core::MapOp::Remove);
+    let mut dormant_state = DocState::default();
+    dormant_state.apply_doc_op(
+        &DocOp::Patch {
+            fields: BTreeMap::new(),
+            maps: BTreeMap::from([("meta".into(), tomb_only_delta)]),
+        },
+        LwwStamp::new(Hlc::new(100, 0), n1),
+        true,
+    );
+    assert!(!dormant_state.evaluate(&nullable_schema).is_live);
+
+    // 2. Empty submap witness preservation across pre-horizon flattening + concurrent older Null.
+    let mut submap_delta = MapDelta {
+        ensure_map: true,
+        ..Default::default()
+    };
+    submap_delta.ops.insert(
+        MapKey::from("nested"),
+        loam_core::MapOp::Patch(MapDelta {
+            ensure_map: true,
+            ops: BTreeMap::from([(MapKey::from("x"), loam_core::MapOp::Set(Value::Integer(1)))]),
+        }),
+    );
+    let mut remove_x_delta = MapDelta::default();
+    remove_x_delta.ops.insert(
+        MapKey::from("nested"),
+        loam_core::MapOp::Patch(MapDelta {
+            ensure_map: false,
+            ops: BTreeMap::from([(MapKey::from("x"), loam_core::MapOp::Remove)]),
+        }),
+    );
+    let mut submap_state = DocState::default();
+    submap_state.apply_doc_op(
+        &DocOp::Upsert(BTreeMap::from([("note".into(), Value::Text("ok".into()))])),
+        LwwStamp::new(Hlc::new(100, 0), n1),
+        true,
+    );
+    submap_state.apply_doc_op(
+        &DocOp::Patch {
+            fields: BTreeMap::new(),
+            maps: BTreeMap::from([("meta".into(), submap_delta)]),
+        },
+        LwwStamp::new(Hlc::new(200, 0), n1),
+        true,
+    );
+    submap_state.apply_doc_op(
+        &DocOp::Patch {
+            fields: BTreeMap::new(),
+            maps: BTreeMap::from([("meta".into(), remove_x_delta)]),
+        },
+        LwwStamp::new(Hlc::new(250, 0), n1),
+        true,
+    );
+    assert!(submap_state.flatten_pre_horizon_tombstones(Hlc::new(300, 0)));
+    submap_state.apply_doc_op(
+        &DocOp::Upsert(BTreeMap::from([("meta".into(), Value::Null)])),
+        LwwStamp::new(Hlc::new(150, 0), n2),
+        true,
+    );
+    let expected_sub = dyn_map([(MapKey::from("nested"), Value::Map(LoamMap::new()))]);
+    assert_eq!(
+        submap_state.resolved_field("meta"),
+        Some(Value::Map(expected_sub))
+    );
+
+    // 3. Revived live doc preserves non-tombstoned live fields across pre-horizon flattening.
+    let mut revived = DocState::default();
+    revived.apply_doc_op(
+        &DocOp::Upsert(BTreeMap::from([("note".into(), Value::Text("v1".into()))])),
+        LwwStamp::new(Hlc::new(100, 0), n1),
+        true,
+    );
+    revived.apply_delete(LwwStamp::new(Hlc::new(150, 0), n1), true);
+    revived.apply_doc_op(
+        &DocOp::Upsert(BTreeMap::from([(
+            "note".into(),
+            Value::Text("revived".into()),
+        )])),
+        LwwStamp::new(Hlc::new(250, 0), n2),
+        true,
+    );
+    revived.flatten_pre_horizon_tombstones(Hlc::new(200, 0));
+    assert_eq!(
+        revived.resolved_field("note"),
+        Some(Value::Text("revived".to_string()))
+    );
+}

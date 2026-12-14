@@ -248,9 +248,6 @@ fn sync_load_blocks_materializes_dedups_parks_out_of_order_and_validates() {
         }
     );
     b_worker.stop_reactor_worker().unwrap();
-
-    // Verify Hlc is imported cleanly without unused warning if needed.
-    let _ = Hlc::ZERO;
 }
 
 fn drive_sync(
@@ -583,4 +580,84 @@ fn rbsr_sync_streams_chunks_in_topological_order_with_incremental_materializatio
     );
     assert_eq!(a.sync_root_hash().unwrap(), b.sync_root_hash().unwrap());
     assert_eq!(b.query_raw("tasks").count().unwrap(), 45);
+}
+
+#[test]
+fn sync_session_enforces_phase_transitions_and_resource_caps() {
+    use loam_core::SyncMessage;
+
+    let (mut a, _) = open_mem(1, 1_000);
+    let (mut b, _) = open_mem(2, 1_000);
+    a.put(
+        &Id::raw("tasks", "t1"),
+        &Fields::new().set("title", "hello").set("done", false),
+    )
+    .unwrap();
+
+    // 1. Responder rejects Step or Done before Hello.
+    let mut resp_early = b.sync().responder();
+    assert!(matches!(
+        b.sync().step(
+            &mut resp_early,
+            SyncMessage::Step {
+                reconcile: vec![],
+                want_keys: vec![],
+                blocks: vec![],
+                has_more_blocks: false,
+            }
+        ),
+        Err(LoamError::InvalidQuery(_))
+    ));
+    assert!(matches!(
+        b.sync().step(&mut resp_early, SyncMessage::Done),
+        Err(LoamError::InvalidQuery(_))
+    ));
+
+    // 2. Responder rejects duplicate Hello, and completed session rejects further messages.
+    let (mut init_idle, hello_idle) = b.sync().initiate().unwrap();
+    let mut resp_idle = a.sync().responder();
+    let mut resp_active = b.sync().responder();
+    let (_, hello_a) = a.sync().initiate().unwrap();
+    let _ = b.sync().step(&mut resp_active, hello_a.clone()).unwrap();
+    assert!(matches!(
+        b.sync().step(&mut resp_active, hello_a),
+        Err(LoamError::InvalidQuery(_))
+    ));
+    let done = a.sync().step(&mut resp_idle, hello_idle).unwrap().unwrap();
+    assert!(init_idle.is_complete() || b.sync().step(&mut init_idle, done).unwrap().is_none());
+    assert!(matches!(
+        b.sync().step(&mut init_idle, SyncMessage::Done),
+        Err(LoamError::InvalidQuery(_))
+    ));
+
+    // 3. max_empty_more_steps cap rejects infinite empty `has_more_blocks = true` loops.
+    let cfg_loop = loam_db::SyncConfig::default().with_max_empty_more_steps(2);
+    let (mut sess_loop, _) = b.sync().initiate_with_config(cfg_loop).unwrap();
+    let empty_more = SyncMessage::Step {
+        reconcile: vec![],
+        want_keys: vec![],
+        blocks: vec![],
+        has_more_blocks: true,
+    };
+    assert!(b.sync().step(&mut sess_loop, empty_more.clone()).is_ok());
+    assert!(b.sync().step(&mut sess_loop, empty_more.clone()).is_ok());
+    assert!(matches!(
+        b.sync().step(&mut sess_loop, empty_more),
+        Err(LoamError::InvalidQuery(_))
+    ));
+
+    // 4. max_rounds cap aborts overlong sessions.
+    let cfg_rounds = loam_db::SyncConfig::default().with_max_rounds(1);
+    let (mut sess_r, _) = b.sync().initiate_with_config(cfg_rounds).unwrap();
+    let step_ok = SyncMessage::Step {
+        reconcile: vec![],
+        want_keys: vec![],
+        blocks: vec![],
+        has_more_blocks: true,
+    };
+    let _ = b.sync().step(&mut sess_r, step_ok).unwrap();
+    assert!(matches!(
+        b.sync().step(&mut sess_r, SyncMessage::Done),
+        Err(LoamError::InvalidQuery(_))
+    ));
 }

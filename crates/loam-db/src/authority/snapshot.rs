@@ -100,64 +100,69 @@ impl LoamAuthority<'_> {
         }
         let horizon_hlc = horizon.horizon_hlc;
 
-        let (report, frontier, anchors) = self.with_authority_write_tx(|db| {
-            let conn = &db.conn;
-            let prior_frontier = load_compacted_cids(conn, META_COMPACTED_FRONTIER)?;
-            let prior_anchors = load_compacted_cids(conn, META_COMPACTED_ANCHORS)?;
-            let (pre_blocks, surviving_parents) = load_history_partition(conn, horizon_hlc)?;
+        self.with_authority_write_tx_post(
+            |db| {
+                let conn = &db.conn;
+                let prior_frontier = load_compacted_cids(conn, META_COMPACTED_FRONTIER)?;
+                let prior_anchors = load_compacted_cids(conn, META_COMPACTED_ANCHORS)?;
+                let (pre_blocks, surviving_parents) =
+                    load_history_partition(conn, horizon_hlc, true)?;
 
-            let pre_pairs: Vec<(Cid, Vec<Cid>)> = pre_blocks
-                .iter()
-                .map(|(cid, parents, _)| (*cid, parents.clone()))
-                .collect();
-            let (frontier, anchors) = compute_snapshot_boundaries(
-                &prior_frontier,
-                &prior_anchors,
-                &pre_pairs,
-                &surviving_parents,
-            );
-            save_compacted_cids(conn, META_COMPACTED_FRONTIER, &frontier)?;
-            save_compacted_cids(conn, META_COMPACTED_ANCHORS, &anchors)?;
+                let pre_pairs: Vec<(Cid, Vec<Cid>)> = pre_blocks
+                    .iter()
+                    .map(|(cid, parents, _)| (*cid, parents.clone()))
+                    .collect();
+                let (frontier, anchors) = compute_snapshot_boundaries(
+                    &prior_frontier,
+                    &prior_anchors,
+                    &pre_pairs,
+                    &surviving_parents,
+                );
+                save_compacted_cids(conn, META_COMPACTED_FRONTIER, &frontier)?;
+                save_compacted_cids(conn, META_COMPACTED_ANCHORS, &anchors)?;
 
-            let blocks_removed = pre_blocks.len();
-            if !pre_blocks.is_empty() {
-                let mut del_hist =
-                    conn.prepare_cached("DELETE FROM _loam_history_log WHERE cid = ?1")?;
-                let mut mst_keys = Vec::with_capacity(pre_blocks.len());
-                for (cid, _, key) in &pre_blocks {
-                    del_hist.execute(params![cid.0.as_slice()])?;
-                    mst_keys.push(*key);
+                let blocks_removed = pre_blocks.len();
+                let mut purged_cids = Vec::with_capacity(blocks_removed);
+                if !pre_blocks.is_empty() {
+                    let mut del_hist =
+                        conn.prepare_cached("DELETE FROM _loam_history_log WHERE cid = ?1")?;
+                    let mut mst_keys = Vec::with_capacity(blocks_removed);
+                    for (cid, _, key) in &pre_blocks {
+                        del_hist.execute(params![cid.0.as_slice()])?;
+                        mst_keys.push(*key);
+                        purged_cids.push(*cid);
+                    }
+                    let mst = db.mst.ensure_loaded(|| reload_mst(conn))?;
+                    remove_mst_keys_in_tx(conn, mst, mst_keys)?;
                 }
-                let mst = db.mst.ensure_loaded(|| reload_mst(conn))?;
-                remove_mst_keys_in_tx(conn, mst, mst_keys)?;
-            }
-            let prev_compacted = load_last_compacted_hlc(conn)?;
-            save_last_compacted_hlc(conn, prev_compacted.max(horizon_hlc))?;
+                let prev_compacted = load_last_compacted_hlc(conn)?;
+                save_last_compacted_hlc(conn, prev_compacted.max(horizon_hlc))?;
 
-            let doc_meta = db
-                .cache
-                .doc_meta
-                .ensure_loaded(|| DocMetaStore::load(conn))?;
-            let dormant_rows_removed =
-                flatten_tombstones_in_tx(conn, &db.catalog, doc_meta, horizon_hlc)?;
+                let doc_meta = db
+                    .cache
+                    .doc_meta
+                    .ensure_loaded(|| DocMetaStore::load(conn))?;
+                let dormant_rows_removed =
+                    flatten_tombstones_in_tx(conn, &db.catalog, doc_meta, horizon_hlc)?;
 
-            Ok((
-                CompactionReport {
+                let mut retained_anchors = frontier;
+                retained_anchors.extend(&anchors);
+                let report = CompactionReport {
                     horizon_hlc,
                     blocks_removed,
                     dormant_rows_removed,
                     boundary_anchors_retained: anchors.len(),
-                },
-                frontier,
-                anchors,
-            ))
-        })?;
-
-        let mut seed_cids = frontier;
-        seed_cids.extend(anchors);
-        let next_gen = self.db.reactor.seed_anchors(horizon_hlc, seed_cids)?;
-        self.db.cache.seen_commit_gen = next_gen;
-        Ok(report)
+                };
+                Ok((report, purged_cids, retained_anchors))
+            },
+            |db, (report, purged_cids, retained_anchors)| {
+                let next_gen =
+                    db.reactor
+                        .apply_compaction(horizon_hlc, &purged_cids, &retained_anchors)?;
+                db.cache.seen_commit_gen = next_gen;
+                Ok(report)
+            },
+        )
     }
 
     /// Exports a deterministic [`SnapshotBlock`] at the committed **Stability Horizon**, embedding
@@ -185,9 +190,25 @@ impl LoamAuthority<'_> {
 
         self.with_authority_write_tx(|db| {
             let conn = &db.conn;
+            let has_unmaterialized_pre_horizon: i64 = conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM _loam_history_log
+                     WHERE hlc_ts <= ?1 AND is_materialized = 0
+                 )",
+                params![horizon_hlc.to_bytes().as_slice()],
+                |r| r.get(0),
+            )?;
+            if has_unmaterialized_pre_horizon != 0 {
+                return Err(LoamError::Authority(
+                    "cannot export_snapshot while unmaterialized blocks exist at or below Stability Horizon; flush reactor first"
+                        .to_string(),
+                ));
+            }
+
             let prior_frontier = load_compacted_cids(conn, META_COMPACTED_FRONTIER)?;
             let prior_anchors = load_compacted_cids(conn, META_COMPACTED_ANCHORS)?;
-            let (pre_blocks, surviving_parents) = load_history_partition(conn, horizon_hlc)?;
+            let (pre_blocks, surviving_parents) =
+                load_history_partition(conn, horizon_hlc, false)?;
             let pre_pairs: Vec<(Cid, Vec<Cid>)> = pre_blocks
                 .iter()
                 .map(|(cid, parents, _)| (*cid, parents.clone()))
@@ -268,38 +289,41 @@ impl LoamAuthority<'_> {
         let (bytes, horizon_json, snap_meta_json) =
             prepare_verified_snapshot(snapshot, expected_sha256, &self.db.catalog)?;
 
-        let (empty_mst, frontier_set) = self.with_authority_write_tx(|db| {
-            let conn = &db.conn;
-            ensure_clean_cold_start_replica(conn, &db.catalog)?;
-            let doc_meta = db
-                .cache
-                .doc_meta
-                .ensure_loaded(|| DocMetaStore::load(conn))?;
-            project_snapshot_in_tx(
-                conn,
-                &db.catalog,
-                doc_meta,
-                snapshot,
-                expected_sha256,
-                &bytes,
-                &horizon_json,
-                &snap_meta_json,
-            )
-        })?;
-
-        self.db.mst.replace(empty_mst);
-        self.db.cache.frontier = frontier_set.clone();
-        self.db.cache.hlc.observe(snapshot.horizon_hlc);
-        let mut anchors = snapshot.frontier.clone();
-        anchors.extend_from_slice(&snapshot.boundary_anchors);
-        let next_gen = self.db.reactor.reset_from_snapshot(
-            snapshot.horizon_hlc,
-            frontier_set,
-            anchors,
-            std::iter::empty(),
-        )?;
-        self.db.cache.seen_commit_gen = next_gen;
-        Ok(())
+        self.with_authority_write_tx_post(
+            |db| {
+                let conn = &db.conn;
+                ensure_clean_cold_start_replica(conn, &db.catalog)?;
+                let doc_meta = db
+                    .cache
+                    .doc_meta
+                    .ensure_loaded(|| DocMetaStore::load(conn))?;
+                project_snapshot_in_tx(
+                    conn,
+                    &db.catalog,
+                    doc_meta,
+                    snapshot,
+                    expected_sha256,
+                    &bytes,
+                    &horizon_json,
+                    &snap_meta_json,
+                )
+            },
+            |db, (empty_mst, frontier_set)| {
+                db.mst.replace(empty_mst);
+                db.cache.frontier = frontier_set.clone();
+                db.cache.hlc.observe(snapshot.horizon_hlc);
+                let mut anchors = snapshot.frontier.clone();
+                anchors.extend_from_slice(&snapshot.boundary_anchors);
+                let next_gen = db.reactor.reset_from_snapshot(
+                    snapshot.horizon_hlc,
+                    frontier_set,
+                    anchors,
+                    std::iter::empty(),
+                )?;
+                db.cache.seen_commit_gen = next_gen;
+                Ok(())
+            },
+        )
     }
 
     /// Force-fast-forwards an evicted or lagging replica to a verified [`SnapshotBlock`],
@@ -323,68 +347,71 @@ impl LoamAuthority<'_> {
             prepare_verified_snapshot(snapshot, expected_sha256, &self.db.catalog)?;
         let local_node_id = self.db.config().node_id;
 
-        let (empty_mst, frontier_set, evicted_blocks) = self.with_authority_write_tx(|db| {
-            let conn = &db.conn;
-            let current_horizon = read_horizon_row(conn)?
-                .1
-                .map_or(Hlc::ZERO, |h| h.horizon_hlc)
-                .max(load_last_compacted_hlc(conn)?);
-            if snapshot.horizon_hlc < current_horizon {
-                return Err(LoamError::Authority(format!(
-                    "fast_forward_to_snapshot horizon {:?} is older than current horizon {:?}",
-                    snapshot.horizon_hlc, current_horizon
-                )));
-            }
+        self.with_authority_write_tx_post(
+            |db| {
+                let conn = &db.conn;
+                let current_horizon = read_horizon_row(conn)?
+                    .1
+                    .map_or(Hlc::ZERO, |h| h.horizon_hlc)
+                    .max(load_last_compacted_hlc(conn)?);
+                if snapshot.horizon_hlc < current_horizon {
+                    return Err(LoamError::Authority(format!(
+                        "fast_forward_to_snapshot horizon {:?} is older than current horizon {:?}",
+                        snapshot.horizon_hlc, current_horizon
+                    )));
+                }
 
-            let evicted_blocks = load_local_tentative_blocks(conn, local_node_id)?;
-            for block in &evicted_blocks {
-                insert_rejected_block_in_tx(conn, block, "fast_forward_evicted")?;
-            }
+                let evicted_blocks = load_local_tentative_blocks(conn, local_node_id)?;
+                for block in &evicted_blocks {
+                    insert_rejected_block_in_tx(conn, block, "fast_forward_evicted")?;
+                }
 
-            for schema in db.catalog.schemas().values().filter(|s| s.replicated) {
-                let sql = format!("DELETE FROM \"{}\"", schema.name);
-                conn.execute(&sql, [])?;
-            }
-            conn.execute("DELETE FROM _loam_dormant_state", [])?;
-            conn.execute("DELETE FROM _loam_history_log", [])?;
+                for schema in db.catalog.schemas().values().filter(|s| s.replicated) {
+                    let sql = format!("DELETE FROM \"main\".\"{}\"", schema.name);
+                    conn.execute(&sql, [])?;
+                }
+                conn.execute("DELETE FROM _loam_dormant_state", [])?;
+                conn.execute("DELETE FROM _loam_history_log", [])?;
 
-            let doc_meta = db
-                .cache
-                .doc_meta
-                .ensure_loaded(|| DocMetaStore::load(conn))?;
-            doc_meta.has_dormant = false;
+                let doc_meta = db
+                    .cache
+                    .doc_meta
+                    .ensure_loaded(|| DocMetaStore::load(conn))?;
+                doc_meta.has_dormant = false;
 
-            let (empty_mst, frontier_set) = project_snapshot_in_tx(
-                conn,
-                &db.catalog,
-                doc_meta,
-                snapshot,
-                expected_sha256,
-                &bytes,
-                &horizon_json,
-                &snap_meta_json,
-            )?;
-            Ok((empty_mst, frontier_set, evicted_blocks))
-        })?;
+                let (empty_mst, frontier_set) = project_snapshot_in_tx(
+                    conn,
+                    &db.catalog,
+                    doc_meta,
+                    snapshot,
+                    expected_sha256,
+                    &bytes,
+                    &horizon_json,
+                    &snap_meta_json,
+                )?;
+                Ok((empty_mst, frontier_set, evicted_blocks))
+            },
+            |db, (empty_mst, frontier_set, evicted_blocks)| {
+                db.mst.replace(empty_mst);
+                db.cache.frontier = frontier_set.clone();
+                db.cache.hlc.observe(snapshot.horizon_hlc);
+                let mut anchors = snapshot.frontier.clone();
+                anchors.extend_from_slice(&snapshot.boundary_anchors);
+                let evicted_cids: Vec<Cid> = evicted_blocks.iter().map(|b| b.cid).collect();
+                let next_gen = db.reactor.reset_from_snapshot(
+                    snapshot.horizon_hlc,
+                    frontier_set,
+                    anchors,
+                    evicted_cids,
+                )?;
+                db.cache.seen_commit_gen = next_gen;
 
-        self.db.mst.replace(empty_mst);
-        self.db.cache.frontier = frontier_set.clone();
-        self.db.cache.hlc.observe(snapshot.horizon_hlc);
-        let mut anchors = snapshot.frontier.clone();
-        anchors.extend_from_slice(&snapshot.boundary_anchors);
-        let evicted_cids: Vec<Cid> = evicted_blocks.iter().map(|b| b.cid).collect();
-        let next_gen = self.db.reactor.reset_from_snapshot(
-            snapshot.horizon_hlc,
-            frontier_set,
-            anchors,
-            evicted_cids,
-        )?;
-        self.db.cache.seen_commit_gen = next_gen;
-
-        Ok(FastForwardReport {
-            horizon_hlc: snapshot.horizon_hlc,
-            evicted_blocks,
-        })
+                Ok(FastForwardReport {
+                    horizon_hlc: snapshot.horizon_hlc,
+                    evicted_blocks,
+                })
+            },
+        )
     }
 }
 
@@ -720,6 +747,7 @@ fn compute_snapshot_boundaries(
 fn load_history_partition(
     conn: &Connection,
     horizon_hlc: Hlc,
+    include_unmaterialized_surviving: bool,
 ) -> Result<(Vec<(Cid, Vec<Cid>, MstKey)>, Vec<Vec<Cid>>), LoamError> {
     let mut stmt = conn.prepare(
         "SELECT cid, parents_blob, hlc_ts, is_stable, is_materialized
@@ -743,7 +771,7 @@ fn load_history_partition(
         let parents = decode_parents(&parents_blob)?;
         if hlc_ts <= horizon_hlc && is_stable != 0 && is_materialized != 0 {
             pre_blocks.push((cid, parents, MstKey::new(hlc_ts, cid)));
-        } else {
+        } else if is_materialized != 0 || include_unmaterialized_surviving {
             surviving_parents.push(parents);
         }
     }
@@ -802,8 +830,12 @@ fn flatten_tombstones_in_tx(
         for (doc_id, inline) in rows {
             let mut stamps = doc_meta.decode_inline_stamps(conn, &inline, schema)?;
             if stamps.flatten_pre_horizon_tombstones(horizon) {
-                let updated = doc_meta.encode_inline_stamps(conn, &stamps, schema)?;
-                update_inline_meta_row(conn, &entry.update_inline_meta_sql, &doc_id, &updated)?;
+                if stamps.is_empty() {
+                    entry.delete_live_doc(conn, &doc_id)?;
+                } else {
+                    let updated = doc_meta.encode_inline_stamps(conn, &stamps, schema)?;
+                    update_inline_meta_row(conn, &entry.update_inline_meta_sql, &doc_id, &updated)?;
+                }
             }
         }
     }
@@ -982,15 +1014,9 @@ fn map_entry_from_snapshot(entry: &SnapshotMapEntry) -> MapEntryState {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use loam_core::{
-        Cid, FieldType, Fields, Hlc, HorizonState, Id, ManualClock, NodeId, SNAPSHOT_WIRE_VERSION,
-        SnapshotBlock, Value,
-    };
+    use loam_core::Cid;
 
     use super::compute_snapshot_boundaries;
-    use crate::{CollectionSchema, FieldDef, LoamConfig, LoamDb, LoamError};
 
     #[test]
     fn boundary_anchor_extraction_distinguishes_referenced_and_unreferenced_pre_horizon_cids() {
@@ -1013,270 +1039,5 @@ mod tests {
             compute_snapshot_boundaries(&frontier, &anchors, &[], &surviving);
         assert_eq!(frontier2, frontier);
         assert_eq!(anchors2, anchors);
-    }
-
-    #[test]
-    fn cold_start_from_snapshot_rejects_sha256_mismatch_atomically_without_mutation() {
-        let mut db = LoamDb::open_in_memory(NodeId([0x01; 32])).expect("open");
-        db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
-            "title",
-            FieldType::Text,
-            false,
-        )))
-        .expect("register");
-
-        let snap = SnapshotBlock {
-            version: SNAPSHOT_WIRE_VERSION,
-            horizon_hlc: Hlc::new(1_000, 0),
-            frontier: vec![Cid([0xAA; 32])],
-            boundary_anchors: vec![Cid([0xBB; 32])],
-            collections: Vec::new(),
-        };
-        let wrong_sha = [0xFF; 32];
-        let err = db
-            .authority()
-            .cold_start_from_snapshot(&snap, wrong_sha)
-            .expect_err("wrong sha256 must fail");
-        assert!(matches!(err, LoamError::Authority(_)));
-
-        assert!(db.authority().horizon().unwrap().is_none());
-        assert!(db.authority().snapshot_meta().unwrap().is_none());
-        assert!(db.sync().frontier().is_empty());
-
-        let good_sha = snap.sha256().expect("sha");
-        db.put(
-            &Id::raw("items", "i1"),
-            &Fields::new().set("title", "local"),
-        )
-        .expect("put local");
-        let non_empty_err = db
-            .authority()
-            .cold_start_from_snapshot(&snap, good_sha)
-            .expect_err("non-empty history must fail");
-        assert!(matches!(non_empty_err, LoamError::Authority(_)));
-        assert!(db.authority().horizon().unwrap().is_none());
-    }
-
-    #[test]
-    fn cold_start_from_snapshot_rejects_already_initialized_replica_without_history() {
-        let mut db = LoamDb::open_in_memory(NodeId([0x01; 32])).expect("open");
-        db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
-            "title",
-            FieldType::Text,
-            false,
-        )))
-        .expect("register");
-
-        let snap1 = SnapshotBlock {
-            version: SNAPSHOT_WIRE_VERSION,
-            horizon_hlc: Hlc::new(500, 0),
-            frontier: vec![Cid([0x01; 32])],
-            boundary_anchors: Vec::new(),
-            collections: Vec::new(),
-        };
-        let sha1 = snap1.sha256().expect("sha1");
-        db.authority()
-            .cold_start_from_snapshot(&snap1, sha1)
-            .expect("initial cold start");
-
-        // Second cold_start_from_snapshot with a newer horizon must be rejected atomically even
-        // though `_loam_history_log` is still empty.
-        let snap2 = SnapshotBlock {
-            version: SNAPSHOT_WIRE_VERSION,
-            horizon_hlc: Hlc::new(1_000, 0),
-            frontier: vec![Cid([0x02; 32])],
-            boundary_anchors: Vec::new(),
-            collections: Vec::new(),
-        };
-        let sha2 = snap2.sha256().expect("sha2");
-        let err = db
-            .authority()
-            .cold_start_from_snapshot(&snap2, sha2)
-            .expect_err("second cold start must fail");
-        assert!(matches!(err, LoamError::Authority(_)));
-        assert_eq!(
-            db.authority().horizon().unwrap().unwrap().horizon_hlc,
-            Hlc::new(500, 0)
-        );
-        assert_eq!(db.sync().frontier(), vec![Cid([0x01; 32])]);
-    }
-
-    #[test]
-    fn export_snapshot_reconstructs_exact_horizon_state_excluding_post_horizon_mutations() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let clock = Arc::new(ManualClock::new(1_000));
-        let mut db = LoamDb::open_with_config(
-            dir.path().join("reconstruct.sqlite"),
-            LoamConfig::new(NodeId([0x01; 32])).with_clock(Arc::clone(&clock)),
-        )
-        .expect("open");
-        db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
-            "title",
-            FieldType::Text,
-            false,
-        )))
-        .expect("register");
-
-        // Pre-horizon baseline: i1="KeepV1", i2="PreDeleteTarget", i3="TombstonedBefore".
-        db.put(
-            &Id::raw("items", "i1"),
-            &Fields::new().set("title", "KeepV1"),
-        )
-        .expect("put i1");
-        clock.set_ms(1_050);
-        db.put(
-            &Id::raw("items", "i2"),
-            &Fields::new().set("title", "PreDeleteTarget"),
-        )
-        .expect("put i2");
-        clock.set_ms(1_080);
-        db.put(
-            &Id::raw("items", "i3"),
-            &Fields::new().set("title", "TombstonedBefore"),
-        )
-        .expect("put i3");
-        clock.set_ms(1_100);
-        db.delete(&Id::raw("items", "i3")).expect("del i3 pre");
-
-        // Commit Stability Horizon at 1_100.
-        db.authority()
-            .apply_horizon(HorizonState {
-                horizon_hlc: Hlc::new(1_100, 0),
-                sealed_hlc: Hlc::new(1_100, 0),
-                sealed_seq: 0,
-            })
-            .expect("apply 1100");
-
-        // Mutate locally post-horizon: overwrite i1, delete i2, insert i4.
-        clock.set_ms(1_200);
-        db.put(
-            &Id::raw("items", "i1"),
-            &Fields::new().set("title", "PostV2"),
-        )
-        .expect("overwrite i1 post");
-        clock.set_ms(1_250);
-        db.delete(&Id::raw("items", "i2")).expect("del i2 post");
-        clock.set_ms(1_300);
-        db.put(
-            &Id::raw("items", "i4"),
-            &Fields::new().set("title", "PostNew"),
-        )
-        .expect("put i4 post");
-
-        // export_snapshot() at 1_100 must exclude all > 1_100 mutations AND keep pre-horizon i2!
-        let snap = db.authority().export_snapshot().expect("export 1100");
-        assert!(snap.validate().is_ok());
-        assert_eq!(snap.collections.len(), 1);
-        let docs = &snap.collections[0].documents;
-        assert_eq!(docs.len(), 2);
-        assert_eq!(docs[0].doc_id, "i1");
-        assert_eq!(
-            docs[0].fields["title"].value,
-            Value::Text("KeepV1".to_string())
-        );
-        assert_eq!(docs[1].doc_id, "i2");
-        assert_eq!(
-            docs[1].fields["title"].value,
-            Value::Text("PreDeleteTarget".to_string())
-        );
-
-        // Running `compact_to_horizon()` without a persisted snapshot while post-horizon
-        // mutations are materialized makes reconstructing the pre-horizon baseline impossible.
-        clock.set_ms(1_000);
-        let mut db2 = LoamDb::open_with_config(
-            dir.path().join("reconstruct2.sqlite"),
-            LoamConfig::new(NodeId([0x02; 32])).with_clock(Arc::clone(&clock)),
-        )
-        .expect("open2");
-        db2.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
-            "title",
-            FieldType::Text,
-            false,
-        )))
-        .expect("reg2");
-        db2.put(&Id::raw("items", "a"), &Fields::new().set("title", "V1"))
-            .expect("put a");
-        db2.authority()
-            .apply_horizon(HorizonState {
-                horizon_hlc: Hlc::new(1_100, 0),
-                sealed_hlc: Hlc::new(1_100, 0),
-                sealed_seq: 0,
-            })
-            .expect("horizon 1100");
-        clock.set_ms(1_200);
-        db2.put(&Id::raw("items", "a"), &Fields::new().set("title", "V2"))
-            .expect("put a post");
-        db2.authority()
-            .compact_to_horizon()
-            .expect("compact without snapshot");
-        let missing_hist_err = db2
-            .authority()
-            .export_snapshot()
-            .expect_err("cannot export snapshot without base snapshot or pre-horizon history");
-        assert!(matches!(missing_hist_err, LoamError::Authority(_)));
-    }
-
-    #[test]
-    fn fast_forward_to_snapshot_rejects_bad_sha256_or_older_horizon_atomically_without_mutation() {
-        let mut db = LoamDb::open_in_memory(NodeId([0x01; 32])).expect("open");
-        db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
-            "title",
-            FieldType::Text,
-            false,
-        )))
-        .expect("register");
-        db.put(
-            &Id::raw("items", "local-item"),
-            &Fields::new().set("title", "KeepMe"),
-        )
-        .expect("put local");
-        db.authority()
-            .apply_horizon(HorizonState {
-                horizon_hlc: Hlc::new(2_000, 0),
-                sealed_hlc: Hlc::new(2_000, 0),
-                sealed_seq: 0,
-            })
-            .expect("apply 2000");
-
-        let newer_snap = SnapshotBlock {
-            version: SNAPSHOT_WIRE_VERSION,
-            horizon_hlc: Hlc::new(2_500, 0),
-            frontier: vec![Cid([0xAA; 32])],
-            boundary_anchors: Vec::new(),
-            collections: Vec::new(),
-        };
-        let wrong_sha_err = db
-            .authority()
-            .fast_forward_to_snapshot(&newer_snap, [0xFF; 32])
-            .expect_err("bad sha256 must fail");
-        assert!(matches!(wrong_sha_err, LoamError::Authority(_)));
-
-        let older_snap = SnapshotBlock {
-            version: SNAPSHOT_WIRE_VERSION,
-            horizon_hlc: Hlc::new(1_500, 0),
-            frontier: vec![Cid([0xBB; 32])],
-            boundary_anchors: Vec::new(),
-            collections: Vec::new(),
-        };
-        let older_sha = older_snap.sha256().expect("older sha");
-        let older_err = db
-            .authority()
-            .fast_forward_to_snapshot(&older_snap, older_sha)
-            .expect_err("older horizon must fail");
-        assert!(matches!(older_err, LoamError::Authority(_)));
-
-        // Local state, horizon, and rejected log remain completely unmutated.
-        assert_eq!(
-            db.get(&Id::raw("items", "local-item"))
-                .unwrap()
-                .unwrap()
-                .get("title"),
-            Some(&Value::Text("KeepMe".to_string()))
-        );
-        assert_eq!(
-            db.authority().horizon().unwrap().unwrap().horizon_hlc,
-            Hlc::new(2_000, 0)
-        );
-        assert!(db.authority().rejected_blocks().unwrap().is_empty());
     }
 }

@@ -433,3 +433,82 @@ fn consensus_kv_cas_tombstones_delta_sync_and_system_prefix_guard() {
     let horizon_rec = svc.get_kv(AUTHORITY_HORIZON_KEY).expect("get horizon");
     assert_eq!(horizon_rec.version, 1);
 }
+
+#[test]
+fn clock_skew_on_join_ack_pre_seal_push_advances_sealed_seq_and_pull_bounds() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let dyn_clock: Arc<dyn loam_core::Clock> = Arc::clone(&clock) as Arc<dyn loam_core::Clock>;
+    let mut svc = AuthorityService::new("auth-hardening", Some(100), dyn_clock);
+    let n1 = NodeId([0x11; 32]);
+    let n2 = NodeId([0x22; 32]);
+
+    // Clock skew enforced on join_node & ack.
+    let skew_join = svc
+        .join_node(n1, &join_req(Hlc::ZERO, Hlc::new(1_200, 0), 0))
+        .expect_err("skewed join must fail");
+    assert_eq!(skew_join.error.code, "clock_skew_too_large");
+
+    svc.join_node(n1, &join_req(Hlc::ZERO, Hlc::new(1_050, 0), 0))
+        .expect("n1 join");
+    svc.join_node(n2, &join_req(Hlc::ZERO, Hlc::new(1_050, 0), 0))
+        .expect("n2 join");
+
+    let skew_ack = svc
+        .ack(&ConsensusAckRequest {
+            node_id: n1,
+            pushed_hlc: Hlc::new(1_200, 0),
+            pulled_seq: 0,
+        })
+        .expect_err("skewed ack must fail");
+    assert_eq!(skew_ack.error.code, "clock_skew_too_large");
+
+    // n1 seals at 1_050 while n2 already acked 1_050 => sealed_hlc = 1_050, sealed_seq = 0.
+    svc.ack(&ConsensusAckRequest {
+        node_id: n1,
+        pushed_hlc: Hlc::new(1_050, 0),
+        pulled_seq: 0,
+    })
+    .expect("seal 1050");
+
+    // Advance horizon cleanly to 1_050, then push one block so `latest_relay_seq = 1` before
+    // sealing `sealed_hlc = 1_100` with `pulled_seq = 0 < sealed_seq = 1`.
+    clock.set_ms(1_100);
+    svc.push_blocks(&RelayPushRequest {
+        node_id: n1,
+        blocks: vec![env(0x99, Hlc::new(1_100, 0), vec![9, 9])],
+    })
+    .expect("relay seq 1");
+    svc.ack(&ConsensusAckRequest {
+        node_id: n2,
+        pushed_hlc: Hlc::new(1_100, 0),
+        pulled_seq: 0,
+    })
+    .expect("n2 advance");
+    let sealed = svc
+        .ack(&ConsensusAckRequest {
+            node_id: n1,
+            pushed_hlc: Hlc::new(1_100, 0),
+            pulled_seq: 0,
+        })
+        .expect("n1 seal 1100");
+    assert_eq!(sealed.horizon.horizon_hlc, Hlc::new(1_050, 0));
+    assert_eq!(sealed.horizon.sealed_hlc, Hlc::new(1_100, 0));
+    assert_eq!(sealed.horizon.sealed_seq, 1);
+
+    // A block pushed with hlc_ts <= sealed_hlc (1_080 <= 1_100) while sealed_hlc > horizon_hlc
+    // must advance sealed_seq to include that block before n1 & n2 can advance horizon_hlc.
+    let pushed = svc
+        .push_blocks(&RelayPushRequest {
+            node_id: n1,
+            blocks: vec![env(0xAA, Hlc::new(1_080, 0), vec![1, 2, 3])],
+        })
+        .expect("pre-seal push");
+    assert_eq!(svc.status().horizon.sealed_seq, pushed.latest_relay_seq);
+
+    // pull_blocks rejects out-of-range after_seq > latest_relay_seq.
+    let oob_pull = svc
+        .pull_blocks(pushed.latest_relay_seq + 1, 10)
+        .expect_err("after_seq > latest_relay_seq must fail");
+    assert_eq!(oob_pull.error.code, "invalid_request");
+    assert_eq!(oob_pull.http_status(), 400);
+}

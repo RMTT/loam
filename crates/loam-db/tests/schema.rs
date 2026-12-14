@@ -281,3 +281,72 @@ fn reopen_and_long_lived_wal_reader_discover_new_collections_and_additive_column
         Some(&Value::Text("done".into()))
     );
 }
+
+#[test]
+fn reserved_meta_case_indexes_table_collision_and_extra_map_fields_upgrade() {
+    use loam_core::{DocOp, EventBlock, LoamMap, MapDelta, MapKey};
+
+    let mut db = LoamDb::open_in_memory(NodeId([0x55; 32])).expect("open");
+
+    // 1. Case-insensitive `_meta` collection name and `idx_loam_`/`sqlite_` index prefixes rejected.
+    for bad_col in ["users_META", "Items_Meta"] {
+        assert!(matches!(
+            db.register_collection(&CollectionSchema::new(bad_col).field(FieldDef::new(
+                "x",
+                FieldType::Text,
+                false
+            ))),
+            Err(LoamError::InvalidSchema(_))
+        ));
+    }
+    for bad_idx in ["idx_loam_custom", "IDX_LOAM_UP", "sqlite_auto"] {
+        assert!(matches!(
+            db.register_collection(
+                &CollectionSchema::new("widgets")
+                    .field(FieldDef::new("x", FieldType::Text, false))
+                    .index(IndexDef::new(bad_idx, vec!["x"]))
+            ),
+            Err(LoamError::InvalidSchema(_))
+        ));
+    }
+
+    // 2. Remote EventBlock with a future Map field promotes `extra_map_fields` on schema upgrade.
+    let v1 = CollectionSchema::new("profiles").field(FieldDef::new("name", FieldType::Text, false));
+    db.register_collection(&v1).expect("v1");
+
+    let mut mdelta = MapDelta {
+        ensure_map: true,
+        ops: BTreeMap::new(),
+    };
+    mdelta
+        .ops
+        .insert(MapKey::from("k"), loam_core::MapOp::Set(Value::Integer(42)));
+    let remote = EventBlock::new(
+        vec![],
+        BTreeMap::from([(
+            loam_core::Id::raw("profiles", "p1"),
+            DocOp::Patch {
+                fields: BTreeMap::from([("name".into(), Value::Text("Ada".into()))]),
+                maps: BTreeMap::from([("attrs".into(), mdelta)]),
+            },
+        )]),
+        Hlc::new(200, 0),
+        NodeId([0x66; 32]),
+    )
+    .unwrap();
+    db.sync()
+        .load_blocks([remote])
+        .expect("load v2 delta on v1");
+
+    let v2 = v1.field(FieldDef::new("attrs", FieldType::Map, true));
+    db.register_collection(&v2).expect("upgrade v2");
+    let mut expected = LoamMap::new();
+    expected.insert(MapKey::from("k"), Value::Integer(42));
+    assert_eq!(
+        db.get(&loam_core::Id::raw("profiles", "p1"))
+            .unwrap()
+            .unwrap()
+            .get("attrs"),
+        Some(&Value::Map(expected))
+    );
+}

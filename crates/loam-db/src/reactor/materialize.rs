@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use loam_core::{Cid, Id, LwwStamp};
 use rusqlite::Connection;
@@ -34,7 +34,7 @@ pub(crate) fn materialize_batch_in_tx(
     batch_cids: &[Cid],
 ) -> Result<BTreeSet<Cid>, LoamError> {
     let mut frontier = load_frontier(conn)?;
-    let mut touched_docs: HashMap<Id, CachedDocEntry> = HashMap::new();
+    let mut touched_docs: BTreeMap<Id, CachedDocEntry> = BTreeMap::new();
 
     for &cid in batch_cids {
         let (block, is_stable) = load_history_block_by_cid(conn, cid)?;
@@ -50,8 +50,8 @@ pub(crate) fn materialize_batch_in_tx(
             }
 
             let cached = match touched_docs.entry(doc_key.clone()) {
-                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => {
                     let loaded = load_doc_state(conn, doc_meta, schema, entry, doc_key.as_str())?;
                     v.insert(loaded)
                 }
@@ -82,8 +82,10 @@ pub(crate) fn materialize_batch_in_tx(
             if cached.origin == DocOrigin::Live {
                 entry.delete_live_doc(conn, doc_id)?;
             }
-            let state_bytes = cached.state.to_bytes()?;
-            doc_meta.upsert_dormant_row(conn, entry.id, doc_id, summary, &state_bytes)?;
+            if !(cached.origin == DocOrigin::Absent && cached.state.is_empty()) {
+                let state_bytes = cached.state.to_bytes()?;
+                doc_meta.upsert_dormant_row(conn, entry.id, doc_id, summary, &state_bytes)?;
+            }
         }
     }
 

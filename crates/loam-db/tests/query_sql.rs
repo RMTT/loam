@@ -260,3 +260,46 @@ fn writer_sql_exec_captures_bulk_changes_and_rejects_returning_and_tx_control() 
         "rejected RETURNING statement must not mutate Present Table"
     );
 }
+
+#[test]
+fn sql_exec_guards_clauses_authorizer_empty_id_and_duplicate_named_params() {
+    let mut db = LoamDb::open_in_memory(NodeId([0x04; 32])).expect("open");
+    seed_tasks(&mut db);
+
+    for bad_sql in [
+        "INSERT OR ROLLBACK INTO tasks (_id, project, title, votes, done) VALUES ('bad', 'p', 't', 1, 0)",
+        "UPDATE OR FAIL tasks SET votes = 9 WHERE _id = 't1'",
+        "PRAGMA writable_schema = ON",
+        "ATTACH DATABASE ':memory:' AS aux",
+        "VACUUM",
+        "CREATE TABLE evil (x INT)",
+        "DROP TABLE tasks",
+        "UPDATE '_loam_authority' SET value = 'pwnd'",
+        "INSERT INTO '_loam_authority' (key, version, deleted, value) VALUES ('k', 1, 0, '1')",
+    ] {
+        assert!(
+            matches!(db.sql_exec(bad_sql, []), Err(LoamError::InvalidQuery(_))),
+            "expected InvalidQuery for `{bad_sql}`"
+        );
+    }
+
+    // Empty `_id` rejected by hook & CHECK constraint.
+    assert!(
+        db.sql_exec(
+            "INSERT INTO tasks (_id, project, title, votes, done) VALUES ('', 'p', 'empty', 1, 0)",
+            [],
+        )
+        .is_err()
+    );
+
+    // Duplicate named parameter on the very first `.filter(...)` call is rejected cleanly.
+    let dup_err = db
+        .query_raw("tasks")
+        .filter(
+            "project = :p OR title = :p",
+            named_params! { ":p": "alpha", ":p": "beta" },
+        )
+        .fetch()
+        .expect_err("duplicate named params on first filter must fail");
+    assert!(matches!(dup_err, LoamError::InvalidQuery(_)));
+}

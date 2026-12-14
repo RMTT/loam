@@ -18,6 +18,12 @@ pub const RBSR_TRUNCATION_THRESHOLD: u64 = 30;
 /// message.
 pub const DEFAULT_SYNC_CHUNK_BLOCKS: usize = 64;
 
+/// Maximum number of [`ReconcileItem`] entries permitted in a single [`SyncMessage::Step`].
+pub const MAX_RECONCILE_ITEMS_PER_MSG: usize = 4_096;
+
+/// Maximum number of `want_keys` permitted in a single [`SyncMessage::Step`].
+pub const MAX_WANT_KEYS_PER_MSG: usize = 65_536;
+
 const SYNC_MSG_WIRE_VERSION: u8 = 1;
 const SYNC_MSG_TAG_HELLO: u8 = 0;
 const SYNC_MSG_TAG_STEP: u8 = 1;
@@ -255,34 +261,32 @@ impl SyncMessage {
     pub fn validate(&self) -> Result<(), CoreError> {
         match self {
             Self::Hello { root, root_split } => {
+                validate_hello_cross_fields(*root, root_split.as_ref())?;
                 if let Some(item) = root_split {
                     item.validate()?;
-                    if root.count == 0 {
-                        return Err(CoreError::InvalidEncoding(
-                            "Hello cannot include root_split when root.count == 0".to_string(),
-                        ));
-                    }
-                    match item {
-                        ReconcileItem::Split { interval, .. }
-                        | ReconcileItem::Keys { interval, .. } => {
-                            if *interval != KeyInterval::ALL {
-                                return Err(CoreError::InvalidEncoding(
-                                    "Hello root_split must cover KeyInterval::ALL".to_string(),
-                                ));
-                            }
-                        }
-                        ReconcileItem::NeedRange { .. } => {
-                            return Err(CoreError::InvalidEncoding(
-                                "Hello root_split cannot be NeedRange".to_string(),
-                            ));
-                        }
-                    }
                 }
                 Ok(())
             }
             Self::Step {
-                reconcile, blocks, ..
+                reconcile,
+                want_keys,
+                blocks,
+                ..
             } => {
+                if reconcile.len() > MAX_RECONCILE_ITEMS_PER_MSG {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "SyncMessage::Step reconcile count {} exceeds max {}",
+                        reconcile.len(),
+                        MAX_RECONCILE_ITEMS_PER_MSG
+                    )));
+                }
+                if want_keys.len() > MAX_WANT_KEYS_PER_MSG {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "SyncMessage::Step want_keys count {} exceeds max {}",
+                        want_keys.len(),
+                        MAX_WANT_KEYS_PER_MSG
+                    )));
+                }
                 for item in reconcile {
                     item.validate()?;
                 }
@@ -330,6 +334,75 @@ impl SyncMessage {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
         decode_sync_message(bytes)
     }
+}
+
+fn validate_hello_cross_fields(
+    root: SubtreeSummary,
+    root_split: Option<&ReconcileItem>,
+) -> Result<(), CoreError> {
+    if root.count == 0 && root.hash != EMPTY_ROOT_HASH {
+        return Err(CoreError::InvalidEncoding(
+            "Hello with root.count == 0 must have EMPTY_ROOT_HASH".to_string(),
+        ));
+    }
+    if let Some(item) = root_split {
+        if root.count == 0 {
+            return Err(CoreError::InvalidEncoding(
+                "Hello cannot include root_split when root.count == 0".to_string(),
+            ));
+        }
+        match item {
+            ReconcileItem::Keys { interval, keys } => {
+                if *interval != KeyInterval::ALL {
+                    return Err(CoreError::InvalidEncoding(
+                        "Hello root_split must cover KeyInterval::ALL".to_string(),
+                    ));
+                }
+                let count = u64::try_from(keys.len()).map_err(|_| {
+                    CoreError::InvalidEncoding("Hello root_split keys overflow u64".to_string())
+                })?;
+                if count != root.count {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "Hello root_split Keys count {count} != root.count {}",
+                        root.count
+                    )));
+                }
+            }
+            ReconcileItem::Split {
+                interval,
+                entries,
+                children,
+            } => {
+                if *interval != KeyInterval::ALL {
+                    return Err(CoreError::InvalidEncoding(
+                        "Hello root_split must cover KeyInterval::ALL".to_string(),
+                    ));
+                }
+                let mut total = u64::try_from(entries.len()).map_err(|_| {
+                    CoreError::InvalidEncoding("Hello root_split entries overflow u64".to_string())
+                })?;
+                for child in children.iter().flatten() {
+                    total = total.checked_add(child.count).ok_or_else(|| {
+                        CoreError::InvalidEncoding(
+                            "Hello root_split child counts overflow u64".to_string(),
+                        )
+                    })?;
+                }
+                if total != root.count {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "Hello root_split Split count {total} != root.count {}",
+                        root.count
+                    )));
+                }
+            }
+            ReconcileItem::NeedRange { .. } => {
+                return Err(CoreError::InvalidEncoding(
+                    "Hello root_split cannot be NeedRange".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn encode_bound(buf: &mut Vec<u8>, bound: Option<MstKey>) {
@@ -440,7 +513,18 @@ fn decode_reconcile_item(reader: &mut BinaryReader<'_>) -> Result<ReconcileItem,
         RECONCILE_TAG_SPLIT => {
             let interval = decode_interval(reader)?;
             let entries = decode_mst_key_vec(reader)?;
+            if entries.is_empty() {
+                return Err(CoreError::InvalidEncoding(
+                    "ReconcileItem::Split entries cannot be empty".to_string(),
+                ));
+            }
             let child_count = reader.read_u32()? as usize;
+            if child_count != entries.len() + 1 {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "ReconcileItem::Split children length {child_count} != entries.len() + 1 ({})",
+                    entries.len() + 1
+                )));
+            }
             if child_count > reader.remaining() {
                 return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
             }
@@ -576,10 +660,16 @@ pub fn decode_sync_message(bytes: &[u8]) -> Result<SyncMessage, CoreError> {
                     )));
                 }
             };
+            validate_hello_cross_fields(root, root_split.as_ref())?;
             SyncMessage::Hello { root, root_split }
         }
         SYNC_MSG_TAG_STEP => {
             let reconcile_count = reader.read_u32()? as usize;
+            if reconcile_count > MAX_RECONCILE_ITEMS_PER_MSG {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "SyncMessage::Step reconcile count {reconcile_count} exceeds max {MAX_RECONCILE_ITEMS_PER_MSG}"
+                )));
+            }
             if reconcile_count
                 .checked_mul(3)
                 .is_none_or(|needed| needed > reader.remaining())
@@ -591,6 +681,12 @@ pub fn decode_sync_message(bytes: &[u8]) -> Result<SyncMessage, CoreError> {
                 reconcile.push(decode_reconcile_item(&mut reader)?);
             }
             let want_keys = decode_mst_key_vec(&mut reader)?;
+            if want_keys.len() > MAX_WANT_KEYS_PER_MSG {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "SyncMessage::Step want_keys count {} exceeds max {MAX_WANT_KEYS_PER_MSG}",
+                    want_keys.len()
+                )));
+            }
             let block_count = reader.read_u32()? as usize;
             if block_count
                 .checked_mul(MIN_EVENT_BLOCK_BODY_BYTES)
@@ -630,7 +726,6 @@ pub fn decode_sync_message(bytes: &[u8]) -> Result<SyncMessage, CoreError> {
             "trailing bytes in SyncMessage payload".to_string(),
         ));
     }
-    msg.validate()?;
     Ok(msg)
 }
 

@@ -684,9 +684,17 @@ fn value_ref_to_opt_blob(v: ValueRef<'_>, col: &str) -> Result<Option<Vec<u8>>, 
 
 fn value_ref_to_id(v: ValueRef<'_>) -> Result<String, LoamError> {
     match v {
-        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|e| LoamError::Core(CoreError::InvalidEncoding(format!("non-UTF8 id: {e}")))),
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).map_err(|e| {
+                LoamError::Core(CoreError::InvalidEncoding(format!("non-UTF8 id: {e}")))
+            })?;
+            if s.is_empty() {
+                return Err(LoamError::InvalidSchema(
+                    "Present Table '_id' must not be empty".to_string(),
+                ));
+            }
+            Ok(s.to_owned())
+        }
         other => Err(LoamError::Core(CoreError::InvalidEncoding(format!(
             "Present Table primary key must be TEXT, got {other:?}"
         )))),

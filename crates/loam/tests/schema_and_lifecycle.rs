@@ -176,3 +176,58 @@ fn savepoint_recovery_bulk_sql_and_live_compaction() {
         .expect("post vacuum write");
     assert!(reader.get(&extra).unwrap().is_some());
 }
+
+#[collection("events_kw")]
+#[derive(Debug, Clone, PartialEq)]
+struct KeywordEvent {
+    #[loam(index)]
+    r#type: String,
+    payload: Option<String>,
+}
+
+#[test]
+fn typed_subset_update_preserves_evolved_columns_and_raw_identifier_fields() {
+    let mut db = LoamDb::open_in_memory(NodeId([0x33; 32])).expect("open");
+    db.register::<NoteV3>().expect("register NoteV3");
+    let mut flags = LoamMap::new();
+    flags.insert("pinned".to_string(), true);
+    let nid = db
+        .create(&NoteV3 {
+            title: "v3".into(),
+            tag: Some("alpha".into()),
+            body: "initial".into(),
+            priority: Some(7),
+            flags: Some(flags.clone()),
+        })
+        .expect("create v3");
+
+    // Subset update using NoteV1 preserves V3 columns (`tag`, `priority`, `flags`).
+    let v1_id = NoteV1::id(nid.as_str());
+    db.update(&v1_id, |doc| {
+        doc.body = "updated-by-v1".into();
+    })
+    .expect("subset update via NoteV1");
+    let after = db.get(&nid).expect("get v3").expect("exists");
+    assert_eq!(after.body, "updated-by-v1");
+    assert_eq!(after.tag.as_deref(), Some("alpha"));
+    assert_eq!(after.priority, Some(7));
+    assert_eq!(after.flags, Some(flags));
+
+    // Raw Rust keyword field (`r#type`) maps cleanly to SQL column `type` without `r#`.
+    db.register::<KeywordEvent>()
+        .expect("register KeywordEvent");
+    let eid = db
+        .create(&KeywordEvent {
+            r#type: "click".into(),
+            payload: Some("ok".into()),
+        })
+        .expect("create keyword");
+    let fetched = db
+        .query::<KeywordEvent>()
+        .filter("type = ?1", ["click"])
+        .first()
+        .expect("query raw keyword col")
+        .expect("found");
+    assert_eq!(fetched.id, eid);
+    assert_eq!(fetched.r#type, "click");
+}

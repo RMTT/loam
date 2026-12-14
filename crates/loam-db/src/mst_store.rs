@@ -15,25 +15,43 @@ const MST_META_KEY: &str = "mst_meta";
 /// Read-only backing page loader for [`Mst`] backed by the SQLite `_mst_nodes` table.
 pub(crate) struct SqliteMstStore<'a> {
     conn: &'a Connection,
+    sqlite_error: Option<rusqlite::Error>,
 }
 
 impl<'a> SqliteMstStore<'a> {
     pub(crate) const fn new(conn: &'a Connection) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            sqlite_error: None,
+        }
     }
 }
 
 impl MstStore for SqliteMstStore<'_> {
     fn load_node(&mut self, id: MstNodeId) -> Result<Option<MstNode>, CoreError> {
         let id_i64 = to_i64(id, "id")?;
-        let mut stmt = self
+        let mut stmt = match self
             .conn
             .prepare_cached("SELECT level, hash, data FROM _mst_nodes WHERE id = ?1")
-            .map_err(|e| CoreError::InvalidEncoding(format!("prepare _mst_nodes failed: {e}")))?;
-        let row: Option<(i64, Vec<u8>, Vec<u8>)> = stmt
+        {
+            Ok(stmt) => stmt,
+            Err(e) => {
+                let msg = format!("prepare _mst_nodes failed: {e}");
+                self.sqlite_error = Some(e);
+                return Err(CoreError::InvalidEncoding(msg));
+            }
+        };
+        let row: Option<(i64, Vec<u8>, Vec<u8>)> = match stmt
             .query_row(params![id_i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
-            .map_err(|e| CoreError::InvalidEncoding(format!("load _mst_nodes failed: {e}")))?;
+        {
+            Ok(row) => row,
+            Err(e) => {
+                let msg = format!("load _mst_nodes failed: {e}");
+                self.sqlite_error = Some(e);
+                return Err(CoreError::InvalidEncoding(msg));
+            }
+        };
 
         let Some((level_i64, hash_bytes, data)) = row else {
             return Ok(None);
@@ -64,7 +82,7 @@ pub(crate) fn init_mst_tables(conn: &Connection) -> Result<(), LoamError> {
             level INTEGER NOT NULL,
             hash BLOB NOT NULL,
             data BLOB NOT NULL
-        );",
+        ) STRICT;",
     )?;
     conn.execute(
         "INSERT OR IGNORE INTO _loam_meta (key, value) VALUES (?1, ?2)",
@@ -151,8 +169,7 @@ pub(crate) fn insert_mst_keys_in_tx(
     let mut store = SqliteMstStore::new(conn);
     let mut inserted_any = false;
     for key in keys {
-        mst.insert(&mut store, key)?;
-        inserted_any = true;
+        inserted_any |= mst.insert(&mut store, key)?;
     }
     if inserted_any {
         let delta = mst.flush_dirty();
@@ -211,8 +228,8 @@ pub(crate) fn read_mst_range_snapshot(
     let mut mst = reload_mst(conn)?;
     let mut store = SqliteMstStore::new(conn);
     let rows = mst.range_with_node_meta(&mut store, lower, upper)?;
-    std::mem::forget(guard);
     conn.execute_batch("COMMIT;")?;
+    std::mem::forget(guard);
     Ok(rows)
 }
 
@@ -263,46 +280,71 @@ fn persist_meta(conn: &Connection, meta: MstMeta) -> Result<(), LoamError> {
 }
 
 fn try_load_healthy_mst(conn: &Connection) -> Result<Option<Mst>, LoamError> {
-    let (log_count_i64, log_max_hlc_blob): (i64, Option<Vec<u8>>) = conn.query_row(
-        "SELECT COUNT(*), MAX(hlc_ts) FROM _loam_history_log",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let Ok(log_count) = u64::try_from(log_count_i64) else {
-        return Ok(None);
-    };
-    let log_max_hlc = match log_max_hlc_blob {
-        Some(b) => match Hlc::from_slice(&b) {
-            Ok(h) => Some(h),
-            Err(_) => return Ok(None),
-        },
-        None => None,
-    };
-
-    let Ok(Some(meta)) = load_meta_row(conn) else {
-        return Ok(None);
-    };
-    if meta.entry_count != log_count || meta.max_hlc != log_max_hlc {
-        return Ok(None);
+    struct ReadTxGuard<'a>(&'a Connection);
+    impl Drop for ReadTxGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.execute_batch("ROLLBACK;");
+        }
     }
 
-    let (max_id_i64, node_rows): (i64, i64) = conn.query_row(
-        "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM _mst_nodes",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let Ok(max_id) = u64::try_from(max_id_i64) else {
-        return Ok(None);
-    };
-    if meta.next_id == 0 || max_id >= meta.next_id {
-        return Ok(None);
-    }
-    if log_count == 0 && node_rows != 0 {
-        return Ok(None);
-    }
+    conn.execute_batch("BEGIN DEFERRED;")?;
+    let guard = ReadTxGuard(conn);
+    let res = (|| -> Result<Option<Mst>, LoamError> {
+        let (log_count_i64, log_max_hlc_blob): (i64, Option<Vec<u8>>) = conn.query_row(
+            "SELECT COUNT(*), MAX(hlc_ts) FROM _loam_history_log",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let Ok(log_count) = u64::try_from(log_count_i64) else {
+            return Ok(None);
+        };
+        let log_max_hlc = match log_max_hlc_blob {
+            Some(b) => match Hlc::from_slice(&b) {
+                Ok(h) => Some(h),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
 
-    let mut store = SqliteMstStore::new(conn);
-    Ok(Mst::from_persisted(&mut store, meta).ok())
+        let meta = match load_meta_row(conn) {
+            Ok(Some(meta)) => meta,
+            Ok(None) | Err(LoamError::Core(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if meta.entry_count != log_count || meta.max_hlc != log_max_hlc {
+            return Ok(None);
+        }
+
+        let (max_id_i64, node_rows): (i64, i64) = conn.query_row(
+            "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM _mst_nodes",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let Ok(max_id) = u64::try_from(max_id_i64) else {
+            return Ok(None);
+        };
+        if meta.next_id == 0 || max_id >= meta.next_id {
+            return Ok(None);
+        }
+        if log_count == 0 && node_rows != 0 {
+            return Ok(None);
+        }
+
+        let mut store = SqliteMstStore::new(conn);
+        match Mst::from_persisted(&mut store, meta) {
+            Ok(mst) => Ok(Some(mst)),
+            Err(_) => {
+                if let Some(sqlite_err) = store.sqlite_error.take() {
+                    Err(LoamError::Sqlite(sqlite_err))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    })();
+    conn.execute_batch("COMMIT;")?;
+    std::mem::forget(guard);
+    res
 }
 
 fn load_meta_row(conn: &Connection) -> Result<Option<MstMeta>, LoamError> {

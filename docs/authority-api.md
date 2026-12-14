@@ -59,7 +59,7 @@ All `4xx` and `5xx` responses return JSON matching:
 | HTTP status | `error.code` | Extra fields on `error` | Cause |
 | :--- | :--- | :--- | :--- |
 | `400 Bad Request` | `invalid_request` | — | Malformed JSON, invalid hex/base64, empty batch, invalid KV key or non-JSON KV value, unsupported `protocol_version`, or out-of-range cursor/limit |
-| `400 Bad Request` | `clock_skew_too_large` | `max_clock_skew_ms`, `server_time_ms` | Block `hlc_ts.physical_ms` exceeds `server_time_ms + max_clock_skew_ms` |
+| `400 Bad Request` | `clock_skew_too_large` | `max_clock_skew_ms`, `server_time_ms` | Block or watermark `hlc_ts.physical_ms` (`pushed_hlc`) exceeds `server_time_ms + max_clock_skew_ms` |
 | `404 Not Found` | `node_not_registered` | — | `ack` or `remove_node` targeted a `node_id` not active on the Authority |
 | `404 Not Found` | `kv_not_found` | — | `GET` or `DELETE` targeted an absent (or already tombstoned on `DELETE`) KV key |
 | `404 Not Found` | `snapshot_not_found` | — | No **SnapshotBlock** exists yet or none matches `{horizon_hlc}` |
@@ -176,7 +176,7 @@ The blind relay never parses `EventBlock` mutations (`ops_bytes`).
 
 Fetches opaque **EventBlock** envelopes with `relay_seq > after_seq` in ascending `relay_seq` order.
 
-- `after_seq`: optional `u64` cursor (defaults to `0`).
+- `after_seq`: optional `u64` cursor (defaults to `0`; must not exceed `latest_relay_seq` or `400 invalid_request`).
 - `limit`: optional `u32` page size (`>= 1`; defaults to `256`, capped at `1024`).
 
 ##### Response `200 OK` (`RelayPullResponse`)
@@ -202,7 +202,7 @@ Fetches opaque **EventBlock** envelopes with `relay_seq > after_seq` in ascendin
 
 Uploads an opaque replica-exported **SnapshotBlock** for `horizon_hlc`, computes `snapshot_sha256`, updates `_loam/snapshot`, and runs snapshot-gated relay pruning (`WHERE hlc_ts <= horizon_hlc`) while updating `max_pruned_seq`.
 
-- Path parameter `{horizon_hlc}` must be 20-char lowercase hex (`> Hlc::ZERO`, `<= current horizon.horizon_hlc`).
+- Path parameter `{horizon_hlc}` must be 20-char lowercase hex (`> Hlc::ZERO`, and must match a committed Authority horizon milestone in `horizon_milestones` <= `current horizon.horizon_hlc`). Uploading an arbitrary non-milestone `horizon_hlc` returns `400 invalid_request`. Also enforces configurable snapshot size (`64 MiB` default) and retained snapshot count (`32` default) caps.
 
 ##### Request body (`SnapshotUploadRequest`)
 
@@ -264,9 +264,10 @@ Registers or re-joins an active replica (`node_id` is 64-char lowercase hex) aft
 ##### Validation rules
 
 1. `protocol_version == 1` (`400 invalid_request`).
-2. `pulled_seq <= latest_relay_seq` (`400 invalid_request`).
-3. `horizon_hlc == current_horizon.horizon_hlc`, `snapshot_sha256 == latest_snapshot.map(|s| s.snapshot_sha256)`, `pushed_hlc >= current_horizon.horizon_hlc`, and `pulled_seq >= max_pruned_seq` (`409 join_state_mismatch` otherwise).
-4. Clears any prior eviction on `node_id` and records `(pushed_hlc, pulled_seq)` in the active quorum.
+2. If `max_clock_skew_ms` is configured, `pushed_hlc.physical_ms <= server_time_ms + max_clock_skew_ms` (`400 clock_skew_too_large`), and any pre-existing `sealed_hlc` rollback adjusts `sealed_seq` to `latest_relay_seq`.
+3. `pulled_seq <= latest_relay_seq` (`400 invalid_request`).
+4. `horizon_hlc == current_horizon.horizon_hlc`, `snapshot_sha256 == latest_snapshot.map(|s| s.snapshot_sha256)`, `pushed_hlc >= current_horizon.horizon_hlc`, and `pulled_seq >= max_pruned_seq` (`409 join_state_mismatch` otherwise).
+5. Clears any prior eviction on `node_id` and records `(pushed_hlc, pulled_seq)` in the active quorum.
 
 ##### Response `200 OK` (`JoinNodeResponse`)
 
@@ -297,7 +298,7 @@ Evicts or removes an active replica from the **Stability Horizon** quorum, immed
 
 Reports a replica's `(pushed_hlc, pulled_seq)` watermark and advances the two-stage **Stability Horizon** barrier:
 
-- **Rejection checks:** unknown node -> `404 node_not_registered`; evicted node -> `409 node_evicted`; `pushed_hlc < horizon.horizon_hlc` -> `409 stale_write_rejected`; `pulled_seq > latest_relay_seq` -> `400 invalid_request`.
+- **Rejection checks:** unknown node -> `404 node_not_registered`; evicted node -> `409 node_evicted`; `pushed_hlc < horizon.horizon_hlc` -> `409 stale_write_rejected`; `pushed_hlc.physical_ms > server_time_ms + max_clock_skew_ms` -> `400 clock_skew_too_large`; `pulled_seq > latest_relay_seq` -> `400 invalid_request`.
 - **Retry clamping:** active node progress updates monotonically via `max(prev, incoming)`.
 - **Two-stage barrier:**
   1. **Seal:** when `sealed_hlc == horizon_hlc` and `min(active.pushed_hlc) > horizon_hlc`, seal `sealed_hlc = min(active.pushed_hlc)` and `sealed_seq = latest_relay_seq`.
@@ -481,9 +482,9 @@ snapshot_stamp :=
 
 1. **Offline and P2P-only operation.** Replicas operate with or without an Authority. Local writes and peer-to-peer `SyncSession` exchanges run uninterrupted as **Tentative Event**s (`is_stable = 0`).
 2. **Discovery, pinning, and join.** A replica fetches `GET /v1/authority/status`, pins `authority_id` in `_loam_meta`, and joins via `db.authority().prepare_join()` -> `PUT /v1/authority/consensus/nodes/{node_id}` -> `db.authority().apply_join(&resp)`.
-3. **Blind relay push/pull & two-stage horizon consensus.** Replicas push post-horizon blocks via `prepare_push()` -> `POST /v1/authority/relay/blocks`, pull missed blocks via `GET /v1/authority/relay/blocks` -> `apply_relay_blocks(&resp)` (persisting `authority_last_pulled_seq`), and heartbeat `(pushed_hlc, pulled_seq)` via `prepare_ack()` -> `POST /v1/authority/consensus/ack` -> `apply_horizon(resp.horizon)`. Advancing `horizon_hlc` flips `_loam_history_log`, live inline `_loam_*` columns, and `_loam_dormant_state` entries with `hlc_ts <= horizon_hlc` to `is_stable = 1`.
+3. **Blind relay push/pull & two-stage horizon consensus.** Replicas push materialized post-horizon blocks via `prepare_push()` (or bounded pagination via `prepare_push_batch(after_hlc, max_blocks, max_bytes)` paired with `record_pushed_hlc` / `last_pushed_hlc`) -> `POST /v1/authority/relay/blocks`, pull missed blocks via `GET /v1/authority/relay/blocks` -> `apply_relay_blocks(&resp)` (persisting `authority_last_pulled_seq`), and heartbeat `(pushed_hlc, pulled_seq)` via `prepare_ack()` -> `POST /v1/authority/consensus/ack` -> `apply_horizon(resp.horizon)`. Advancing `horizon_hlc` flips `_loam_history_log`, live inline `_loam_*` columns (including delta rows on hot documents touched post-horizon), and `_loam_dormant_state` entries up to `horizon_hlc` to `is_stable = 1`.
 4. **Consensus KV delta sync.** Replicas poll `GET /v1/authority/consensus/kv?since_version=...` whenever `kv_revision` advances and commit records via `db.authority().apply_records(&records)` into the write-protected `_loam_authority` table (readable via `db.authority()`, `reader.authority()`, and read-only `sql_query` including `json_extract`).
-5. **Leave.** Calling `DELETE /v1/authority/consensus/nodes/{node_id}` followed by `db.authority().leave()` clears `_loam_authority`, `authority_id`, and `authority_last_pulled_seq` atomically while preserving local **Present Table**s.
+5. **Leave.** Calling `DELETE /v1/authority/consensus/nodes/{node_id}` followed by `db.authority().leave()` clears `_loam_authority`, `authority_id`, `authority_last_pulled_seq`, and `authority_last_pushed_hlc` atomically while preserving local **Present Table**s.
 
 ## 6. Rust reference types
 

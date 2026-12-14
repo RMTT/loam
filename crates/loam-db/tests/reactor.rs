@@ -667,3 +667,139 @@ fn background_worker_threshold_timer_causal_chain_and_drop_shutdown() {
         db2.reactor_status().ready == 0 && db2.get(&Id::raw("tasks", "chain")).unwrap().is_some()
     }));
 }
+
+#[test]
+fn unblocked_quarantined_chain_auto_readmits_clock_drift_and_sync_atomic_precheck() {
+    use loam_core::HorizonState;
+
+    let clock = Arc::new(ManualClock::new(2_000));
+    let mut db = LoamDb::open_with_config(
+        tempfile::tempdir().unwrap().path().join("reactor_reg.db"),
+        LoamConfig::new(NodeId([0x01; 32]))
+            .with_clock(Arc::clone(&clock))
+            .with_max_clock_drift_ms(Some(500)),
+    )
+    .expect("open");
+    db.register_collection(&task_schema()).expect("register");
+    db.register_collection(
+        &CollectionSchema::new("local_only")
+            .with_replicated(false)
+            .field(FieldDef::new("body", FieldType::Text, false)),
+    )
+    .expect("register local");
+
+    // 1. Bounded max_clock_drift_ms rejects future-drifted block atomically.
+    let drifted = EventBlock::new(
+        vec![],
+        BTreeMap::from([(
+            Id::raw("tasks", "t-drift"),
+            DocOp::Upsert(
+                Fields::new()
+                    .set("title", "future")
+                    .set("done", false)
+                    .into(),
+            ),
+        )]),
+        Hlc::new(3_000, 0),
+        NodeId([0x02; 32]),
+    )
+    .unwrap();
+    assert!(matches!(
+        db.ingest_blocks([drifted]),
+        Err(LoamError::Core(CoreError::InvalidHlc(_)))
+    ));
+
+    // 2. `sync().load_blocks` pre-check rejects unknown/local-only collections without staging.
+    let local_block = EventBlock::new(
+        vec![],
+        BTreeMap::from([(
+            Id::raw("local_only", "l1"),
+            DocOp::Upsert(Fields::new().set("body", "nope").into()),
+        )]),
+        Hlc::new(1_500, 0),
+        NodeId([0x02; 32]),
+    )
+    .unwrap();
+    assert!(matches!(
+        db.sync().load_blocks([local_block.clone()]),
+        Err(LoamError::InvalidSchema(_))
+    ));
+    assert!(
+        !db.sync()
+            .export_cids(&[local_block.cid])
+            .unwrap()
+            .iter()
+            .any(|b| b.cid == local_block.cid)
+    );
+
+    // 3. Compacted replica quarantines post-horizon child & grandchild (missing anchored parent),
+    //    then automatically re-admits and materializes both when parent arrives!
+    clock.set_ms(1_000);
+    db.put(
+        &Id::raw("tasks", "base"),
+        &Fields::new().set("title", "Base").set("done", false),
+    )
+    .expect("base");
+    let base_frontier = db.sync().frontier();
+    db.authority()
+        .apply_horizon(HorizonState {
+            horizon_hlc: Hlc::new(1_100, 0),
+            sealed_hlc: Hlc::new(1_100, 0),
+            sealed_seq: 0,
+        })
+        .expect("horizon");
+    db.authority().compact_to_horizon().expect("compact");
+    clock.set_ms(2_000);
+
+    let peer = NodeId([0x09; 32]);
+    let parent = EventBlock::new(
+        base_frontier,
+        BTreeMap::from([(
+            Id::raw("tasks", "re-p"),
+            DocOp::Upsert(Fields::new().set("title", "P").set("done", false).into()),
+        )]),
+        Hlc::new(1_200, 0),
+        peer,
+    )
+    .unwrap();
+    let child = EventBlock::new(
+        vec![parent.cid],
+        BTreeMap::from([(
+            Id::raw("tasks", "re-c"),
+            DocOp::Upsert(Fields::new().set("title", "C").set("done", true).into()),
+        )]),
+        Hlc::new(1_300, 0),
+        peer,
+    )
+    .unwrap();
+    let grandchild = EventBlock::new(
+        vec![child.cid],
+        BTreeMap::from([(
+            Id::raw("tasks", "re-gc"),
+            DocOp::Upsert(Fields::new().set("title", "GC").set("done", true).into()),
+        )]),
+        Hlc::new(1_400, 0),
+        peer,
+    )
+    .unwrap();
+
+    // Child and grandchild arrive out-of-order and get quarantined due to missing parent.
+    let q_rep = db
+        .sync()
+        .load_blocks([child.clone(), grandchild.clone()])
+        .expect("quarantine out-of-order");
+    assert_eq!(q_rep.applied, 0);
+    assert_eq!(db.authority().rejected_blocks().unwrap().len(), 2);
+
+    // Parent arrives later -> all three materialize and `_loam_rejected_log` clears!
+    let r_rep = db.sync().load_blocks([parent]).expect("parent unblocks");
+    assert_eq!(r_rep.applied, 3);
+    assert!(db.authority().rejected_blocks().unwrap().is_empty());
+    assert_eq!(
+        db.get(&Id::raw("tasks", "re-gc"))
+            .unwrap()
+            .unwrap()
+            .get("title"),
+        Some(&Value::Text("GC".to_string()))
+    );
+}

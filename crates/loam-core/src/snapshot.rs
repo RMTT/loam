@@ -17,6 +17,9 @@ use crate::model::{Cid, Value};
 /// Wire format version for canonical [`SnapshotBlock`] frames.
 pub const SNAPSHOT_WIRE_VERSION: u8 = 1;
 
+/// Maximum total [`SnapshotMapEntry`] nodes permitted when decoding a [`SnapshotBlock`].
+pub const MAX_SNAPSHOT_MAP_ENTRIES: usize = 4_000_000;
+
 const SNAP_MAP_HAS_SCALAR: u8 = 1 << 0;
 const SNAP_MAP_HAS_TOMBSTONE: u8 = 1 << 1;
 const SNAP_MAP_HAS_MAP_STAMP: u8 = 1 << 2;
@@ -59,9 +62,26 @@ pub struct SnapshotMapEntry {
 }
 
 impl SnapshotMapEntry {
+    fn is_empty_node(&self) -> bool {
+        self.scalar.is_none()
+            && self.tombstone.is_none()
+            && self.map_stamp.is_none()
+            && self.entries.is_empty()
+    }
+
     fn validate(&self, depth: usize, horizon_hlc: Hlc, context: &str) -> Result<(), CoreError> {
         check_map_depth(depth, "SnapshotMapEntry")?;
+        if self.is_empty_node() {
+            return Err(CoreError::InvalidEncoding(format!(
+                "SnapshotMapEntry at '{context}' cannot be empty"
+            )));
+        }
         if let Some(scalar) = &self.scalar {
+            if matches!(scalar.value, Value::Map(_)) {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "SnapshotMapEntry scalar at '{context}' cannot hold Value::Map"
+                )));
+            }
             validate_snapshot_stamp(scalar.stamp, scalar.is_stable, horizon_hlc, context)?;
         }
         if let Some(tomb) = self.tombstone {
@@ -197,29 +217,53 @@ impl SnapshotBlock {
                         col.collection
                     )));
                 }
-                let doc_ctx = format!("{}:{}", col.collection, doc.doc_id);
+                if doc.fields.is_empty() && doc.map_fields.is_empty() && doc.tombstone.is_none() {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "SnapshotDocument '{}:{}' cannot be completely empty",
+                        col.collection, doc.doc_id
+                    )));
+                }
                 for (key, field) in &doc.fields {
                     if doc.map_fields.contains_key(key) {
                         return Err(CoreError::InvalidEncoding(format!(
-                            "SnapshotDocument '{doc_ctx}' field '{key}' cannot appear in both fields and map_fields"
+                            "SnapshotDocument '{}:{}' field '{key}' cannot appear in both fields and map_fields",
+                            col.collection, doc.doc_id
                         )));
                     }
-                    validate_snapshot_stamp(
+                    if matches!(field.value, Value::Map(_)) {
+                        return Err(CoreError::InvalidEncoding(format!(
+                            "SnapshotDocument '{}:{}' scalar field '{key}' cannot hold Value::Map",
+                            col.collection, doc.doc_id
+                        )));
+                    }
+                    validate_snapshot_stamp_lazy(
                         field.stamp,
                         field.is_stable,
                         self.horizon_hlc,
-                        &format!("{doc_ctx}.{key}"),
+                        || format!("{}:{}.{key}", col.collection, doc.doc_id),
                     )?;
                 }
                 for (key, entry) in &doc.map_fields {
-                    entry.validate(0, self.horizon_hlc, &format!("{doc_ctx}.{key}"))?;
+                    if entry.is_empty_node()
+                        || entry
+                            .scalar
+                            .as_ref()
+                            .is_some_and(|s| matches!(s.value, Value::Map(_)))
+                    {
+                        let ctx = format!("{}:{}.{key}", col.collection, doc.doc_id);
+                        entry.validate(0, self.horizon_hlc, &ctx)?;
+                    } else {
+                        entry.validate_lazy(0, self.horizon_hlc, || {
+                            format!("{}:{}.{key}", col.collection, doc.doc_id)
+                        })?;
+                    }
                 }
                 if let Some(tomb) = doc.tombstone {
-                    validate_snapshot_stamp(
+                    validate_snapshot_stamp_lazy(
                         tomb.stamp,
                         tomb.is_stable,
                         self.horizon_hlc,
-                        &format!("{doc_ctx}.tombstone"),
+                        || format!("{}:{}.tombstone", col.collection, doc.doc_id),
                     )?;
                 }
             }
@@ -238,21 +282,95 @@ impl SnapshotBlock {
     }
 }
 
+fn validate_snapshot_stamp_lazy(
+    stamp: LwwStamp,
+    is_stable: bool,
+    horizon_hlc: Hlc,
+    context: impl FnOnce() -> String,
+) -> Result<(), CoreError> {
+    if !is_stable {
+        return Err(CoreError::InvalidEncoding(format!(
+            "SnapshotBlock stamp at '{}' must have is_stable == true",
+            context()
+        )));
+    }
+    if stamp.hlc_ts > horizon_hlc {
+        return Err(CoreError::InvalidEncoding(format!(
+            "SnapshotBlock stamp at '{}' ({:?}) exceeds horizon_hlc ({horizon_hlc:?})",
+            context(),
+            stamp.hlc_ts
+        )));
+    }
+    Ok(())
+}
+
 fn validate_snapshot_stamp(
     stamp: LwwStamp,
     is_stable: bool,
     horizon_hlc: Hlc,
     context: &str,
 ) -> Result<(), CoreError> {
-    if !is_stable {
+    validate_snapshot_stamp_lazy(stamp, is_stable, horizon_hlc, || context.to_string())
+}
+
+impl SnapshotMapEntry {
+    fn validate_lazy(
+        &self,
+        depth: usize,
+        horizon_hlc: Hlc,
+        context: impl FnOnce() -> String + Copy,
+    ) -> Result<(), CoreError> {
+        check_map_depth(depth, "SnapshotMapEntry")?;
+        if self.is_empty_node() {
+            return Err(CoreError::InvalidEncoding(format!(
+                "SnapshotMapEntry at '{}' cannot be empty",
+                context()
+            )));
+        }
+        if let Some(scalar) = &self.scalar {
+            if matches!(scalar.value, Value::Map(_)) {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "SnapshotMapEntry scalar at '{}' cannot hold Value::Map",
+                    context()
+                )));
+            }
+            validate_snapshot_stamp_lazy(scalar.stamp, scalar.is_stable, horizon_hlc, context)?;
+        }
+        if let Some(tomb) = self.tombstone {
+            validate_snapshot_stamp_lazy(tomb.stamp, tomb.is_stable, horizon_hlc, context)?;
+        }
+        if let Some(ms) = self.map_stamp {
+            validate_snapshot_stamp_lazy(ms.stamp, ms.is_stable, horizon_hlc, context)?;
+        }
+        for child in self.entries.values() {
+            child.validate_lazy(depth + 1, horizon_hlc, context)?;
+        }
+        Ok(())
+    }
+}
+
+/// Verifies the 11-byte [`SnapshotBlock`] header (`version == SNAPSHOT_WIRE_VERSION` and
+/// `horizon_hlc == expected_horizon_hlc`) without decoding collections.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if the header is truncated, has an unsupported version,
+/// or disagrees with `expected_horizon_hlc`.
+pub fn verify_snapshot_block_header(
+    expected_horizon_hlc: Hlc,
+    bytes: &[u8],
+) -> Result<(), CoreError> {
+    let mut reader = BinaryReader::new(bytes);
+    let version = reader.read_u8()?;
+    if version != SNAPSHOT_WIRE_VERSION {
         return Err(CoreError::InvalidEncoding(format!(
-            "SnapshotBlock stamp at '{context}' must have is_stable == true"
+            "unsupported SnapshotBlock wire version {version}"
         )));
     }
-    if stamp.hlc_ts > horizon_hlc {
+    let horizon_hlc = Hlc::from_bytes(reader.read_array::<10>()?);
+    if horizon_hlc == Hlc::ZERO || horizon_hlc != expected_horizon_hlc {
         return Err(CoreError::InvalidEncoding(format!(
-            "SnapshotBlock stamp at '{context}' ({:?}) exceeds horizon_hlc ({horizon_hlc:?})",
-            stamp.hlc_ts
+            "SnapshotBlock header horizon_hlc {horizon_hlc:?} does not match expected {expected_horizon_hlc:?}"
         )));
     }
     Ok(())
@@ -332,6 +450,7 @@ pub fn decode_snapshot_block(bytes: &[u8]) -> Result<SnapshotBlock, CoreError> {
 
     let col_count = reader.read_u32()? as usize;
     check_remaining_for_items(&reader, col_count, 8, "SnapshotBlock collections")?;
+    let mut total_map_entries = 0usize;
     let mut collections = Vec::with_capacity(col_count);
     let mut prev_col: Option<String> = None;
     for _ in 0..col_count {
@@ -385,6 +504,11 @@ pub fn decode_snapshot_block(bytes: &[u8]) -> Result<SnapshotBlock, CoreError> {
                 let st = decode_snapshot_stamp(&mut reader)?;
                 validate_snapshot_stamp(st.stamp, st.is_stable, horizon_hlc, &name)?;
                 let value = decode_value(&mut reader)?;
+                if matches!(value, Value::Map(_)) {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "SnapshotDocument scalar field '{name}' cannot hold Value::Map"
+                    )));
+                }
                 fields.insert(
                     name,
                     SnapshotField {
@@ -416,7 +540,13 @@ pub fn decode_snapshot_block(bytes: &[u8]) -> Result<SnapshotBlock, CoreError> {
                     )));
                 }
                 prev_map_field = Some(name.clone());
-                let entry = decode_snapshot_map_entry(&mut reader, 0, horizon_hlc, &name)?;
+                let entry = decode_snapshot_map_entry(
+                    &mut reader,
+                    0,
+                    horizon_hlc,
+                    &name,
+                    &mut total_map_entries,
+                )?;
                 map_fields.insert(name, entry);
             }
 
@@ -433,6 +563,12 @@ pub fn decode_snapshot_block(bytes: &[u8]) -> Result<SnapshotBlock, CoreError> {
                     )));
                 }
             };
+
+            if fields.is_empty() && map_fields.is_empty() && tombstone.is_none() {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "SnapshotDocument '{collection}:{doc_id}' cannot be completely empty"
+                )));
+            }
 
             documents.push(SnapshotDocument {
                 doc_id,
@@ -562,18 +698,37 @@ fn decode_snapshot_map_entry(
     depth: usize,
     horizon_hlc: Hlc,
     context: &str,
+    budget: &mut usize,
 ) -> Result<SnapshotMapEntry, CoreError> {
     check_map_depth(depth, "SnapshotMapEntry")?;
+    *budget = budget.checked_add(1).ok_or_else(|| {
+        CoreError::InvalidEncoding("SnapshotMapEntry count overflowed".to_string())
+    })?;
+    if *budget > MAX_SNAPSHOT_MAP_ENTRIES {
+        return Err(CoreError::InvalidEncoding(format!(
+            "SnapshotMapEntry total node count exceeds maximum {MAX_SNAPSHOT_MAP_ENTRIES}"
+        )));
+    }
     let mask = reader.read_u8()?;
     if (mask & !SNAP_MAP_KNOWN_MASK) != 0 {
         return Err(CoreError::InvalidEncoding(format!(
             "unknown SnapshotMapEntry flags 0x{mask:02x}"
         )));
     }
+    if mask == 0 {
+        return Err(CoreError::InvalidEncoding(format!(
+            "SnapshotMapEntry at '{context}' cannot have empty flags mask 0x00"
+        )));
+    }
     let scalar = if (mask & SNAP_MAP_HAS_SCALAR) != 0 {
         let st = decode_snapshot_stamp(reader)?;
         validate_snapshot_stamp(st.stamp, st.is_stable, horizon_hlc, context)?;
         let value = decode_value(reader)?;
+        if matches!(value, Value::Map(_)) {
+            return Err(CoreError::InvalidEncoding(format!(
+                "SnapshotMapEntry scalar at '{context}' cannot hold Value::Map"
+            )));
+        }
         Some(SnapshotField {
             stamp: st.stamp,
             is_stable: st.is_stable,
@@ -604,7 +759,7 @@ fn decode_snapshot_map_entry(
                 "SnapshotMapEntry SNAP_MAP_HAS_ENTRIES set with 0 entries".to_string(),
             ));
         }
-        check_remaining_for_items(reader, count, 2, "SnapshotMapEntry entries")?;
+        check_remaining_for_items(reader, count, 3, "SnapshotMapEntry entries")?;
         let mut prev_key: Option<MapKey> = None;
         for _ in 0..count {
             let key = decode_map_key(reader)?;
@@ -614,7 +769,7 @@ fn decode_snapshot_map_entry(
                 ));
             }
             prev_key = Some(key.clone());
-            let child = decode_snapshot_map_entry(reader, depth + 1, horizon_hlc, context)?;
+            let child = decode_snapshot_map_entry(reader, depth + 1, horizon_hlc, context, budget)?;
             entries.insert(key, child);
         }
     }

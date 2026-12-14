@@ -117,8 +117,10 @@ pub(crate) mod sealed {
 
         fn put_doc(tx: &mut LoamTx<'_>, id: &Id<Self>, val: &Self) -> Result<(), LoamError> {
             validate_typed_id::<D>(id)?;
+            let doc_schema = D::schema();
+            doc_schema.validate()?;
             let fields = val.to_fields();
-            tx.put_doc(D::collection_name(), id.as_str(), &fields)
+            tx.put_doc_subset(&doc_schema, id.as_str(), &fields)
         }
 
         fn resolve_query_projection(

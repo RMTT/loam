@@ -82,9 +82,13 @@ impl ManualClock {
         self.ms.store(ms, Ordering::SeqCst);
     }
 
-    /// Advances the manual clock by `delta_ms`.
+    /// Advances the manual clock by `delta_ms`, saturating at `u64::MAX`.
     pub fn advance_ms(&self, delta_ms: u64) {
-        self.ms.fetch_add(delta_ms, Ordering::SeqCst);
+        let _ = self
+            .ms
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_add(delta_ms))
+            });
     }
 }
 
@@ -183,10 +187,58 @@ impl Hlc {
     }
 
     /// Incorporates an incoming [`Hlc`] timestamp into this clock ceiling.
+    ///
+    /// Note that this method is unbounded: an untrusted `remote` timestamp at or near `u64::MAX`
+    /// will advance the local clock ceiling permanently (causing subsequent [`Self::tick`] calls
+    /// to overflow). Prefer [`Self::observe_bounded`] when ingesting untrusted peer timestamps.
     pub fn observe(&mut self, remote: Self) {
         if remote > *self {
             *self = remote;
         }
+    }
+
+    /// Incorporates an incoming [`Hlc`] timestamp after enforcing physical drift bounds.
+    ///
+    /// Rejects `remote.physical_ms == u64::MAX` or any timestamp exceeding
+    /// `now_ms.saturating_add(max_drift_ms)` with [`CoreError::InvalidHlc`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{CoreError, Hlc};
+    ///
+    /// let mut clock = Hlc::new(1_000, 0);
+    /// assert!(clock.observe_bounded(Hlc::new(1_200, 3), 1_000, 500).is_ok());
+    /// assert!(matches!(
+    ///     clock.observe_bounded(Hlc::new(2_000, 0), 1_000, 500),
+    ///     Err(CoreError::InvalidHlc(_))
+    /// ));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidHlc`] if `remote.physical_ms` is `u64::MAX` or exceeds
+    /// `now_ms.saturating_add(max_drift_ms)`.
+    pub fn observe_bounded(
+        &mut self,
+        remote: Self,
+        now_ms: u64,
+        max_drift_ms: u64,
+    ) -> Result<(), CoreError> {
+        if remote.physical_ms == u64::MAX {
+            return Err(CoreError::InvalidHlc(
+                "remote HLC physical_ms cannot be u64::MAX".to_string(),
+            ));
+        }
+        let max_allowed = now_ms.saturating_add(max_drift_ms);
+        if remote.physical_ms > max_allowed {
+            return Err(CoreError::InvalidHlc(format!(
+                "remote HLC physical_ms {} exceeds drift bound {} (now_ms={now_ms}, max_drift_ms={max_drift_ms})",
+                remote.physical_ms, max_allowed
+            )));
+        }
+        self.observe(remote);
+        Ok(())
     }
 
     /// Advances this [`Hlc`] to a fresh timestamp strictly greater than its current value.
@@ -229,7 +281,7 @@ impl fmt::Debug for Hlc {
 }
 
 /// Total Last-Write-Wins order stamp `(hlc_ts, node_id)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct LwwStamp {
     /// Hybrid Logical Clock timestamp.
     pub hlc_ts: Hlc,

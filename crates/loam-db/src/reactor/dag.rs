@@ -1,14 +1,14 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use loam_core::codec::decode_parents;
-use loam_core::{Cid, EventBlock, Hlc};
+use loam_core::{Cid, EventBlock, Hlc, MstKey};
 use rusqlite::Connection;
 
 use super::ReactorStatus;
 use crate::error::LoamError;
 use crate::storage::{
     META_COMPACTED_ANCHORS, META_COMPACTED_FRONTIER, load_compacted_cids, load_last_compacted_hlc,
-    load_latest_snapshot_anchors, load_rejected_cids,
+    load_latest_snapshot_anchors_if_at_least, load_rejected_cids, load_unanchored_rejected_blocks,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,8 @@ pub(crate) struct ReactorState {
     pending_pool: HashMap<Cid, PendingEntry>,
     reverse_listeners: HashMap<Cid, Vec<Cid>>,
     ready_queue: BTreeSet<(Hlc, Cid)>,
+    unanchored_rejected_waiters: HashMap<Cid, Vec<Cid>>,
+    unanchored_rejected_missing: HashMap<Cid, (Hlc, HashSet<Cid>)>,
     pub(crate) shutdown: bool,
 }
 
@@ -72,7 +74,10 @@ impl ReactorState {
         for cid in load_compacted_cids(conn, META_COMPACTED_FRONTIER)?
             .into_iter()
             .chain(load_compacted_cids(conn, META_COMPACTED_ANCHORS)?)
-            .chain(load_latest_snapshot_anchors(conn)?)
+            .chain(load_latest_snapshot_anchors_if_at_least(
+                conn,
+                last_compacted,
+            )?)
         {
             state.anchored.insert(cid);
             state.materialized.insert(cid);
@@ -126,6 +131,14 @@ impl ReactorState {
             }
         }
 
+        if let Some(horizon) = state.compacted_horizon {
+            for block in load_unanchored_rejected_blocks(conn)? {
+                if block.hlc_ts > horizon {
+                    state.track_unanchored_rejected(&block);
+                }
+            }
+        }
+
         Ok(state)
     }
 
@@ -148,13 +161,152 @@ impl ReactorState {
     /// single batch (including descendants in `PendingPool` that cascade as earlier blocks in the
     /// batch materialize).
     pub(crate) fn has_full_batch(&self, max_blocks: usize) -> bool {
+        if max_blocks == 0 {
+            return false;
+        }
         if self.ready_queue.len() >= max_blocks {
             return true;
         }
         if self.ready_queue.is_empty() {
             return false;
         }
-        self.plan_batch(max_blocks).len() >= max_blocks
+        self.traverse_ready_batch(max_blocks, false).0 >= max_blocks
+    }
+
+    pub(crate) fn is_known_or_compacted(&self, key: &MstKey) -> bool {
+        self.known_hlcs.contains_key(&key.cid())
+            || self.anchored.contains(&key.cid())
+            || self.rejected_cids.contains(&key.cid())
+            || self.compacted_horizon.is_some_and(|h| key.hlc_ts() <= h)
+    }
+
+    /// Simulates arrival of `newly_admitted` blocks and returns any quarantined `UnanchoredParent`
+    /// block CIDs in `_loam_rejected_log` whose missing parents are now completely satisfied
+    /// (including cascading chains among quarantined children) without mutating reactor state.
+    pub(crate) fn collect_unblocked_rejected_cids(
+        &self,
+        newly_admitted: &[EventBlock],
+    ) -> Vec<Cid> {
+        if self.unanchored_rejected_missing.is_empty() {
+            return Vec::new();
+        }
+        let mut queue: VecDeque<Cid> = VecDeque::new();
+        let mut visited_parents: HashSet<Cid> = HashSet::new();
+        let mut satisfied_children: HashSet<Cid> = HashSet::new();
+        let mut cleared_counts: HashMap<Cid, usize> = HashMap::new();
+
+        for (&child_cid, (child_hlc, missing)) in &self.unanchored_rejected_missing {
+            if missing.is_empty()
+                && self.compacted_horizon.is_none_or(|h| *child_hlc > h)
+                && satisfied_children.insert(child_cid)
+                && visited_parents.insert(child_cid)
+            {
+                queue.push_back(child_cid);
+            }
+        }
+
+        for block in newly_admitted {
+            if visited_parents.insert(block.cid) {
+                queue.push_back(block.cid);
+            }
+        }
+
+        while let Some(parent_cid) = queue.pop_front() {
+            let Some(children) = self.unanchored_rejected_waiters.get(&parent_cid) else {
+                continue;
+            };
+            for &child_cid in children {
+                if satisfied_children.contains(&child_cid) {
+                    continue;
+                }
+                let Some((child_hlc, missing)) = self.unanchored_rejected_missing.get(&child_cid)
+                else {
+                    continue;
+                };
+                if self.compacted_horizon.is_some_and(|h| *child_hlc <= h)
+                    || !missing.contains(&parent_cid)
+                {
+                    continue;
+                }
+                let cleared = cleared_counts.entry(child_cid).or_insert(0);
+                *cleared += 1;
+                if *cleared == missing.len()
+                    && satisfied_children.insert(child_cid)
+                    && visited_parents.insert(child_cid)
+                {
+                    queue.push_back(child_cid);
+                }
+            }
+        }
+
+        satisfied_children.into_iter().collect()
+    }
+
+    pub(crate) fn filter_valid_readmitted(
+        &self,
+        mut candidates: Vec<EventBlock>,
+        already_admitted: &[EventBlock],
+    ) -> Vec<EventBlock> {
+        candidates.sort_by_key(|b| (b.hlc_ts, b.cid));
+        let already_admitted_hlcs: HashMap<Cid, Hlc> =
+            already_admitted.iter().map(|b| (b.cid, b.hlc_ts)).collect();
+        let mut accepted_hlcs: HashMap<Cid, Hlc> = HashMap::new();
+        let mut out = Vec::new();
+
+        for block in candidates {
+            if block.verify().is_err()
+                || self.known_hlcs.contains_key(&block.cid)
+                || self.anchored.contains(&block.cid)
+                || already_admitted_hlcs.contains_key(&block.cid)
+                || accepted_hlcs.contains_key(&block.cid)
+                || self.compacted_horizon.is_some_and(|h| block.hlc_ts <= h)
+                || (!block.parents.is_empty() && block.hlc_ts == Hlc::ZERO)
+            {
+                continue;
+            }
+
+            let parents_ok = block.parents.iter().all(|&parent_cid| {
+                if parent_cid == block.cid {
+                    return false;
+                }
+                let known = self.materialized.contains(&parent_cid)
+                    || self.known_hlcs.contains_key(&parent_cid)
+                    || already_admitted_hlcs.contains_key(&parent_cid)
+                    || accepted_hlcs.contains_key(&parent_cid);
+                if !known {
+                    return false;
+                }
+                if let Some(&parent_hlc) = self
+                    .known_hlcs
+                    .get(&parent_cid)
+                    .or_else(|| already_admitted_hlcs.get(&parent_cid))
+                    .or_else(|| accepted_hlcs.get(&parent_cid))
+                    && parent_hlc >= block.hlc_ts
+                {
+                    return false;
+                }
+                true
+            });
+
+            if !parents_ok {
+                continue;
+            }
+
+            if let Some(waiting_children) = self.reverse_listeners.get(&block.cid)
+                && waiting_children.iter().any(|child_cid| {
+                    self.pending_pool
+                        .get(child_cid)
+                        .is_some_and(|entry| block.hlc_ts >= entry.hlc_ts)
+                })
+            {
+                continue;
+            }
+
+            accepted_hlcs.insert(block.cid, block.hlc_ts);
+            out.push(block);
+        }
+
+        out
     }
 
     /// Returns the quarantine reason if an incoming block must be diverted into
@@ -281,16 +433,25 @@ impl ReactorState {
     }
 
     /// Registers newly persisted (`is_materialized = 0`) blocks into `ReadyQueue` or `PendingPool`
-    /// and records newly quarantined [`Cid`]s after SQLite `COMMIT` succeeds.
+    /// and records newly quarantined blocks after SQLite `COMMIT` succeeds.
     pub(crate) fn register_ingested_batch(
         &mut self,
         admitted: &[EventBlock],
-        quarantined_cids: &[Cid],
+        quarantined: &[(EventBlock, QuarantineReason)],
     ) -> (usize, usize) {
         for block in admitted {
             self.rejected_cids.remove(&block.cid);
+            self.remove_rejected_child(block.cid);
+            self.clear_parent_from_waiters(block.cid);
         }
-        self.rejected_cids.extend(quarantined_cids.iter().copied());
+        for (block, reason) in quarantined {
+            self.rejected_cids.insert(block.cid);
+            if *reason == QuarantineReason::UnanchoredParent
+                && self.compacted_horizon.is_none_or(|h| block.hlc_ts > h)
+            {
+                self.track_unanchored_rejected(block);
+            }
+        }
         let mut ready = 0usize;
         let mut pending = 0usize;
         for block in admitted {
@@ -322,11 +483,40 @@ impl ReactorState {
                 self.compacted_horizon
                     .map_or(horizon_hlc, |prev| prev.max(horizon_hlc)),
             );
+            self.prune_rejected_waiters_up_to(horizon_hlc);
         }
         for cid in anchors {
             self.anchored.insert(cid);
+            self.clear_parent_from_waiters(cid);
             self.mark_materialized(cid);
         }
+    }
+
+    /// Updates reactor horizon, boundary anchors, and purged CID caches after compaction commits.
+    pub(crate) fn apply_compaction(
+        &mut self,
+        horizon_hlc: Hlc,
+        purged_cids: &[Cid],
+        retained_anchors: &[Cid],
+    ) {
+        if horizon_hlc > Hlc::ZERO {
+            self.compacted_horizon = Some(
+                self.compacted_horizon
+                    .map_or(horizon_hlc, |prev| prev.max(horizon_hlc)),
+            );
+        }
+        self.anchored.clear();
+        for &cid in retained_anchors {
+            self.anchored.insert(cid);
+            self.mark_materialized(cid);
+        }
+        for &cid in purged_cids {
+            if !self.anchored.contains(&cid) {
+                self.known_hlcs.remove(&cid);
+                self.materialized.remove(&cid);
+            }
+        }
+        self.prune_rejected_waiters_up_to(horizon_hlc);
     }
 
     /// Resets reactor DAG state from a verified **SnapshotBlock**'s frontier and boundary anchors,
@@ -343,6 +533,8 @@ impl ReactorState {
         self.pending_pool.clear();
         self.reverse_listeners.clear();
         self.ready_queue.clear();
+        self.unanchored_rejected_waiters.clear();
+        self.unanchored_rejected_missing.clear();
         self.rejected_cids.extend(evicted_rejected);
         self.compacted_horizon = (horizon_hlc > Hlc::ZERO).then_some(horizon_hlc);
         self.seed_anchors(horizon_hlc, anchors);
@@ -352,17 +544,25 @@ impl ReactorState {
     /// order (including children unblocked by earlier blocks in the same batch) without mutating
     /// reactor state prior to SQLite `COMMIT`.
     pub(crate) fn plan_batch(&self, max_blocks: usize) -> Vec<Cid> {
+        self.traverse_ready_batch(max_blocks, true).1
+    }
+
+    fn traverse_ready_batch(&self, max_blocks: usize, collect: bool) -> (usize, Vec<Cid>) {
         if max_blocks == 0 || self.ready_queue.is_empty() {
-            return Vec::new();
+            return (0, Vec::new());
         }
 
-        let mut batch =
-            Vec::with_capacity(max_blocks.min(self.ready_queue.len() + self.pending_pool.len()));
+        let mut count = 0usize;
+        let mut batch = if collect {
+            Vec::with_capacity(max_blocks.min(self.ready_queue.len() + self.pending_pool.len()))
+        } else {
+            Vec::new()
+        };
         let mut ready_iter = self.ready_queue.iter().copied().peekable();
         let mut newly_ready: BTreeSet<(Hlc, Cid)> = BTreeSet::new();
         let mut decrements: HashMap<Cid, usize> = HashMap::new();
 
-        while batch.len() < max_blocks {
+        while count < max_blocks {
             let next = match (ready_iter.peek().copied(), newly_ready.first().copied()) {
                 (Some(a), Some(b)) => {
                     if a <= b {
@@ -379,14 +579,17 @@ impl ReactorState {
             let Some((_, cid)) = next else {
                 break;
             };
-            batch.push(cid);
+            count += 1;
+            if collect {
+                batch.push(cid);
+            }
 
             if let Some(children) = self.reverse_listeners.get(&cid) {
                 for &child_cid in children {
                     if let Some(entry) = self.pending_pool.get(&child_cid) {
-                        let count = decrements.entry(child_cid).or_insert(0);
-                        *count += 1;
-                        if *count == entry.missing_parents {
+                        let decremented = decrements.entry(child_cid).or_insert(0);
+                        *decremented += 1;
+                        if *decremented == entry.missing_parents {
                             newly_ready.insert((entry.hlc_ts, child_cid));
                         }
                     }
@@ -394,7 +597,63 @@ impl ReactorState {
             }
         }
 
-        batch
+        (count, batch)
+    }
+
+    fn track_unanchored_rejected(&mut self, block: &EventBlock) {
+        if self.unanchored_rejected_missing.contains_key(&block.cid) {
+            return;
+        }
+        let mut missing = HashSet::new();
+        for &parent_cid in &block.parents {
+            if !self.materialized.contains(&parent_cid)
+                && !self.known_hlcs.contains_key(&parent_cid)
+            {
+                missing.insert(parent_cid);
+                self.unanchored_rejected_waiters
+                    .entry(parent_cid)
+                    .or_default()
+                    .push(block.cid);
+            }
+        }
+        if !missing.is_empty() {
+            self.unanchored_rejected_missing
+                .insert(block.cid, (block.hlc_ts, missing));
+        }
+    }
+
+    fn remove_rejected_child(&mut self, child_cid: Cid) {
+        if let Some((_, missing)) = self.unanchored_rejected_missing.remove(&child_cid) {
+            for parent_cid in missing {
+                if let Some(waiters) = self.unanchored_rejected_waiters.get_mut(&parent_cid) {
+                    waiters.retain(|&c| c != child_cid);
+                    if waiters.is_empty() {
+                        self.unanchored_rejected_waiters.remove(&parent_cid);
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_parent_from_waiters(&mut self, parent_cid: Cid) {
+        if let Some(children) = self.unanchored_rejected_waiters.remove(&parent_cid) {
+            for child_cid in children {
+                if let Some((_, missing)) = self.unanchored_rejected_missing.get_mut(&child_cid) {
+                    missing.remove(&parent_cid);
+                }
+            }
+        }
+    }
+
+    fn prune_rejected_waiters_up_to(&mut self, horizon_hlc: Hlc) {
+        let stale: Vec<Cid> = self
+            .unanchored_rejected_missing
+            .iter()
+            .filter_map(|(&cid, (hlc, _))| (*hlc <= horizon_hlc).then_some(cid))
+            .collect();
+        for cid in stale {
+            self.remove_rejected_child(cid);
+        }
     }
 
     /// Commits a previously planned batch of materialized [`Cid`]s after SQLite `COMMIT` succeeds,
