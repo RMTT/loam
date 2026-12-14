@@ -465,6 +465,42 @@ impl DocStamps {
         changed
     }
 
+    /// Flattens stable pre-horizon tombstones (`is_stable && hlc_ts <= horizon`) on this live
+    /// [`DocStamps`] (revived doc tombstone and `LoamMap` per-key tombstones) while preserving
+    /// post-horizon tombstones and tentative stamps.
+    pub fn flatten_pre_horizon_tombstones(&mut self, horizon: Hlc) -> bool {
+        let mut changed = false;
+        if let Some(tomb) = self.tombstone
+            && tomb.is_stable
+            && tomb.stamp.hlc_ts <= horizon
+        {
+            self.tombstone = None;
+            changed = true;
+        }
+        let mut drop_maps = Vec::new();
+        for (name, node) in &mut self.map_fields {
+            let node_changed = node.flatten_pre_horizon_tombstones(horizon);
+            changed |= node_changed;
+            let drop_node =
+                node.scalar_stamp.is_none() && node.tombstone.is_none() && node.entries.is_empty();
+            if node_changed || drop_node {
+                if let Some(summary) = node.summary_field_stamp() {
+                    self.fields.insert(name.clone(), summary);
+                } else {
+                    self.fields.remove(name);
+                }
+            }
+            if drop_node {
+                drop_maps.push(name.clone());
+            }
+        }
+        for name in drop_maps {
+            self.map_fields.remove(&name);
+            changed = true;
+        }
+        changed
+    }
+
     /// Computes live [`DocMetaSummary`] (`updated_hlc`, `updated_by`, `is_stable`).
     #[must_use]
     pub fn summary(&self) -> DocMetaSummary {
@@ -933,6 +969,36 @@ impl DocState {
             && self.map_fields.values().all(MapEntryState::all_stable);
         let tomb_stable = self.tombstone.is_none_or(|t| t.is_stable);
         has_any && all_fields_stable && tomb_stable
+    }
+
+    /// Returns `true` if this [`DocState`] has no remaining fields, maps, or tombstone.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.map_fields.is_empty() && self.tombstone.is_none()
+    }
+
+    /// Flattens stable pre-horizon tombstones (`is_stable && hlc_ts <= horizon`) and prunes any
+    /// shadowed fields/maps, preserving post-horizon tombstones and post-horizon/tentative stamps.
+    pub fn flatten_pre_horizon_tombstones(&mut self, horizon: Hlc) -> bool {
+        let mut changed = false;
+        let doc_cutoff = self.tombstone.map(|t| t.stamp);
+        if let Some(tomb) = self.tombstone
+            && tomb.is_stable
+            && tomb.stamp.hlc_ts <= horizon
+        {
+            self.fields.retain(|_, fw| fw.stamp > tomb.stamp);
+            self.tombstone = None;
+            changed = true;
+        }
+        for entry in self.map_fields.values_mut() {
+            changed |= entry.flatten_pre_horizon_tombstones(horizon, doc_cutoff);
+        }
+        let before_maps = self.map_fields.len();
+        self.map_fields.retain(|_, entry| !entry.is_empty());
+        if self.map_fields.len() != before_maps {
+            changed = true;
+        }
+        changed
     }
 
     /// Evaluates liveness, max stamp, and all-field stability for `schema`.
@@ -1543,7 +1609,9 @@ mod tests {
         CoreError, FieldType, Hlc, LoamMap, LwwStamp, MapDelta, MapKey, NodeId, Value,
     };
 
-    use super::{DocStamps, DocState, FieldStamp, FieldWinner, InlineMetaRow, PeerId};
+    use super::{
+        DocStamps, DocState, FieldStamp, FieldWinner, InlineMetaRow, MapStampNode, PeerId,
+    };
     use crate::{CollectionSchema, FieldDef};
 
     #[derive(Default)]
@@ -1898,5 +1966,122 @@ mod tests {
         assert!(!stamps.summary().is_stable);
         assert!(stamps.mark_stable_up_to(Hlc::new(300, 0)));
         assert!(stamps.summary().is_stable);
+    }
+
+    #[test]
+    fn pre_horizon_tombstone_flattening_preserves_post_horizon_tombstones_and_tentative_stamps() {
+        let schema = CollectionSchema::new("docs")
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .field(FieldDef::new("prefs", FieldType::Map, true));
+        let peer_a = NodeId([1u8; 32]);
+        let peer_b = NodeId([2u8; 32]);
+        let horizon = Hlc::new(200, 0);
+
+        let s100 = LwwStamp::new(Hlc::new(100, 0), peer_a);
+        let s150 = LwwStamp::new(Hlc::new(150, 0), peer_b);
+        let s250 = LwwStamp::new(Hlc::new(250, 0), peer_a);
+
+        // 1. Dead dormant doc deleted stably at 150 <= horizon(200) flattens to completely empty.
+        let mut dead_dormant = DocState::default();
+        dead_dormant.apply_upsert(
+            &BTreeMap::from([("title".to_owned(), Value::Text("dead".into()))]),
+            s100,
+            true,
+        );
+        dead_dormant.apply_delete(s150, true);
+        assert!(dead_dormant.flatten_pre_horizon_tombstones(horizon));
+        assert!(dead_dormant.is_empty());
+
+        // 2. Dormant doc with stable pre-horizon map tombstone (150) AND post-horizon doc tombstone (250)
+        //    plus a tentative post-horizon field write preserves the post-horizon tombstone and tentative field.
+        let mut mixed_dormant = DocState::default();
+        mixed_dormant.apply_upsert(
+            &BTreeMap::from([("title".to_owned(), Value::Text("revive?".into()))]),
+            s250,
+            false,
+        );
+        mixed_dormant.apply_map_delta("prefs", &MapDelta::new().set("k1", "v1"), s100, true);
+        mixed_dormant.apply_map_delta("prefs", &MapDelta::new().remove("k1"), s150, true);
+        mixed_dormant.apply_map_delta("prefs", &MapDelta::new().remove("k2"), s250, false);
+        mixed_dormant.apply_delete(s250, false);
+
+        assert!(mixed_dormant.flatten_pre_horizon_tombstones(horizon));
+        assert!(
+            mixed_dormant.tombstone.is_some(),
+            "post-horizon tombstone must be preserved"
+        );
+        assert!(
+            mixed_dormant.fields.contains_key("title"),
+            "post-horizon tentative write must be preserved"
+        );
+        let prefs_nested = mixed_dormant.map_fields["prefs"].nested.as_ref().unwrap();
+        assert!(
+            !prefs_nested.entries.contains_key(&MapKey::from("k1")),
+            "pre-horizon tombstoned map key k1 must be pruned"
+        );
+        assert!(
+            prefs_nested.entries.contains_key(&MapKey::from("k2")),
+            "post-horizon map tombstone k2 must be preserved"
+        );
+
+        // 3. Live DocStamps flattens pre-horizon revived doc tombstone and pre-horizon map tombstone
+        //    while preserving post-horizon map tombstones and tentative column stamps.
+        let mut stamps = DocStamps::default();
+        stamps.apply_field_stamps(["title".to_owned()], s100, true);
+        stamps.apply_field_stamps(["prefs".to_owned()], s250, false);
+        stamps.tombstone = Some(FieldStamp {
+            stamp: s150,
+            is_stable: true,
+        });
+        let mut map_node = MapStampNode::from_base_stamp(Some(FieldStamp {
+            stamp: s100,
+            is_stable: true,
+        }));
+        map_node.apply_delta(
+            &MapDelta::new().remove("old_k"),
+            FieldStamp {
+                stamp: s150,
+                is_stable: true,
+            },
+        );
+        map_node.apply_delta(
+            &MapDelta::new().remove("new_k"),
+            FieldStamp {
+                stamp: s250,
+                is_stable: false,
+            },
+        );
+        stamps.map_fields.insert("prefs".to_owned(), map_node);
+
+        assert!(stamps.flatten_pre_horizon_tombstones(horizon));
+        assert!(stamps.tombstone.is_none());
+        let node = &stamps.map_fields["prefs"];
+        assert!(!node.entries.contains_key(&MapKey::from("old_k")));
+        assert!(node.entries.contains_key(&MapKey::from("new_k")));
+        assert!(!stamps.summary().is_stable);
+
+        // When only pre-horizon tombstones exist in `map_fields`, flattening drops the map node
+        // and resets `fields["prefs"]` back from the stale tombstone summary stamp to `map_stamp`.
+        let mut uniform_after_flatten = DocStamps::default();
+        uniform_after_flatten.apply_field_stamps(["title".to_owned()], s100, true);
+        uniform_after_flatten.apply_field_stamps(["prefs".to_owned()], s150, true);
+        let mut drop_only_node = MapStampNode::from_base_stamp(Some(FieldStamp {
+            stamp: s100,
+            is_stable: true,
+        }));
+        drop_only_node.apply_delta(
+            &MapDelta::new().remove("old_k"),
+            FieldStamp {
+                stamp: s150,
+                is_stable: true,
+            },
+        );
+        uniform_after_flatten
+            .map_fields
+            .insert("prefs".to_owned(), drop_only_node);
+        assert!(uniform_after_flatten.flatten_pre_horizon_tombstones(horizon));
+        assert!(!uniform_after_flatten.map_fields.contains_key("prefs"));
+        assert_eq!(uniform_after_flatten.fields["prefs"].stamp, s100);
+        let _ = schema;
     }
 }

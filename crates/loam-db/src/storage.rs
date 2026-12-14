@@ -4,7 +4,10 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use loam_core::codec::{decode_parents, encode_parents};
-use loam_core::{Cid, CoreError, DocOp, EventBlock, Hlc, LwwStamp, NodeId, Value};
+use loam_core::{
+    AUTHORITY_HORIZON_KEY, Cid, CoreError, DocOp, EventBlock, Hlc, HorizonState, LwwStamp, NodeId,
+    SnapshotBlock, Value, decode_snapshot_block,
+};
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -608,7 +611,15 @@ pub(crate) fn init_internal_tables(conn: &Connection) -> Result<(), LoamError> {
                 version INTEGER NOT NULL,
                 deleted INTEGER NOT NULL DEFAULT 0,
                 value TEXT
-            ) STRICT, WITHOUT ROWID;",
+            ) STRICT, WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS _loam_snapshots (
+                horizon_hlc BLOB PRIMARY KEY NOT NULL,
+                snapshot_sha256 BLOB NOT NULL,
+                frontier_blob BLOB NOT NULL,
+                anchors_blob BLOB NOT NULL,
+                snapshot_blob BLOB
+            ) STRICT;",
         )?;
         conn.execute(
             "INSERT OR IGNORE INTO _loam_meta (key, value) VALUES ('storage_format_version', ?1)",
@@ -1160,6 +1171,64 @@ pub(crate) fn load_max_history_hlc(conn: &Connection) -> Result<Hlc, LoamError> 
     }
 }
 
+pub(crate) fn load_max_persisted_hlc(conn: &Connection) -> Result<Hlc, LoamError> {
+    let mut max_hlc = load_max_history_hlc(conn)?.max(load_last_compacted_hlc(conn)?);
+
+    let max_snap_blob: Option<Vec<u8>> =
+        conn.query_row("SELECT MAX(horizon_hlc) FROM _loam_snapshots", [], |r| {
+            r.get(0)
+        })?;
+    if let Some(bytes) = max_snap_blob {
+        max_hlc = max_hlc.max(Hlc::from_slice(&bytes)?);
+    }
+
+    let raw_horizon: Option<Option<String>> = conn
+        .query_row(
+            "SELECT value FROM _loam_authority WHERE key = ?1 AND deleted = 0",
+            params![AUTHORITY_HORIZON_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(Some(raw)) = raw_horizon {
+        let parsed: HorizonState = serde_json::from_str(&raw)
+            .map_err(|e| LoamError::Authority(format!("invalid '_loam/horizon' JSON: {e}")))?;
+        max_hlc = max_hlc.max(parsed.horizon_hlc);
+    }
+
+    Ok(max_hlc)
+}
+
+pub(crate) fn load_stable_materialized_blocks_in_range(
+    conn: &Connection,
+    after_hlc_exclusive: Hlc,
+    up_to_hlc_inclusive: Hlc,
+) -> Result<Vec<EventBlock>, LoamError> {
+    let mut stmt = conn.prepare(
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+         FROM _loam_history_log h
+         JOIN _loam_peers p ON p.peer_id = h.peer_id
+         WHERE h.hlc_ts > ?1
+           AND h.hlc_ts <= ?2
+           AND h.is_stable = 1
+           AND h.is_materialized = 1
+         ORDER BY h.hlc_ts ASC, h.cid ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            after_hlc_exclusive.to_bytes().as_slice(),
+            up_to_hlc_inclusive.to_bytes().as_slice(),
+        ],
+        StoredHistoryRow::from_row,
+    )?;
+
+    let mut blocks = Vec::new();
+    for item in rows {
+        let (block, _) = decode_history_row(item?)?;
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
 pub(crate) fn upsert_collection_schema(
     conn: &Connection,
     collection: &str,
@@ -1235,6 +1304,109 @@ pub(crate) fn delete_meta_keys(conn: &Connection, keys: &[&str]) -> Result<(), L
         stmt.execute(params![key])?;
     }
     Ok(())
+}
+
+pub(crate) const META_COMPACTED_FRONTIER: &str = "compacted_frontier";
+pub(crate) const META_COMPACTED_ANCHORS: &str = "compacted_anchors";
+pub(crate) const META_LAST_COMPACTED_HLC: &str = "last_compacted_hlc";
+
+pub(crate) fn load_last_compacted_hlc(conn: &Connection) -> Result<Hlc, LoamError> {
+    let Some(bytes) = load_meta_bytes(conn, META_LAST_COMPACTED_HLC)? else {
+        return Ok(Hlc::ZERO);
+    };
+    Ok(Hlc::from_slice(&bytes)?)
+}
+
+pub(crate) fn save_last_compacted_hlc(conn: &Connection, hlc: Hlc) -> Result<(), LoamError> {
+    upsert_meta_bytes(conn, META_LAST_COMPACTED_HLC, &hlc.to_bytes())
+}
+
+pub(crate) fn load_compacted_cids(conn: &Connection, key: &str) -> Result<Vec<Cid>, LoamError> {
+    let Some(bytes) = load_meta_bytes(conn, key)? else {
+        return Ok(Vec::new());
+    };
+    Ok(decode_parents(&bytes)?)
+}
+
+pub(crate) fn save_compacted_cids(
+    conn: &Connection,
+    key: &str,
+    cids: &[Cid],
+) -> Result<(), LoamError> {
+    let blob = encode_parents(cids)?;
+    upsert_meta_bytes(conn, key, &blob)
+}
+
+pub(crate) fn upsert_snapshot_row(
+    conn: &Connection,
+    horizon_hlc: Hlc,
+    sha256: [u8; 32],
+    frontier: &[Cid],
+    anchors: &[Cid],
+    snapshot_blob: Option<&[u8]>,
+) -> Result<(), LoamError> {
+    let frontier_blob = encode_parents(frontier)?;
+    let anchors_blob = encode_parents(anchors)?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO _loam_snapshots
+         (horizon_hlc, snapshot_sha256, frontier_blob, anchors_blob, snapshot_blob)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(horizon_hlc) DO UPDATE SET
+             snapshot_sha256 = excluded.snapshot_sha256,
+             frontier_blob = excluded.frontier_blob,
+             anchors_blob = excluded.anchors_blob,
+             snapshot_blob = COALESCE(excluded.snapshot_blob, _loam_snapshots.snapshot_blob)",
+    )?;
+    stmt.execute(params![
+        horizon_hlc.to_bytes().as_slice(),
+        sha256.as_slice(),
+        frontier_blob,
+        anchors_blob,
+        snapshot_blob,
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn load_latest_snapshot_up_to(
+    conn: &Connection,
+    horizon_hlc: Hlc,
+) -> Result<Option<(Hlc, SnapshotBlock)>, LoamError> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT horizon_hlc, snapshot_blob
+             FROM _loam_snapshots
+             WHERE horizon_hlc <= ?1 AND snapshot_blob IS NOT NULL
+             ORDER BY horizon_hlc DESC
+             LIMIT 1",
+            params![horizon_hlc.to_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((hlc_bytes, snap_bytes)) = row else {
+        return Ok(None);
+    };
+    let snap_hlc = Hlc::from_slice(&hlc_bytes)?;
+    let block = decode_snapshot_block(&snap_bytes)?;
+    Ok(Some((snap_hlc, block)))
+}
+
+pub(crate) fn load_latest_snapshot_anchors(conn: &Connection) -> Result<Vec<Cid>, LoamError> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT frontier_blob, anchors_blob
+             FROM _loam_snapshots
+             ORDER BY horizon_hlc DESC
+             LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((frontier_blob, anchors_blob)) = row else {
+        return Ok(Vec::new());
+    };
+    let mut out = decode_parents(&frontier_blob)?;
+    out.extend(decode_parents(&anchors_blob)?);
+    Ok(out)
 }
 
 #[cfg(test)]

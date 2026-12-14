@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use loam::{
-    AuthorityService, ConsensusKvPutRequest, Fields, Hlc, LoamConfig, LoamDb, LoamError,
-    ManualClock, NodeId, collection, params,
+    AuthorityService, ConsensusAckRequest, ConsensusKvPutRequest, Fields, Hlc, LoamConfig, LoamDb,
+    LoamError, ManualClock, NodeId, SnapshotUploadRequest, collection, decode_snapshot_block,
+    encode_snapshot_block, params,
 };
 use tempfile::tempdir;
 
@@ -235,4 +236,282 @@ fn offline_p2p_authority_relay_two_stage_horizon_consensus_kv_and_leave() {
     assert!(db_a.authority().consensus_list(None).unwrap().is_empty());
     assert_eq!(db_a.get(&id_a).unwrap().unwrap().votes, 11);
     assert_eq!(db_a.get(&id_b).unwrap().unwrap().title, "Offline B");
+}
+
+#[test]
+fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
+    let dir = tempdir().expect("tempdir");
+    let clock_a = Arc::new(ManualClock::new(1_000));
+    let clock_b = Arc::new(ManualClock::new(1_000));
+    let clock_c = Arc::new(ManualClock::new(1_000));
+    let node_a = NodeId([0x11; 32]);
+    let node_b = NodeId([0x22; 32]);
+    let node_c = NodeId([0x33; 32]);
+
+    let mut db_a = LoamDb::open_with_config(
+        dir.path().join("a-snap.sqlite"),
+        LoamConfig::new(node_a).with_clock(Arc::clone(&clock_a)),
+    )
+    .expect("open a");
+    let mut db_b = LoamDb::open_with_config(
+        dir.path().join("b-snap.sqlite"),
+        LoamConfig::new(node_b).with_clock(Arc::clone(&clock_b)),
+    )
+    .expect("open b");
+    let mut db_c = LoamDb::open_with_config(
+        dir.path().join("c-snap.sqlite"),
+        LoamConfig::new(node_c).with_clock(Arc::clone(&clock_c)),
+    )
+    .expect("open c");
+    for db in [&mut db_a, &mut db_b, &mut db_c] {
+        db.register::<Task>().expect("register Task");
+    }
+
+    let mut auth = AuthorityService::new("auth-cluster-snap", None, Arc::clone(&clock_a) as _);
+    let status = auth.status();
+    for db in [&mut db_a, &mut db_b, &mut db_c] {
+        db.authority()
+            .pin_authority_id(&status.authority_id)
+            .expect("pin authority id");
+    }
+
+    let join_a = auth
+        .join_node(node_a, &db_a.authority().prepare_join().unwrap())
+        .expect("join a");
+    db_a.authority().apply_join(&join_a).expect("apply join a");
+    let join_b = auth
+        .join_node(node_b, &db_b.authority().prepare_join().unwrap())
+        .expect("join b");
+    db_b.authority().apply_join(&join_b).expect("apply join b");
+
+    // Put an app KV entry that cold-starting replica C must also receive via `_loam_authority`.
+    auth.put_kv(
+        "app/config/mode",
+        &ConsensusKvPutRequest {
+            expected_version: 0,
+            value: "\"production\"".to_string(),
+        },
+    )
+    .expect("put app kv");
+
+    // 1. Seed pre-horizon history on A (30 live tasks + 1 deleted task) so MST spans multiple nodes
+    //    and a pre-horizon dormant tombstone exists.
+    for i in 0..30u64 {
+        clock_a.set_ms(1_000 + i * 10);
+        db_a.put(
+            &Task::id(format!("t-{i:02}")),
+            &Task {
+                title: format!("Task {i}"),
+                votes: i64::try_from(i).unwrap(),
+            },
+        )
+        .expect("put pre task");
+    }
+    clock_a.set_ms(1_350);
+    db_a.put(
+        &Task::id("t-del"),
+        &Task {
+            title: "WillDelete".to_string(),
+            votes: 0,
+        },
+    )
+    .expect("put t-del");
+    clock_a.set_ms(1_400);
+    db_a.delete(&Task::id("t-del")).expect("delete t-del");
+
+    let push_a1 = db_a.authority().prepare_push().unwrap().expect("push a1");
+    let push_a1_resp = auth.push_blocks(&push_a1).expect("push_blocks a1");
+    assert_eq!(push_a1_resp.accepted_count, 32);
+
+    // B pulls all 32 pre-horizon blocks before writing its post-horizon task rooted in `t-del`.
+    let pull_b1 = auth
+        .pull_blocks(db_b.authority().last_pulled_seq().unwrap(), 64)
+        .expect("pull b1");
+    db_b.authority()
+        .apply_relay_blocks(&pull_b1)
+        .expect("apply pull b1");
+
+    // 2. Out-of-order push: B pushes a POST-horizon task (hlc=1_600 -> relay_seq=33), then A pushes
+    //    a PRE-horizon task (hlc=1_450 -> relay_seq=34) so `33 < sealed_seq (34)`!
+    clock_b.set_ms(1_600);
+    db_b.put(
+        &Task::id("t-post-early"),
+        &Task {
+            title: "PostEarlySeq".to_string(),
+            votes: 77,
+        },
+    )
+    .expect("put post early");
+    let push_b = db_b.authority().prepare_push().unwrap().expect("push b");
+    let push_b_resp = auth.push_blocks(&push_b).expect("push_blocks b");
+    assert_eq!(push_b_resp.accepted_count, 1);
+    assert_eq!(push_b_resp.latest_relay_seq, 33);
+
+    clock_a.set_ms(1_450);
+    db_a.put(
+        &Task::id("t-pre-late"),
+        &Task {
+            title: "PreLateSeq".to_string(),
+            votes: 88,
+        },
+    )
+    .expect("put pre late");
+    let push_a2 = db_a.authority().prepare_push().unwrap().expect("push a2");
+    let push_a2_resp = auth.push_blocks(&push_a2).expect("push_blocks a2");
+    assert_eq!(push_a2_resp.accepted_count, 1);
+    assert_eq!(push_a2_resp.latest_relay_seq, 34);
+
+    // Both replicas pull up to seq=34 so sealed_seq = 34.
+    let pull_a = auth
+        .pull_blocks(db_a.authority().last_pulled_seq().unwrap(), 64)
+        .expect("pull a");
+    db_a.authority()
+        .apply_relay_blocks(&pull_a)
+        .expect("apply pull a");
+    let pull_b2 = auth
+        .pull_blocks(db_b.authority().last_pulled_seq().unwrap(), 64)
+        .expect("pull b2");
+    db_b.authority()
+        .apply_relay_blocks(&pull_b2)
+        .expect("apply pull b2");
+    assert_eq!(db_a.authority().last_pulled_seq().unwrap(), 34);
+    assert_eq!(db_b.authority().last_pulled_seq().unwrap(), 34);
+
+    // 3. Advance two-stage Stability Horizon to 1_450 -> ack() reports `needs_snapshot_hlc`.
+    let horizon_hlc = Hlc::new(1_450, 0);
+    let _ = auth
+        .ack(&ConsensusAckRequest {
+            node_id: node_a,
+            pushed_hlc: horizon_hlc,
+            pulled_seq: 34,
+        })
+        .expect("ack a");
+    let ack_b = auth
+        .ack(&db_b.authority().prepare_ack().unwrap())
+        .expect("ack b");
+    assert_eq!(ack_b.horizon.horizon_hlc, horizon_hlc);
+    assert_eq!(ack_b.horizon.sealed_seq, 34);
+    assert_eq!(ack_b.needs_snapshot_hlc, Some(horizon_hlc));
+
+    db_a.authority()
+        .apply_horizon(ack_b.horizon)
+        .expect("apply horizon a");
+
+    // 4. Synced replica A exports canonical SnapshotBlock and uploads it, triggering snapshot-gated
+    //    relay pruning (keeping seq=33 `hlc=1_600` even though 33 < sealed_seq=34).
+    let snap_block = db_a.authority().export_snapshot().expect("export snapshot");
+    assert_eq!(snap_block.horizon_hlc, horizon_hlc);
+    let snap_bytes = encode_snapshot_block(&snap_block).expect("encode snapshot");
+    let expected_sha = snap_block.sha256().expect("sha256");
+
+    let uploaded_meta = auth
+        .upload_snapshot(
+            horizon_hlc,
+            &SnapshotUploadRequest {
+                snapshot: snap_bytes,
+            },
+        )
+        .expect("upload snapshot");
+    assert_eq!(uploaded_meta.horizon_hlc, horizon_hlc);
+    assert_eq!(uploaded_meta.snapshot_sha256, expected_sha);
+    assert_eq!(auth.status().max_pruned_seq, 34);
+
+    let ack_after_upload = auth
+        .ack(&ConsensusAckRequest {
+            node_id: node_a,
+            pushed_hlc: horizon_hlc,
+            pulled_seq: 34,
+        })
+        .expect("ack after upload");
+    assert_eq!(ack_after_upload.needs_snapshot_hlc, None);
+
+    // 5. Active replica A performs zero-download local compaction.
+    let mst_nodes_before: i64 = db_a
+        .sql_query_one("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))
+        .unwrap()
+        .unwrap();
+    let compaction = db_a.authority().compact_to_horizon().expect("compact a");
+    assert_eq!(compaction.horizon_hlc, horizon_hlc);
+    assert_eq!(compaction.blocks_removed, 33);
+    assert_eq!(compaction.dormant_rows_removed, 1);
+    assert!(compaction.boundary_anchors_retained >= 1);
+
+    let remaining_hist_a: i64 = db_a
+        .sql_query_one("SELECT COUNT(*) FROM _loam_history_log", [], |r| r.get(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining_hist_a, 1);
+    let dormant_a: i64 = db_a
+        .sql_query_one("SELECT COUNT(*) FROM _loam_dormant_state", [], |r| r.get(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(dormant_a, 0);
+    let mst_nodes_after: i64 = db_a
+        .sql_query_one("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))
+        .unwrap()
+        .unwrap();
+    assert!(mst_nodes_after < mst_nodes_before);
+
+    // 6. Fresh replica C cold-starts from verified SnapshotBlock, pulls surviving relay deltas
+    //    from `after_seq = 0`, syncs `_loam_authority`, joins Authority, and materializes
+    //    post-horizon blocks rooted in Compacted Boundary Anchors immediately.
+    let downloaded = auth.latest_snapshot().expect("latest snapshot");
+    let decoded_snap = decode_snapshot_block(&downloaded.snapshot).expect("decode snapshot");
+    assert_eq!(decoded_snap.sha256().unwrap(), downloaded.snapshot_sha256);
+    db_c.authority()
+        .cold_start_from_snapshot(&decoded_snap, downloaded.snapshot_sha256)
+        .expect("cold start c");
+    assert!(
+        db_c.get(&Task::id("t-post-early")).unwrap().is_none(),
+        "post-horizon mutation must not leak into SnapshotBlock"
+    );
+
+    let pull_c = auth.pull_blocks(0, 64).expect("pull c from 0");
+    assert_eq!(pull_c.blocks.len(), 1);
+    assert_eq!(pull_c.blocks[0].relay_seq, Some(33));
+    assert_eq!(pull_c.next_seq, 34);
+    db_c.authority()
+        .apply_relay_blocks(&pull_c)
+        .expect("apply relay c");
+    let status_c = db_c.reactor_status();
+    assert_eq!(status_c.pending, 0);
+    assert_eq!(status_c.ready, 0);
+    assert_eq!(db_c.authority().last_pulled_seq().unwrap(), 34);
+    assert_eq!(
+        db_a.sync_root_hash().unwrap(),
+        db_c.sync_root_hash().unwrap()
+    );
+
+    let kv_c = auth.list_kv(None, None);
+    db_c.authority()
+        .apply_records(&kv_c.records)
+        .expect("apply records c");
+    let join_c = auth
+        .join_node(node_c, &db_c.authority().prepare_join().unwrap())
+        .expect("join c");
+    db_c.authority().apply_join(&join_c).expect("apply join c");
+
+    // Live state, deleted state, boundary-anchored post-horizon doc, and app KV match on A and C.
+    assert_eq!(
+        db_c.get(&Task::id("t-post-early")).unwrap().unwrap().title,
+        "PostEarlySeq"
+    );
+    assert_eq!(
+        db_c.get(&Task::id("t-pre-late")).unwrap().unwrap().votes,
+        88
+    );
+    assert_eq!(
+        db_c.get(&Task::id("t-00")).unwrap().unwrap().title,
+        "Task 0"
+    );
+    assert!(db_c.get(&Task::id("t-del")).unwrap().is_none());
+    assert_eq!(
+        db_c.authority()
+            .consensus_get("app/config/mode")
+            .unwrap()
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("\"production\"")
+    );
 }

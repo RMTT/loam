@@ -6,9 +6,11 @@ use loam_core::{
     ConsensusKvListResponse, ConsensusKvPutRequest, CoreError, DocOp, EventBlock, Hlc,
     HorizonState, Id, JoinNodeRequest, JoinNodeResponse, KeyInterval, LoamMap, MapDelta, MapKey,
     MapOp, MstKey, NodeId, ReconcileItem, RelayBlockEnvelope, RelayPullResponse, RelayPushRequest,
-    RelayPushResponse, SnapshotMeta, SnapshotResponse, SnapshotUploadRequest, SubtreeSummary,
-    SyncMessage, Value, decode_event_block, decode_event_blocks, decode_frontier,
-    decode_sync_message, encode_event_block, encode_event_blocks, encode_frontier,
+    RelayPushResponse, SNAPSHOT_WIRE_VERSION, SnapshotBlock, SnapshotCollection, SnapshotDocument,
+    SnapshotField, SnapshotMapEntry, SnapshotMeta, SnapshotResponse, SnapshotStamp,
+    SnapshotUploadRequest, SubtreeSummary, SyncMessage, Value, decode_event_block,
+    decode_event_blocks, decode_frontier, decode_snapshot_block, decode_sync_message,
+    encode_event_block, encode_event_blocks, encode_frontier, encode_snapshot_block,
     encode_sync_message,
 };
 
@@ -574,4 +576,210 @@ fn authority_rest_dtos_golden_json_and_round_trip() {
         serde_json::from_str::<AuthorityApiError>(&err_json).expect("round-trip error"),
         api_err
     );
+}
+
+#[test]
+fn snapshot_block_binary_wire_round_trip_sha256_and_malformed_rejection() {
+    use loam_core::LwwStamp;
+
+    let n1 = NodeId([0x11; 32]);
+    let n2 = NodeId([0x22; 32]);
+    let s1 = LwwStamp::new(Hlc::new(100, 0), n1);
+    let s2 = LwwStamp::new(Hlc::new(200, 1), n2);
+    let s_tomb = LwwStamp::new(Hlc::new(250, 0), n2);
+
+    let nested_map = SnapshotMapEntry {
+        scalar: Some(SnapshotField {
+            stamp: s1,
+            is_stable: true,
+            value: Value::Text("shadowed".to_string()),
+        }),
+        tombstone: None,
+        map_stamp: Some(SnapshotStamp {
+            stamp: s2,
+            is_stable: true,
+        }),
+        entries: BTreeMap::from([(
+            MapKey::from("theme"),
+            SnapshotMapEntry {
+                scalar: Some(SnapshotField {
+                    stamp: s2,
+                    is_stable: true,
+                    value: Value::Text("dark".to_string()),
+                }),
+                tombstone: Some(SnapshotStamp {
+                    stamp: s1,
+                    is_stable: true,
+                }),
+                map_stamp: None,
+                entries: BTreeMap::new(),
+            },
+        )]),
+    };
+
+    let snap = SnapshotBlock {
+        version: SNAPSHOT_WIRE_VERSION,
+        horizon_hlc: Hlc::new(300, 0),
+        frontier: vec![Cid([0x01; 32]), Cid([0x02; 32])],
+        boundary_anchors: vec![Cid([0x0A; 32])],
+        collections: vec![
+            SnapshotCollection {
+                collection: "items".to_string(),
+                documents: vec![
+                    SnapshotDocument {
+                        doc_id: "d1".to_string(),
+                        fields: BTreeMap::from([(
+                            "title".to_string(),
+                            SnapshotField {
+                                stamp: s1,
+                                is_stable: true,
+                                value: Value::Text("Hello".to_string()),
+                            },
+                        )]),
+                        map_fields: BTreeMap::from([("prefs".to_string(), nested_map)]),
+                        tombstone: None,
+                    },
+                    SnapshotDocument {
+                        doc_id: "d2".to_string(),
+                        fields: BTreeMap::from([(
+                            "title".to_string(),
+                            SnapshotField {
+                                stamp: s1,
+                                is_stable: true,
+                                value: Value::Text("Gone".to_string()),
+                            },
+                        )]),
+                        map_fields: BTreeMap::new(),
+                        tombstone: Some(SnapshotStamp {
+                            stamp: s_tomb,
+                            is_stable: true,
+                        }),
+                    },
+                ],
+            },
+            SnapshotCollection {
+                collection: "notes".to_string(),
+                documents: Vec::new(),
+            },
+        ],
+    };
+
+    let bytes = encode_snapshot_block(&snap).expect("encode snapshot");
+    let decoded = decode_snapshot_block(&bytes).expect("decode snapshot");
+    assert_eq!(decoded, snap);
+
+    // Deterministic SHA-256 matching SnapshotResponse/SnapshotUploadRequest round-trip.
+    let sha1 = snap.sha256().expect("sha1");
+    let sha2 = decoded.sha256().expect("sha2");
+    assert_eq!(sha1, sha2);
+
+    let up_req = SnapshotUploadRequest {
+        snapshot: bytes.clone(),
+    };
+    let up_json = serde_json::to_string(&up_req).expect("ser up");
+    assert_eq!(
+        serde_json::from_str::<SnapshotUploadRequest>(&up_json).expect("de up"),
+        up_req
+    );
+    let dl_resp = SnapshotResponse {
+        horizon_hlc: snap.horizon_hlc,
+        snapshot_sha256: sha1,
+        snapshot: bytes.clone(),
+    };
+    let dl_json = serde_json::to_string(&dl_resp).expect("ser dl");
+    assert_eq!(
+        serde_json::from_str::<SnapshotResponse>(&dl_json).expect("de dl"),
+        dl_resp
+    );
+
+    // Reject wrong version, zero horizon, unsorted frontier, trailing bytes, and oversized count OOM.
+    let mut bad_ver = bytes.clone();
+    bad_ver[0] = 99;
+    assert!(matches!(
+        decode_snapshot_block(&bad_ver),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    let mut zero_hlc = snap.clone();
+    zero_hlc.horizon_hlc = Hlc::ZERO;
+    assert!(matches!(
+        encode_snapshot_block(&zero_hlc),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    let mut unsorted_frontier = snap.clone();
+    unsorted_frontier.frontier = vec![Cid([0x02; 32]), Cid([0x01; 32])];
+    assert!(matches!(
+        encode_snapshot_block(&unsorted_frontier),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    // Reject post-horizon stamps and unstable (`is_stable = false`) stamps on both encode and decode.
+    let mut post_horizon_snap = snap.clone();
+    post_horizon_snap.collections[0].documents[0]
+        .fields
+        .get_mut("title")
+        .unwrap()
+        .stamp = LwwStamp::new(Hlc::new(301, 0), n1);
+    assert!(matches!(
+        encode_snapshot_block(&post_horizon_snap),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    let mut unstable_snap = snap;
+    unstable_snap.collections[0].documents[0]
+        .fields
+        .get_mut("title")
+        .unwrap()
+        .is_stable = false;
+    assert!(matches!(
+        encode_snapshot_block(&unstable_snap),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    // Craft binary frame with is_stable = 0 and post-horizon timestamp by flipping bytes in `bytes`.
+    let mut bad_stable_wire = bytes.clone();
+    // Locate the first `is_stable` byte after `"title"` inside the encoded frame (value `1` before Value::Text tag).
+    let title_pos = bad_stable_wire
+        .windows(5)
+        .position(|w| w == b"title")
+        .expect("title in wire");
+    // Layout after `"title"`: hlc (10) + node_id (32) + is_stable (1)
+    let stable_offset = title_pos + 5 + 10 + 32;
+    assert_eq!(bad_stable_wire[stable_offset], 1);
+    bad_stable_wire[stable_offset] = 0;
+    assert!(matches!(
+        decode_snapshot_block(&bad_stable_wire),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    let mut post_hlc_wire = bytes.clone();
+    let hlc_offset = title_pos + 5;
+    post_hlc_wire[hlc_offset..hlc_offset + 10].copy_from_slice(&Hlc::new(301, 0).to_bytes());
+    assert!(matches!(
+        decode_snapshot_block(&post_hlc_wire),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    let mut trailing = bytes.clone();
+    trailing.push(0xAA);
+    assert!(matches!(
+        decode_snapshot_block(&trailing),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    assert!(matches!(
+        decode_snapshot_block(&bytes[..bytes.len() - 1]),
+        Err(CoreError::InvalidEncoding(_))
+    ));
+
+    let mut oom_frame = vec![SNAPSHOT_WIRE_VERSION];
+    oom_frame.extend_from_slice(&Hlc::new(100, 0).to_bytes());
+    oom_frame.extend_from_slice(&0u32.to_be_bytes());
+    oom_frame.extend_from_slice(&0u32.to_be_bytes());
+    oom_frame.extend_from_slice(&u32::MAX.to_be_bytes());
+    assert!(matches!(
+        decode_snapshot_block(&oom_frame),
+        Err(CoreError::InvalidEncoding(_))
+    ));
 }

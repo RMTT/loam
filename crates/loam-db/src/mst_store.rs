@@ -161,6 +161,33 @@ pub(crate) fn insert_mst_keys_in_tx(
     Ok(())
 }
 
+/// Removes a batch of 42-byte [`MstKey`]s from `mst` and deletes any orphaned `_mst_nodes` rows
+/// and updates `_loam_meta['mst_meta']` inside the caller's active SQLite transaction.
+pub(crate) fn remove_mst_keys_in_tx(
+    conn: &Connection,
+    mst: &mut Mst,
+    keys: impl IntoIterator<Item = MstKey>,
+) -> Result<(), LoamError> {
+    let mut store = SqliteMstStore::new(conn);
+    let mut deleted_any = false;
+    for key in keys {
+        deleted_any |= mst.delete(&mut store, key)?;
+    }
+    if deleted_any {
+        let delta = mst.flush_dirty();
+        persist_flush_delta(conn, &delta)?;
+    }
+    Ok(())
+}
+
+/// Clears all `_mst_nodes` rows and resets `_loam_meta['mst_meta']` to an empty **MST** inside
+/// the caller's active SQLite transaction.
+pub(crate) fn reset_mst_empty_in_tx(conn: &Connection) -> Result<Mst, LoamError> {
+    conn.execute("DELETE FROM _mst_nodes", [])?;
+    persist_meta(conn, MstMeta::default())?;
+    Ok(Mst::new())
+}
+
 /// Reads the committed 32-byte **MST** root hash from `_loam_meta['mst_meta']`.
 pub(crate) fn read_sync_root_hash(conn: &Connection) -> Result<[u8; 32], LoamError> {
     Ok(load_meta_row(conn)?.map_or(EMPTY_ROOT_HASH, |meta| meta.root_hash))
@@ -384,5 +411,75 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))
             .expect("count");
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn remove_mst_keys_in_tx_prunes_unreachable_nodes_and_matches_rebuild_mst() {
+        let conn = setup_conn();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _loam_peers (
+                peer_id INTEGER PRIMARY KEY,
+                node_id BLOB NOT NULL UNIQUE
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS _loam_history_log (
+                cid BLOB PRIMARY KEY NOT NULL,
+                parents_blob BLOB NOT NULL,
+                ops_blob BLOB NOT NULL,
+                hlc_ts BLOB NOT NULL,
+                peer_id INTEGER NOT NULL,
+                is_stable INTEGER NOT NULL DEFAULT 0,
+                is_materialized INTEGER NOT NULL DEFAULT 0
+            ) STRICT;",
+        )
+        .expect("history table");
+
+        let mut mst = reload_mst(&conn).expect("load mst");
+        let keys: Vec<MstKey> = (1..=64u8)
+            .map(|i| key(1_700_000_000_000 + u64::from(i) * 100, i))
+            .collect();
+
+        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+        insert_mst_keys_in_tx(&conn, &mut mst, keys.iter().copied()).expect("insert keys");
+        for k in &keys {
+            conn.execute(
+                "INSERT INTO _loam_history_log (cid, parents_blob, ops_blob, hlc_ts, peer_id, is_stable, is_materialized)
+                 VALUES (?1, X'00000000', X'00', ?2, 1, 1, 1)",
+                params![k.cid().0.as_slice(), k.hlc_ts().to_bytes().as_slice()],
+            )
+            .expect("insert history row");
+        }
+        conn.execute_batch("COMMIT;").expect("commit");
+
+        let nodes_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))
+            .expect("count before");
+        assert!(nodes_before > 1);
+
+        // Delete the first 48 keys (<= horizon) via remove_mst_keys_in_tx and from _loam_history_log.
+        let horizon = keys[47].hlc_ts();
+        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin prune");
+        remove_mst_keys_in_tx(&conn, &mut mst, keys[..48].iter().copied()).expect("remove keys");
+        conn.execute(
+            "DELETE FROM _loam_history_log WHERE hlc_ts <= ?1",
+            params![horizon.to_bytes().as_slice()],
+        )
+        .expect("delete history");
+        conn.execute_batch("COMMIT;").expect("commit prune");
+
+        let nodes_after_prune: i64 = conn
+            .query_row("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))
+            .expect("count after");
+        let hash_after_prune = read_sync_root_hash(&conn).expect("hash after prune");
+        assert!(
+            nodes_after_prune < nodes_before,
+            "unreachable _mst_nodes must be reclaimed ({nodes_after_prune} vs {nodes_before})"
+        );
+
+        let rebuilt = rebuild_mst_tx(&conn).expect("rebuild mst");
+        let nodes_rebuilt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))
+            .expect("count rebuilt");
+        assert_eq!(hash_after_prune, rebuilt.root_hash());
+        assert_eq!(nodes_after_prune, nodes_rebuilt);
     }
 }

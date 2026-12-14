@@ -243,6 +243,34 @@ impl MapStampNode {
         }
         changed
     }
+
+    /// Flattens stable pre-horizon tombstones (`is_stable && hlc_ts <= horizon`) and prunes
+    /// any shadowed stamps or empty child nodes, returning `true` if modified.
+    pub fn flatten_pre_horizon_tombstones(&mut self, horizon: Hlc) -> bool {
+        let mut changed = false;
+        if let Some(tomb) = self.tombstone
+            && tomb.is_stable
+            && tomb.stamp.hlc_ts <= horizon
+        {
+            if self.scalar_stamp.is_some_and(|s| s.stamp <= tomb.stamp) {
+                self.scalar_stamp = None;
+            }
+            if self.map_stamp.is_some_and(|m| m.stamp <= tomb.stamp) {
+                self.map_stamp = None;
+            }
+            self.tombstone = None;
+            changed = true;
+        }
+        for child in self.entries.values_mut() {
+            changed |= child.flatten_pre_horizon_tombstones(horizon);
+        }
+        let before = self.entries.len();
+        self.entries.retain(|_, child| child.has_any());
+        if self.entries.len() != before {
+            changed = true;
+        }
+        changed
+    }
 }
 
 /// Recursive per-key LWW CRDT state for a [`LoamMap`] field or nested child map.
@@ -501,6 +529,63 @@ impl MapEntryState {
             for child in nested.entries.values_mut() {
                 changed |= child.mark_stable_up_to(horizon);
             }
+        }
+        changed
+    }
+
+    /// Returns `true` if this entry holds no scalar, tombstone, or nested map state.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.scalar.is_none()
+            && self.tombstone.is_none()
+            && self
+                .nested
+                .as_ref()
+                .is_none_or(|n| n.stamp.is_none() && n.entries.is_empty())
+    }
+
+    /// Flattens stable pre-horizon tombstones (`is_stable && hlc_ts <= horizon`) and prunes
+    /// shadowed scalars/nested maps, preserving post-horizon tombstones and newer writes.
+    pub fn flatten_pre_horizon_tombstones(
+        &mut self,
+        horizon: Hlc,
+        ancestor_cutoff: Option<LwwStamp>,
+    ) -> bool {
+        let mut changed = false;
+        let effective_tomb = max_opt(ancestor_cutoff, self.tombstone.map(|t| t.stamp));
+        if let Some(tomb) = effective_tomb
+            && self.scalar.as_ref().is_some_and(|s| s.stamp <= tomb)
+        {
+            self.scalar = None;
+            changed = true;
+        }
+        let child_cutoff = max_opt(effective_tomb, self.scalar.as_ref().map(|s| s.stamp));
+        if let Some(nested) = &mut self.nested {
+            if let Some(cut) = child_cutoff
+                && nested.stamp.is_some_and(|ms| ms.stamp <= cut)
+            {
+                nested.stamp = None;
+                changed = true;
+            }
+            for child in nested.entries.values_mut() {
+                changed |= child.flatten_pre_horizon_tombstones(horizon, child_cutoff);
+            }
+            let before = nested.entries.len();
+            nested.entries.retain(|_, c| !c.is_empty());
+            if nested.entries.len() != before {
+                changed = true;
+            }
+            if nested.stamp.is_none() && nested.entries.is_empty() {
+                self.nested = None;
+                changed = true;
+            }
+        }
+        if let Some(tomb) = self.tombstone
+            && tomb.is_stable
+            && tomb.stamp.hlc_ts <= horizon
+        {
+            self.tombstone = None;
+            changed = true;
         }
         changed
     }

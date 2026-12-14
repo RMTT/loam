@@ -8,11 +8,12 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use loam_core::{
-    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SYSTEM_PREFIX, AuthorityApiError,
-    AuthorityRecord, AuthorityStatusResponse, Cid, Clock, ConsensusAckRequest,
-    ConsensusAckResponse, ConsensusKvListResponse, ConsensusKvPutRequest, Hlc, HorizonState,
-    JoinNodeRequest, JoinNodeResponse, NodeId, RelayBlockEnvelope, RelayPullResponse,
-    RelayPushRequest, RelayPushResponse, SnapshotMeta, validate_json_value,
+    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SNAPSHOT_KEY,
+    AUTHORITY_SYSTEM_PREFIX, AuthorityApiError, AuthorityRecord, AuthorityStatusResponse, Cid,
+    Clock, ConsensusAckRequest, ConsensusAckResponse, ConsensusKvListResponse,
+    ConsensusKvPutRequest, Hlc, HorizonState, JoinNodeRequest, JoinNodeResponse, NodeId,
+    RelayBlockEnvelope, RelayPullResponse, RelayPushRequest, RelayPushResponse, SnapshotMeta,
+    SnapshotResponse, SnapshotUploadRequest, validate_json_value,
 };
 use sha2::{Digest, Sha256};
 
@@ -37,6 +38,12 @@ struct StoredRelayBlock {
 struct ActiveNodeState {
     pushed_hlc: Hlc,
     pulled_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StoredSnapshot {
+    snapshot_sha256: [u8; 32],
+    bytes: Vec<u8>,
 }
 
 /// Transport-agnostic reference engine for the optional Loam **Authority**.
@@ -78,6 +85,7 @@ pub struct AuthorityService {
     max_batch_blocks: usize,
     horizon: HorizonState,
     latest_snapshot: Option<SnapshotMeta>,
+    snapshots_by_hlc: BTreeMap<Hlc, StoredSnapshot>,
     latest_relay_seq: u64,
     max_pruned_seq: u64,
     relay_by_seq: BTreeMap<u64, StoredRelayBlock>,
@@ -136,6 +144,7 @@ impl AuthorityService {
             max_batch_blocks: DEFAULT_MAX_RELAY_BATCH_BLOCKS,
             horizon,
             latest_snapshot: None,
+            snapshots_by_hlc: BTreeMap::new(),
             latest_relay_seq: 0,
             max_pruned_seq: 0,
             relay_by_seq: BTreeMap::new(),
@@ -347,13 +356,153 @@ impl AuthorityService {
                 payload: stored.payload.clone(),
             });
         }
-        let next_seq = blocks.last().and_then(|b| b.relay_seq).unwrap_or(after_seq);
+        let next_seq = if has_more {
+            blocks.last().and_then(|b| b.relay_seq).unwrap_or(after_seq)
+        } else {
+            self.latest_relay_seq.max(after_seq)
+        };
         Ok(RelayPullResponse {
             blocks,
             next_seq,
             latest_relay_seq: self.latest_relay_seq,
             max_pruned_seq: self.max_pruned_seq,
             has_more,
+        })
+    }
+
+    /// Stores an opaque replica-exported **SnapshotBlock** for `horizon_hlc`, updates
+    /// `_loam/snapshot`, clears `needs_snapshot_hlc`, and prunes relay blocks strictly
+    /// `WHERE hlc_ts <= horizon_hlc` while updating `max_pruned_seq`
+    /// (`PUT /v1/authority/relay/snapshots/{horizon_hlc}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthorityApiError`] (`invalid_request` if `horizon_hlc == Hlc::ZERO`, exceeds the
+    /// committed `horizon_hlc`, or `snapshot` is empty; or `snapshot_conflict` if a different
+    /// snapshot already exists at `horizon_hlc`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `SnapshotMeta` fails to serialize to JSON (infallible in practice).
+    pub fn upload_snapshot(
+        &mut self,
+        horizon_hlc: Hlc,
+        req: &SnapshotUploadRequest,
+    ) -> Result<SnapshotMeta, AuthorityApiError> {
+        if horizon_hlc == Hlc::ZERO {
+            return Err(AuthorityApiError::invalid_request(
+                "snapshot horizon_hlc must be > Hlc::ZERO",
+            ));
+        }
+        if horizon_hlc > self.horizon.horizon_hlc {
+            return Err(AuthorityApiError::invalid_request(format!(
+                "snapshot horizon_hlc {:?} exceeds committed Stability Horizon {:?}",
+                horizon_hlc, self.horizon.horizon_hlc
+            )));
+        }
+        if req.snapshot.is_empty() {
+            return Err(AuthorityApiError::invalid_request(
+                "snapshot payload cannot be empty",
+            ));
+        }
+
+        let snapshot_sha256: [u8; 32] = Sha256::digest(&req.snapshot).into();
+        let meta = SnapshotMeta {
+            horizon_hlc,
+            snapshot_sha256,
+        };
+
+        if let Some(existing) = self.snapshots_by_hlc.get(&horizon_hlc) {
+            if existing.snapshot_sha256 == snapshot_sha256 {
+                return Ok(meta);
+            }
+            return Err(AuthorityApiError::snapshot_conflict(
+                "snapshot already exists for this horizon_hlc with differing bytes",
+                self.latest_snapshot,
+            ));
+        }
+
+        self.snapshots_by_hlc.insert(
+            horizon_hlc,
+            StoredSnapshot {
+                snapshot_sha256,
+                bytes: req.snapshot.clone(),
+            },
+        );
+
+        if self
+            .latest_snapshot
+            .is_none_or(|prev| horizon_hlc > prev.horizon_hlc)
+        {
+            self.latest_snapshot = Some(meta);
+            self.kv_revision += 1;
+            let value = serde_json::to_string(&meta).expect("SnapshotMeta serializes");
+            self.kv_store.insert(
+                AUTHORITY_SNAPSHOT_KEY.to_string(),
+                AuthorityRecord {
+                    key: AUTHORITY_SNAPSHOT_KEY.to_string(),
+                    version: self.kv_revision,
+                    deleted: false,
+                    value: Some(value),
+                },
+            );
+
+            let pruned: Vec<(u64, Cid)> = self
+                .relay_by_seq
+                .iter()
+                .filter(|(_, stored)| stored.hlc_ts <= horizon_hlc)
+                .map(|(&seq, stored)| (seq, stored.cid))
+                .collect();
+            for (seq, cid) in pruned {
+                self.relay_by_seq.remove(&seq);
+                self.relay_by_cid.remove(&cid);
+                self.max_pruned_seq = self.max_pruned_seq.max(seq);
+            }
+        }
+
+        Ok(meta)
+    }
+
+    /// Fetches the latest stored **SnapshotBlock** (`GET /v1/authority/relay/snapshots/latest`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthorityApiError`] (`snapshot_not_found`) if no snapshot has been uploaded yet.
+    pub fn latest_snapshot(&self) -> Result<SnapshotResponse, AuthorityApiError> {
+        let Some(meta) = self.latest_snapshot else {
+            return Err(AuthorityApiError::snapshot_not_found(
+                "no SnapshotBlock has been uploaded to this Authority",
+            ));
+        };
+        let Some(stored) = self.snapshots_by_hlc.get(&meta.horizon_hlc) else {
+            return Err(AuthorityApiError::snapshot_not_found(
+                "latest SnapshotBlock payload is unavailable",
+            ));
+        };
+        Ok(SnapshotResponse {
+            horizon_hlc: meta.horizon_hlc,
+            snapshot_sha256: stored.snapshot_sha256,
+            snapshot: stored.bytes.clone(),
+        })
+    }
+
+    /// Fetches an immutable historical **SnapshotBlock** by `horizon_hlc`
+    /// (`GET /v1/authority/relay/snapshots/{horizon_hlc}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthorityApiError`] (`snapshot_not_found`) if no snapshot exists at
+    /// `horizon_hlc`.
+    pub fn snapshot_by_hlc(&self, horizon_hlc: Hlc) -> Result<SnapshotResponse, AuthorityApiError> {
+        let Some(stored) = self.snapshots_by_hlc.get(&horizon_hlc) else {
+            return Err(AuthorityApiError::snapshot_not_found(format!(
+                "no SnapshotBlock found for horizon_hlc {horizon_hlc:?}"
+            )));
+        };
+        Ok(SnapshotResponse {
+            horizon_hlc,
+            snapshot_sha256: stored.snapshot_sha256,
+            snapshot: stored.bytes.clone(),
         })
     }
 

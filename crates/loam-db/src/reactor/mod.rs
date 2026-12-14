@@ -225,6 +225,26 @@ impl ReactorShared {
         Ok(commit.commit_gen)
     }
 
+    pub(crate) fn seed_anchors(
+        &self,
+        anchors: impl IntoIterator<Item = Cid>,
+    ) -> Result<u64, LoamError> {
+        self.lock_state()?.seed_anchors(anchors);
+        self.bump_commit_gen()
+    }
+
+    pub(crate) fn reset_from_snapshot(
+        &self,
+        frontier: BTreeSet<Cid>,
+        anchors: impl IntoIterator<Item = Cid>,
+    ) -> Result<u64, LoamError> {
+        self.lock_state()?.reset_from_snapshot(anchors);
+        let mut commit = self.lock_commit_state()?;
+        commit.frontier = frontier;
+        commit.commit_gen = commit.commit_gen.wrapping_add(1);
+        Ok(commit.commit_gen)
+    }
+
     pub(crate) fn record_catalog_update(
         &self,
         catalog: CollectionCatalog,

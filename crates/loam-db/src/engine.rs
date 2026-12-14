@@ -28,8 +28,8 @@ use crate::schema::CollectionSchema;
 use crate::storage::{
     CollectionCatalog, DocMetaStore, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY,
     check_storage_format_version, init_internal_tables, insert_history_block, load_frontier,
-    load_max_history_hlc, load_registered_schemas, promote_extra_fields_on_upgrade, save_frontier,
-    update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
+    load_max_persisted_hlc, load_registered_schemas, promote_extra_fields_on_upgrade,
+    save_frontier, update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
 };
 use crate::sync::{IngestReport, LoamSync};
 use crate::tx::LoamTx;
@@ -231,7 +231,7 @@ pub struct LoamDb {
     pub(crate) catalog: CollectionCatalog,
     pub(crate) cache: ReplicaCache,
     zstd_compressor: zstd::bulk::Compressor<'static>,
-    mst: RollbackCache<Mst>,
+    pub(crate) mst: RollbackCache<Mst>,
     pub(crate) reactor: Arc<ReactorShared>,
     worker: Option<ReactorWorkerHandle>,
     query_only_depth: Cell<usize>,
@@ -241,7 +241,7 @@ pub(crate) struct ReplicaCache {
     pub(crate) doc_meta: RollbackCache<DocMetaStore>,
     pub(crate) frontier: BTreeSet<Cid>,
     pub(crate) hlc: Hlc,
-    seen_commit_gen: u64,
+    pub(crate) seen_commit_gen: u64,
 }
 
 impl ReplicaCache {
@@ -250,7 +250,7 @@ impl ReplicaCache {
         if current_gen != self.seen_commit_gen {
             self.doc_meta.replace(DocMetaStore::load(conn)?);
             self.frontier = load_frontier(conn)?;
-            self.hlc.observe(load_max_history_hlc(conn)?);
+            self.hlc.observe(load_max_persisted_hlc(conn)?);
             self.seen_commit_gen = current_gen;
         }
         Ok(())
@@ -328,7 +328,7 @@ impl LoamDb {
         let zstd_compressor = zstd::bulk::Compressor::new(OPS_ZSTD_LEVEL).map_err(|e| {
             LoamError::Internal(format!("failed to initialize zstd compressor: {e}"))
         })?;
-        let hlc = load_max_history_hlc(&conn)?;
+        let hlc = load_max_persisted_hlc(&conn)?;
         let frontier = load_frontier(&conn)?;
         let reactor = Arc::new(ReactorShared::new(
             ReactorState::load(&conn)?,
@@ -594,7 +594,7 @@ impl LoamDb {
     }
 
     pub(crate) fn current_hlc(&self) -> Result<Hlc, LoamError> {
-        Ok(self.cache.hlc.max(load_max_history_hlc(&self.conn)?))
+        Ok(self.cache.hlc.max(load_max_persisted_hlc(&self.conn)?))
     }
 
     fn seal_local_mutations(

@@ -480,7 +480,7 @@ pub fn encode_parents(parents: &[Cid]) -> Result<Vec<u8>, CoreError> {
     Ok(buf)
 }
 
-fn read_cid_vec(
+pub(crate) fn read_cid_vec(
     reader: &mut BinaryReader<'_>,
     count: usize,
     require_strict_order: bool,

@@ -14,6 +14,8 @@ pub mod map;
 pub mod model;
 /// Deterministic base-16 **MST** data structure, node codec, and 512-node LRU cache.
 pub mod mst;
+/// Canonical replica-exported [`SnapshotBlock`] baseline format, validation, and binary codec.
+pub mod snapshot;
 /// Sans-I/O RBSR synchronization protocol messages and canonical binary codecs.
 pub mod sync;
 
@@ -37,6 +39,10 @@ pub use model::{Cid, CollectionName, DocOp, EventBlock, FieldType, Fields, Id, V
 pub use mst::{
     EMPTY_ROOT_HASH, Mst, MstFlushDelta, MstKey, MstMeta, MstNode, MstNodeId, MstNodeRef,
     MstRangeEntry, MstStore,
+};
+pub use snapshot::{
+    SNAPSHOT_WIRE_VERSION, SnapshotBlock, SnapshotCollection, SnapshotDocument, SnapshotField,
+    SnapshotMapEntry, SnapshotStamp, decode_snapshot_block, encode_snapshot_block,
 };
 pub use sync::{
     DEFAULT_SYNC_CHUNK_BLOCKS, KeyInterval, RBSR_TRUNCATION_THRESHOLD, ReconcileItem,

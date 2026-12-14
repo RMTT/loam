@@ -417,7 +417,7 @@ cid == SHA-256(
 )
 ```
 
-### 4.2. `SnapshotBlock` wire format (version `0x01`, draft layout)
+### 4.2. `SnapshotBlock` wire format (version `0x01`)
 
 Replicas export **SnapshotBlock**s at an agreed `horizon_hlc` and upload them opaquely to `PUT /v1/authority/relay/snapshots/{horizon_hlc}`. The **Authority** records `snapshot_sha256 = SHA-256(snapshot_bytes)` in `_loam/snapshot`; cold-starting and fast-forwarding replicas verify `SHA-256(snapshot_bytes) == expected_snapshot_sha256`.
 
@@ -425,12 +425,57 @@ Replicas export **SnapshotBlock**s at an agreed `horizon_hlc` and upload them op
 snapshot_frame :=
   version           : u8  = 0x01
   horizon_hlc       : [u8; 10]     // > Hlc::ZERO
-  frontier          : ...          // snapshot frontier Cids
-  boundary_anchors  : ...          // Compacted Boundary Anchor Cids
-  collections_state : ...          // compacted live Collection rows & winning column stamps
-```
+  frontier          : {
+    count           : u32 (BE)
+    cids            : [u8; 32][count]        // strictly ascending, deduplicated
+  }
+  boundary_anchors  : {
+    count           : u32 (BE)
+    cids            : [u8; 32][count]        // strictly ascending, deduplicated
+  }
+  collections_count : u32 (BE)
+  collections       : snapshot_collection[collections_count]  // sorted strictly ascending by name
 
-The exact binary encoding of `frontier`, `boundary_anchors`, and `collections_state` is finalized alongside `SnapshotBlock` compaction.
+snapshot_collection :=
+  name_len          : u32 (BE)
+  name              : UTF-8 bytes[name_len]
+  doc_count         : u32 (BE)
+  documents         : snapshot_doc[doc_count]                 // sorted strictly ascending by doc_id
+
+snapshot_doc :=
+  doc_id_len        : u32 (BE)
+  doc_id            : UTF-8 bytes[doc_id_len]
+  field_count       : u32 (BE)
+  fields            : snapshot_field[field_count]             // sorted strictly ascending by field name
+  map_count         : u32 (BE)
+  map_fields        : snapshot_map_field[map_count]         // sorted strictly ascending by field name
+  has_tombstone     : u8 (0 | 1)
+  tombstone         : snapshot_stamp?                       // present iff has_tombstone == 1
+
+snapshot_field :=
+  name_len          : u32 (BE)
+  name              : UTF-8 bytes[name_len]
+  stamp             : snapshot_stamp
+  value             : canonical Value encoding
+
+snapshot_map_field :=
+  name_len          : u32 (BE)
+  name              : UTF-8 bytes[name_len]
+  entry             : snapshot_map_entry
+
+snapshot_map_entry :=
+  mask              : u8           // bit0=scalar, bit1=tombstone, bit2=map_stamp, bit3=entries
+  scalar            : (snapshot_stamp || Value)?
+  tombstone         : snapshot_stamp?
+  map_stamp         : snapshot_stamp?
+  entry_count       : u32 (BE)?    // present iff bit3 set
+  entries           : (MapKey || snapshot_map_entry)[entry_count]
+
+snapshot_stamp :=
+  hlc_ts            : [u8; 10]
+  node_id           : [u8; 32]
+  is_stable         : u8 (0 | 1)
+```
 
 ## 5. Client-authority flows
 
@@ -447,8 +492,8 @@ The exact binary encoding of `frontier`, `boundary_anchors`, and `collections_st
 | `GET /v1/authority/status` (`200`) | `AuthorityStatusResponse` | `AuthorityService::status(&self)` |
 | `POST /v1/authority/relay/blocks` | `RelayPushRequest` / `RelayPushResponse` | `AuthorityService::push_blocks(&mut self, &RelayPushRequest)` |
 | `GET /v1/authority/relay/blocks` (`200`) | `RelayPullResponse` | `AuthorityService::pull_blocks(&self, after_seq, limit)` |
-| `PUT /v1/authority/relay/snapshots/{horizon_hlc}` | `SnapshotUploadRequest` / `SnapshotMeta` | `AuthorityService::upload_snapshot(&mut self, horizon_hlc, &SnapshotUploadRequest)` *(Task 12)* |
-| `GET /v1/authority/relay/snapshots/...` | `SnapshotResponse` | `AuthorityService::latest_snapshot()` / `snapshot_by_hlc(horizon_hlc)` *(Task 12)* |
+| `PUT /v1/authority/relay/snapshots/{horizon_hlc}` | `SnapshotUploadRequest` / `SnapshotMeta` | `AuthorityService::upload_snapshot(&mut self, horizon_hlc, &SnapshotUploadRequest)` |
+| `GET /v1/authority/relay/snapshots/...` | `SnapshotResponse` | `AuthorityService::latest_snapshot()` / `snapshot_by_hlc(horizon_hlc)` |
 | `PUT /v1/authority/consensus/nodes/{node_id}` | `JoinNodeRequest` / `JoinNodeResponse` | `AuthorityService::join_node(&mut self, node_id, &JoinNodeRequest)` |
 | `DELETE /v1/authority/consensus/nodes/{node_id}` | `HorizonState` | `AuthorityService::remove_node(&mut self, node_id)` |
 | `POST /v1/authority/consensus/ack` | `ConsensusAckRequest` / `ConsensusAckResponse` | `AuthorityService::ack(&mut self, &ConsensusAckRequest)` |

@@ -6,6 +6,10 @@ use rusqlite::Connection;
 
 use super::ReactorStatus;
 use crate::error::LoamError;
+use crate::storage::{
+    META_COMPACTED_ANCHORS, META_COMPACTED_FRONTIER, load_compacted_cids,
+    load_latest_snapshot_anchors,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct PendingEntry {
@@ -21,6 +25,7 @@ struct PendingEntry {
 #[derive(Debug, Default)]
 pub(crate) struct ReactorState {
     materialized: HashSet<Cid>,
+    anchored: HashSet<Cid>,
     known_hlcs: HashMap<Cid, Hlc>,
     pending_pool: HashMap<Cid, PendingEntry>,
     reverse_listeners: HashMap<Cid, Vec<Cid>>,
@@ -30,9 +35,18 @@ pub(crate) struct ReactorState {
 
 impl ReactorState {
     /// Rehydrates `MaterializedSet`, `PendingPool`, `ReverseListeners`, and `ReadyQueue` from
-    /// `_loam_history_log`.
+    /// persisted snapshot/compaction anchors and `_loam_history_log`.
     pub(crate) fn load(conn: &Connection) -> Result<Self, LoamError> {
         let mut state = Self::default();
+
+        for cid in load_compacted_cids(conn, META_COMPACTED_FRONTIER)?
+            .into_iter()
+            .chain(load_compacted_cids(conn, META_COMPACTED_ANCHORS)?)
+            .chain(load_latest_snapshot_anchors(conn)?)
+        {
+            state.anchored.insert(cid);
+            state.materialized.insert(cid);
+        }
 
         {
             let mut stmt =
@@ -122,7 +136,10 @@ impl ReactorState {
 
         for block in blocks {
             block.verify()?;
-            if self.known_hlcs.contains_key(&block.cid) || batch_hlcs.contains_key(&block.cid) {
+            if self.known_hlcs.contains_key(&block.cid)
+                || self.anchored.contains(&block.cid)
+                || batch_hlcs.contains_key(&block.cid)
+            {
                 duplicates += 1;
                 continue;
             }
@@ -194,6 +211,26 @@ impl ReactorState {
     pub(crate) fn register_local_materialized(&mut self, cid: Cid, hlc_ts: Hlc) {
         self.known_hlcs.insert(cid, hlc_ts);
         self.mark_materialized(cid);
+    }
+
+    /// Seeds **Compacted Boundary Anchor**s and snapshot frontier [`Cid`]s into
+    /// `MaterializedSet` and unblocks any waiting dependents in `PendingPool`.
+    pub(crate) fn seed_anchors(&mut self, anchors: impl IntoIterator<Item = Cid>) {
+        for cid in anchors {
+            self.anchored.insert(cid);
+            self.mark_materialized(cid);
+        }
+    }
+
+    /// Resets reactor DAG state from a verified **SnapshotBlock**'s frontier and boundary anchors.
+    pub(crate) fn reset_from_snapshot(&mut self, anchors: impl IntoIterator<Item = Cid>) {
+        self.materialized.clear();
+        self.anchored.clear();
+        self.known_hlcs.clear();
+        self.pending_pool.clear();
+        self.reverse_listeners.clear();
+        self.ready_queue.clear();
+        self.seed_anchors(anchors);
     }
 
     /// Plans up to `max_blocks` causally ready [`Cid`]s in ascending `(hlc_ts, cid)` topological

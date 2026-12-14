@@ -1,3 +1,5 @@
+mod snapshot;
+
 use std::sync::Arc;
 
 use loam_core::{
@@ -19,6 +21,8 @@ use crate::storage::{
     load_meta_bytes, update_inline_meta_row, upsert_meta_bytes, with_immediate_tx,
 };
 use crate::sync::IngestReport;
+
+pub use snapshot::CompactionReport;
 
 const META_AUTHORITY_ID: &str = "authority_id";
 const META_LAST_PULLED_SEQ: &str = "authority_last_pulled_seq";
@@ -168,7 +172,7 @@ impl<'a> LoamAuthorityReader<'a> {
 
 /// Write-capable handle returned by [`LoamDb::authority`] for **Authority** discovery pinning,
 /// blind-relay push/pull, two-stage **Stability Horizon** progression, `_loam_authority` consensus
-/// KV synchronization, and clean departure (`leave`).
+/// KV synchronization, horizon compaction, snapshots, and clean departure (`leave`).
 ///
 /// # Examples
 ///
@@ -181,7 +185,7 @@ impl<'a> LoamAuthorityReader<'a> {
 /// assert_eq!(db.authority().authority_id().unwrap().as_deref(), Some("auth-1"));
 /// ```
 pub struct LoamAuthority<'a> {
-    db: &'a mut LoamDb,
+    pub(super) db: &'a mut LoamDb,
 }
 
 impl<'a> LoamAuthority<'a> {
@@ -532,7 +536,7 @@ impl<'a> LoamAuthority<'a> {
         Ok(())
     }
 
-    fn with_authority_write_tx<T>(
+    pub(super) fn with_authority_write_tx<T>(
         &mut self,
         f: impl FnOnce(&mut LoamDb) -> Result<T, LoamError>,
     ) -> Result<T, LoamError> {
@@ -630,7 +634,9 @@ fn pin_authority_id_in_tx(conn: &Connection, authority_id: &str) -> Result<(), L
     upsert_meta_bytes(conn, META_AUTHORITY_ID, authority_id.as_bytes())
 }
 
-fn read_horizon_row(conn: &Connection) -> Result<(Option<u64>, Option<HorizonState>), LoamError> {
+pub(super) fn read_horizon_row(
+    conn: &Connection,
+) -> Result<(Option<u64>, Option<HorizonState>), LoamError> {
     let reader = LoamAuthorityReader::new(conn);
     let Some(rec) = reader.consensus_get(AUTHORITY_HORIZON_KEY)? else {
         return Ok((None, None));
