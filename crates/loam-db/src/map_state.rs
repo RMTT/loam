@@ -220,6 +220,29 @@ impl MapStampNode {
             is_stable: self.all_stable(),
         })
     }
+
+    /// Marks every stamp in this subtree with `hlc_ts <= horizon` as **Causally Stable**,
+    /// returning `true` if any stamp transitioned from `false` to `true`.
+    pub fn mark_stable_up_to(&mut self, horizon: Hlc) -> bool {
+        let mut changed = false;
+        for slot in [
+            &mut self.scalar_stamp,
+            &mut self.tombstone,
+            &mut self.map_stamp,
+        ] {
+            if let Some(fs) = slot
+                && !fs.is_stable
+                && fs.stamp.hlc_ts <= horizon
+            {
+                fs.is_stable = true;
+                changed = true;
+            }
+        }
+        for child in self.entries.values_mut() {
+            changed |= child.mark_stable_up_to(horizon);
+        }
+        changed
+    }
 }
 
 /// Recursive per-key LWW CRDT state for a [`LoamMap`] field or nested child map.
@@ -447,6 +470,39 @@ impl MapEntryState {
             n.stamp.is_none_or(|s| s.is_stable) && n.entries.values().all(Self::all_stable)
         });
         own_ok && nested_ok
+    }
+
+    /// Marks every winning stamp and tombstone in this subtree with `hlc_ts <= horizon` as
+    /// **Causally Stable**, returning `true` if any stamp transitioned from `false` to `true`.
+    pub fn mark_stable_up_to(&mut self, horizon: Hlc) -> bool {
+        let mut changed = false;
+        if let Some(scalar) = &mut self.scalar
+            && !scalar.is_stable
+            && scalar.stamp.hlc_ts <= horizon
+        {
+            scalar.is_stable = true;
+            changed = true;
+        }
+        if let Some(tomb) = &mut self.tombstone
+            && !tomb.is_stable
+            && tomb.stamp.hlc_ts <= horizon
+        {
+            tomb.is_stable = true;
+            changed = true;
+        }
+        if let Some(nested) = &mut self.nested {
+            if let Some(ms) = &mut nested.stamp
+                && !ms.is_stable
+                && ms.stamp.hlc_ts <= horizon
+            {
+                ms.is_stable = true;
+                changed = true;
+            }
+            for child in nested.entries.values_mut() {
+                changed |= child.mark_stable_up_to(horizon);
+            }
+        }
+        changed
     }
 
     /// Extracts the value-free [`MapStampNode`] mirror of this entry for live `_loam_deltas`.

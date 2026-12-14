@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use loam_core::{MstKey, MstRangeEntry};
 use rusqlite::Connection;
 
+use crate::authority::LoamAuthorityReader;
 use crate::error::LoamError;
 use crate::mst_store::{read_mst_range_snapshot, read_sync_root_hash};
 use crate::ops::{Reader, impl_inherent_read, sealed};
@@ -113,6 +114,25 @@ impl LoamReader {
         upper: Option<MstKey>,
     ) -> Result<Vec<MstRangeEntry>, LoamError> {
         read_mst_range_snapshot(&self.conn, lower, upper)
+    }
+
+    /// Returns a read-only [`LoamAuthorityReader`] handle for inspecting pinned Authority identity,
+    /// **Stability Horizon**, snapshot metadata, and `_loam_authority` consensus KV records
+    /// against this reader's SQLite WAL snapshot.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use loam_core::NodeId;
+    /// use loam_db::LoamDb;
+    ///
+    /// let db = LoamDb::open("/tmp/loam-reader-auth.sqlite", NodeId([1u8; 32])).unwrap();
+    /// let reader = db.open_reader().unwrap();
+    /// assert!(reader.authority().authority_id().unwrap().is_none());
+    /// ```
+    #[must_use]
+    pub const fn authority(&self) -> LoamAuthorityReader<'_> {
+        LoamAuthorityReader::new(&self.conn)
     }
 }
 

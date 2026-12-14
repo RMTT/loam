@@ -310,12 +310,13 @@ fn rebuild_mst_and_startup_self_healing_recover_from_drift() {
     assert_eq!(keys.len(), 33);
     assert_eq!(db.sync_root_hash().unwrap(), expected_root_hash(&keys));
 
-    // 3. Clearing history and calling rebuild_mst() restores EMPTY_ROOT_HASH and 0 _mst_nodes.
-    db.tx(|tx| {
-        tx.sql_exec("DELETE FROM _loam_history_log", [])?;
-        Ok(())
-    })
-    .unwrap();
+    // 3. Clearing history via raw SQLite and calling rebuild_mst() restores EMPTY_ROOT_HASH and 0 _mst_nodes.
+    drop(db);
+    {
+        let raw = Connection::open(&path).expect("raw 3");
+        raw.execute("DELETE FROM _loam_history_log", []).unwrap();
+    }
+    let mut db = LoamDb::open(&path, NodeId([4u8; 32])).expect("reopen 3");
     assert_eq!(db.rebuild_mst().unwrap(), EMPTY_ROOT_HASH);
     assert!(db.mst_range(None, None).unwrap().is_empty());
 }

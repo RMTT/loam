@@ -1,5 +1,7 @@
 //! Core causal types, **Document** mutation payloads, and binary codecs for Loam.
 
+/// Optional **Authority** wire records, strict hex/base64 adapters, and REST API v1 JSON DTOs.
+pub mod authority;
 /// Hybrid Logical Clock, replica identity, and controllable clock traits.
 pub mod clock;
 /// Deterministic binary encoders and decoders for blocks and field values.
@@ -15,6 +17,15 @@ pub mod mst;
 /// Sans-I/O RBSR synchronization protocol messages and canonical binary codecs.
 pub mod sync;
 
+pub use authority::{
+    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SNAPSHOT_KEY,
+    AUTHORITY_SYSTEM_PREFIX, AuthorityApiError, AuthorityErrorBody, AuthorityRecord,
+    AuthorityStatusResponse, ConsensusAckRequest, ConsensusAckResponse, ConsensusKvListResponse,
+    ConsensusKvPutRequest, HorizonState, JoinNodeRequest, JoinNodeResponse, RelayBlockEnvelope,
+    RelayPullResponse, RelayPushRequest, RelayPushResponse, SnapshotMeta, SnapshotResponse,
+    SnapshotUploadRequest, decode_cid_hex, decode_hlc_hex, decode_node_id_hex, decode_sha256_hex,
+    encode_cid_hex, encode_hlc_hex, encode_node_id_hex, encode_sha256_hex, validate_json_value,
+};
 pub use clock::{Clock, Hlc, LwwStamp, ManualClock, NodeId, SystemClock};
 pub use codec::{
     decode_event_block, decode_event_blocks, decode_frontier, encode_event_block,

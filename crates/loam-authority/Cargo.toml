@@ -1,0 +1,11 @@
+[package]
+name = "loam-authority"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional transport-agnostic Authority blind relay and Stability Horizon consensus engine for Loam"
+
+[dependencies]
+loam-core = { path = "../loam-core" }
+serde_json.workspace = true
+sha2.workspace = true

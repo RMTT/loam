@@ -43,21 +43,27 @@
 //! assert_eq!(db.sync().export_since(&[]).unwrap().len(), 2, "local-only collection emits no EventBlock");
 //! ```
 
+pub use loam_authority::AuthorityService;
 pub use loam_core::{
-    Cid, Clock, CollectionName, CoreError, DEFAULT_SYNC_CHUNK_BLOCKS, DocOp, EMPTY_ROOT_HASH,
-    EventBlock, FieldType, Fields, Hlc, Id, KeyInterval, LoamMap, LwwStamp, ManualClock, MapDelta,
-    MapKey, MapOp, MstKey, MstRangeEntry, NodeId, RBSR_TRUNCATION_THRESHOLD, ReconcileItem,
-    SubtreeSummary, SyncMessage, SystemClock, Value, decode_event_block, decode_event_blocks,
-    decode_frontier, decode_sync_message, encode_event_block, encode_event_blocks, encode_frontier,
-    encode_sync_message,
+    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SNAPSHOT_KEY,
+    AUTHORITY_SYSTEM_PREFIX, AuthorityApiError, AuthorityErrorBody, AuthorityRecord,
+    AuthorityStatusResponse, Cid, Clock, CollectionName, ConsensusAckRequest, ConsensusAckResponse,
+    ConsensusKvListResponse, ConsensusKvPutRequest, CoreError, DEFAULT_SYNC_CHUNK_BLOCKS, DocOp,
+    EMPTY_ROOT_HASH, EventBlock, FieldType, Fields, Hlc, HorizonState, Id, JoinNodeRequest,
+    JoinNodeResponse, KeyInterval, LoamMap, LwwStamp, ManualClock, MapDelta, MapKey, MapOp, MstKey,
+    MstRangeEntry, NodeId, RBSR_TRUNCATION_THRESHOLD, ReconcileItem, RelayBlockEnvelope,
+    RelayPullResponse, RelayPushRequest, RelayPushResponse, SnapshotMeta, SnapshotResponse,
+    SnapshotUploadRequest, SubtreeSummary, SyncMessage, SystemClock, Value, decode_event_block,
+    decode_event_blocks, decode_frontier, decode_sync_message, encode_event_block,
+    encode_event_blocks, encode_frontier, encode_sync_message,
 };
 pub use loam_db::{
     CollectionSchema, DEFAULT_REACTOR_BATCH_BLOCKS, DEFAULT_REACTOR_BATCH_WAIT,
     DEFAULT_WAL_AUTOCHECKPOINT, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget, Document, FieldDef,
-    IndexDef, IngestReport, LoamConfig, LoamDb, LoamError, LoamReader, LoamSync, LoamTx, Query,
-    QueryParams, ReactorIngestReport, ReactorStatus, ReactorWorkerConfig, Reader, SyncConfig,
-    SyncSession, SyncStats, WalCheckpointMode, WalCheckpointStatus, WalSynchronous, Writer,
-    generate_uuid_v7,
+    IndexDef, IngestReport, LoamAuthority, LoamAuthorityReader, LoamConfig, LoamDb, LoamError,
+    LoamReader, LoamSync, LoamTx, Query, QueryParams, ReactorIngestReport, ReactorStatus,
+    ReactorWorkerConfig, Reader, SyncConfig, SyncSession, SyncStats, WalCheckpointMode,
+    WalCheckpointStatus, WalSynchronous, Writer, generate_uuid_v7,
 };
 pub use loam_macros::collection;
 pub use rusqlite::{self, named_params, params};

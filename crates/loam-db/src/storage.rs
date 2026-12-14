@@ -333,7 +333,7 @@ impl<T> RollbackCache<T> {
 #[derive(Debug, Default)]
 pub(crate) struct DocMetaStore {
     peers: PeerCache,
-    has_dormant: bool,
+    pub(crate) has_dormant: bool,
 }
 
 impl DocMetaStore {
@@ -601,7 +601,14 @@ pub(crate) fn init_internal_tables(conn: &Connection) -> Result<(), LoamError> {
             CREATE TABLE IF NOT EXISTS _loam_meta (
                 key TEXT PRIMARY KEY NOT NULL,
                 value BLOB NOT NULL
-            ) STRICT;",
+            ) STRICT;
+
+            CREATE TABLE IF NOT EXISTS _loam_authority (
+                key TEXT PRIMARY KEY NOT NULL,
+                version INTEGER NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                value TEXT
+            ) STRICT, WITHOUT ROWID;",
         )?;
         conn.execute(
             "INSERT OR IGNORE INTO _loam_meta (key, value) VALUES ('storage_format_version', ?1)",
@@ -1042,6 +1049,30 @@ pub(crate) fn load_history_blocks(conn: &Connection) -> Result<Vec<EventBlock>, 
     Ok(blocks)
 }
 
+pub(crate) fn load_history_blocks_after_hlc(
+    conn: &Connection,
+    horizon_hlc: Hlc,
+) -> Result<Vec<EventBlock>, LoamError> {
+    let mut stmt = conn.prepare(
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+         FROM _loam_history_log h
+         JOIN _loam_peers p ON p.peer_id = h.peer_id
+         WHERE h.hlc_ts > ?1
+         ORDER BY h.hlc_ts ASC, h.cid ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![horizon_hlc.to_bytes().as_slice()],
+        StoredHistoryRow::from_row,
+    )?;
+
+    let mut blocks = Vec::new();
+    for item in rows {
+        let (block, _) = decode_history_row(item?)?;
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
 pub(crate) fn load_history_blocks_since(
     conn: &Connection,
     remote_frontier: &[Cid],
@@ -1177,11 +1208,32 @@ pub(crate) fn load_frontier(conn: &Connection) -> Result<BTreeSet<Cid>, LoamErro
 pub(crate) fn save_frontier(conn: &Connection, frontier: &BTreeSet<Cid>) -> Result<(), LoamError> {
     let vec: Vec<Cid> = frontier.iter().copied().collect();
     let blob = encode_parents(&vec)?;
+    upsert_meta_bytes(conn, "materialized_frontier", &blob)
+}
+
+pub(crate) fn load_meta_bytes(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>, LoamError> {
+    let mut stmt = conn.prepare_cached("SELECT value FROM _loam_meta WHERE key = ?1")?;
+    Ok(stmt.query_row(params![key], |r| r.get(0)).optional()?)
+}
+
+pub(crate) fn upsert_meta_bytes(
+    conn: &Connection,
+    key: &str,
+    value: &[u8],
+) -> Result<(), LoamError> {
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO _loam_meta (key, value) VALUES ('materialized_frontier', ?1)
+        "INSERT INTO _loam_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     )?;
-    stmt.execute(params![blob])?;
+    stmt.execute(params![key, value])?;
+    Ok(())
+}
+
+pub(crate) fn delete_meta_keys(conn: &Connection, keys: &[&str]) -> Result<(), LoamError> {
+    let mut stmt = conn.prepare_cached("DELETE FROM _loam_meta WHERE key = ?1")?;
+    for key in keys {
+        stmt.execute(params![key])?;
+    }
     Ok(())
 }
 

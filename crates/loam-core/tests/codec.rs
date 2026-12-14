@@ -1,10 +1,15 @@
 use std::collections::BTreeMap;
 
 use loam_core::{
-    Cid, CoreError, DocOp, EventBlock, Hlc, Id, KeyInterval, LoamMap, MapDelta, MapKey, MapOp,
-    MstKey, NodeId, ReconcileItem, SubtreeSummary, SyncMessage, Value, decode_event_block,
-    decode_event_blocks, decode_frontier, decode_sync_message, encode_event_block,
-    encode_event_blocks, encode_frontier, encode_sync_message,
+    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AuthorityApiError, AuthorityRecord,
+    AuthorityStatusResponse, Cid, ConsensusAckRequest, ConsensusAckResponse,
+    ConsensusKvListResponse, ConsensusKvPutRequest, CoreError, DocOp, EventBlock, Hlc,
+    HorizonState, Id, JoinNodeRequest, JoinNodeResponse, KeyInterval, LoamMap, MapDelta, MapKey,
+    MapOp, MstKey, NodeId, ReconcileItem, RelayBlockEnvelope, RelayPullResponse, RelayPushRequest,
+    RelayPushResponse, SnapshotMeta, SnapshotResponse, SnapshotUploadRequest, SubtreeSummary,
+    SyncMessage, Value, decode_event_block, decode_event_blocks, decode_frontier,
+    decode_sync_message, encode_event_block, encode_event_blocks, encode_frontier,
+    encode_sync_message,
 };
 
 #[test]
@@ -315,4 +320,258 @@ fn sync_message_wire_round_trip_and_validation() {
         encode_sync_message(&bad_interval),
         Err(CoreError::InvalidEncoding(_))
     ));
+}
+
+#[test]
+fn authority_rest_dtos_golden_json_and_round_trip() {
+    let cid = Cid([
+        0x2c, 0x8a, 0x91, 0xe4, 0xf0, 0xb7, 0x3d, 0x62, 0xa5, 0x14, 0xc8, 0x90, 0xe7, 0xf1, 0xb3,
+        0x2d, 0x48, 0xa6, 0xc9, 0x05, 0xe1, 0x72, 0xf4, 0xb8, 0xd3, 0x06, 0xa9, 0xe2, 0xc5, 0x17,
+        0x4f, 0x80,
+    ]);
+    let node_id = NodeId([0x11; 32]);
+    let sha = [0x9f; 32];
+    let hlc = Hlc::new(0x0000_019b_1847_f680, 0);
+    let hlc_next = Hlc::new(0x0000_019b_1848_0000, 3);
+    let expected_hlc_hex = "0000019b1847f6800000";
+    let expected_hlc_next_hex = "0000019b184800000003";
+    let expected_cid_hex = "2c8a91e4f0b73d62a514c890e7f1b32d48a6c905e172f4b8d306a9e2c5174f80";
+    let expected_node_hex = "11".repeat(32);
+    let expected_sha_hex = "9f".repeat(32);
+
+    let horizon = HorizonState {
+        horizon_hlc: hlc,
+        sealed_hlc: hlc_next,
+        sealed_seq: 42,
+    };
+    let snap_meta = SnapshotMeta {
+        horizon_hlc: hlc,
+        snapshot_sha256: sha,
+    };
+
+    // 1. AuthorityStatusResponse golden-vector check.
+    let status = AuthorityStatusResponse {
+        protocol_version: AUTHORITY_PROTOCOL_VERSION,
+        authority_id: "auth-prod-1".to_string(),
+        horizon,
+        latest_snapshot: Some(snap_meta),
+        latest_relay_seq: 45,
+        max_pruned_seq: 40,
+        kv_revision: 12,
+        max_clock_skew_ms: Some(30_000),
+    };
+    let status_json = serde_json::to_string(&status).expect("serialize status");
+    assert_eq!(
+        status_json,
+        format!(
+            r#"{{"protocol_version":1,"authority_id":"auth-prod-1","horizon":{{"horizon_hlc":"{expected_hlc_hex}","sealed_hlc":"{expected_hlc_next_hex}","sealed_seq":42}},"latest_snapshot":{{"horizon_hlc":"{expected_hlc_hex}","snapshot_sha256":"{expected_sha_hex}"}},"latest_relay_seq":45,"max_pruned_seq":40,"kv_revision":12,"max_clock_skew_ms":30000}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<AuthorityStatusResponse>(&status_json).expect("round-trip status"),
+        status
+    );
+
+    // 2. RelayBlockEnvelope, RelayPushRequest/Response, RelayPullResponse.
+    let block = EventBlock::new(
+        Vec::new(),
+        BTreeMap::from([(
+            Id::raw("notes", "n1"),
+            DocOp::Upsert(BTreeMap::from([(
+                "body".to_string(),
+                Value::Text("hello".to_string()),
+            )])),
+        )]),
+        hlc_next,
+        node_id,
+    )
+    .expect("block");
+    let env_push = RelayBlockEnvelope::from_event_block(&block).expect("envelope");
+    assert_eq!(env_push.decode_event_block().expect("decode"), block);
+    let push_req = RelayPushRequest {
+        node_id,
+        blocks: vec![env_push.clone()],
+    };
+    let push_req_json = serde_json::to_string(&push_req).expect("serialize push req");
+    assert!(!push_req_json.contains("relay_seq"));
+    assert!(push_req_json.contains(&expected_node_hex));
+    assert!(push_req_json.contains(expected_hlc_next_hex));
+    assert_eq!(
+        serde_json::from_str::<RelayPushRequest>(&push_req_json).expect("round-trip push req"),
+        push_req
+    );
+
+    let push_resp = RelayPushResponse {
+        accepted_count: 1,
+        duplicate_count: 0,
+        latest_relay_seq: 46,
+        horizon_hlc: hlc,
+    };
+    let push_resp_json = serde_json::to_string(&push_resp).expect("serialize push resp");
+    assert_eq!(
+        push_resp_json,
+        format!(
+            r#"{{"accepted_count":1,"duplicate_count":0,"latest_relay_seq":46,"horizon_hlc":"{expected_hlc_hex}"}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<RelayPushResponse>(&push_resp_json).expect("round-trip push resp"),
+        push_resp
+    );
+
+    let env_pull = RelayBlockEnvelope {
+        relay_seq: Some(46),
+        cid,
+        hlc_ts: hlc_next,
+        payload: vec![1, 0, 0, 0, 1], // "AQAAAAE="
+    };
+    let pull_resp = RelayPullResponse {
+        blocks: vec![env_pull],
+        next_seq: 46,
+        latest_relay_seq: 46,
+        max_pruned_seq: 40,
+        has_more: false,
+    };
+    let pull_json = serde_json::to_string(&pull_resp).expect("serialize pull");
+    assert_eq!(
+        pull_json,
+        format!(
+            r#"{{"blocks":[{{"relay_seq":46,"cid":"{expected_cid_hex}","hlc_ts":"{expected_hlc_next_hex}","payload":"AQAAAAE="}}],"next_seq":46,"latest_relay_seq":46,"max_pruned_seq":40,"has_more":false}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<RelayPullResponse>(&pull_json).expect("round-trip pull"),
+        pull_resp
+    );
+
+    // 3. SnapshotUploadRequest & SnapshotResponse.
+    let snap_up = SnapshotUploadRequest {
+        snapshot: vec![1, 0, 0, 0, 1],
+    };
+    let snap_up_json = serde_json::to_string(&snap_up).expect("serialize snap upload");
+    assert_eq!(snap_up_json, r#"{"snapshot":"AQAAAAE="}"#);
+    assert_eq!(
+        serde_json::from_str::<SnapshotUploadRequest>(&snap_up_json).expect("round-trip snap up"),
+        snap_up
+    );
+
+    let snap_resp = SnapshotResponse {
+        horizon_hlc: hlc,
+        snapshot_sha256: sha,
+        snapshot: vec![1, 0, 0, 0, 1],
+    };
+    let snap_resp_json = serde_json::to_string(&snap_resp).expect("serialize snap resp");
+    assert_eq!(
+        snap_resp_json,
+        format!(
+            r#"{{"horizon_hlc":"{expected_hlc_hex}","snapshot_sha256":"{expected_sha_hex}","snapshot":"AQAAAAE="}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<SnapshotResponse>(&snap_resp_json).expect("round-trip snap resp"),
+        snap_resp
+    );
+
+    // 4. JoinNodeRequest/Response & ConsensusAckRequest/Response.
+    let join_req = JoinNodeRequest {
+        protocol_version: AUTHORITY_PROTOCOL_VERSION,
+        horizon_hlc: hlc,
+        snapshot_sha256: Some(sha),
+        pushed_hlc: hlc_next,
+        pulled_seq: 45,
+    };
+    let join_req_json = serde_json::to_string(&join_req).expect("serialize join req");
+    assert_eq!(
+        serde_json::from_str::<JoinNodeRequest>(&join_req_json).expect("round-trip join req"),
+        join_req
+    );
+
+    let join_resp = JoinNodeResponse {
+        authority_id: "auth-prod-1".to_string(),
+        node_id,
+        horizon,
+        latest_snapshot: Some(snap_meta),
+        kv_revision: 12,
+        latest_relay_seq: 46,
+        max_pruned_seq: 40,
+    };
+    let join_resp_json = serde_json::to_string(&join_resp).expect("serialize join resp");
+    assert_eq!(
+        serde_json::from_str::<JoinNodeResponse>(&join_resp_json).expect("round-trip join resp"),
+        join_resp
+    );
+
+    let ack_req = ConsensusAckRequest {
+        node_id,
+        pushed_hlc: hlc_next,
+        pulled_seq: 46,
+    };
+    let ack_req_json = serde_json::to_string(&ack_req).expect("serialize ack req");
+    assert_eq!(
+        serde_json::from_str::<ConsensusAckRequest>(&ack_req_json).expect("round-trip ack req"),
+        ack_req
+    );
+
+    let ack_resp = ConsensusAckResponse {
+        horizon,
+        kv_revision: 13,
+        needs_snapshot_hlc: Some(hlc),
+    };
+    let ack_resp_json = serde_json::to_string(&ack_resp).expect("serialize ack resp");
+    assert!(ack_resp_json.contains(expected_hlc_hex));
+    assert_eq!(
+        serde_json::from_str::<ConsensusAckResponse>(&ack_resp_json).expect("round-trip ack resp"),
+        ack_resp
+    );
+
+    let ack_resp_no_snap = ConsensusAckResponse {
+        horizon,
+        kv_revision: 13,
+        needs_snapshot_hlc: None,
+    };
+    let ack_resp_no_snap_json = serde_json::to_string(&ack_resp_no_snap).expect("ack no snap");
+    assert!(!ack_resp_no_snap_json.contains("needs_snapshot_hlc"));
+
+    // 5. ConsensusKvListResponse & ConsensusKvPutRequest.
+    let kv_list = ConsensusKvListResponse {
+        kv_revision: 13,
+        records: vec![
+            AuthorityRecord::live(AUTHORITY_HORIZON_KEY, 13, r#"{"horizon_hlc":"0000019b1847f6800000","sealed_hlc":"0000019b184800000003","sealed_seq":42}"#).expect("live rec"),
+            AuthorityRecord::tombstone("app/old", 11),
+        ],
+    };
+    let kv_list_json = serde_json::to_string(&kv_list).expect("serialize kv list");
+    assert_eq!(
+        serde_json::from_str::<ConsensusKvListResponse>(&kv_list_json).expect("round-trip kv list"),
+        kv_list
+    );
+
+    let kv_put = ConsensusKvPutRequest {
+        expected_version: 0,
+        value: r#"{"enabled":true}"#.to_string(),
+    };
+    let kv_put_json = serde_json::to_string(&kv_put).expect("serialize kv put");
+    assert_eq!(
+        serde_json::from_str::<ConsensusKvPutRequest>(&kv_put_json).expect("round-trip kv put"),
+        kv_put
+    );
+
+    // 6. AuthorityApiError golden envelope.
+    let api_err = AuthorityApiError::stale_write_rejected(
+        "one or more EventBlocks are at or behind the Stability Horizon",
+        hlc,
+        Some(vec![cid]),
+    );
+    assert_eq!(api_err.http_status(), 409);
+    let err_json = serde_json::to_string(&api_err).expect("serialize error");
+    assert_eq!(
+        err_json,
+        format!(
+            r#"{{"error":{{"code":"stale_write_rejected","message":"one or more EventBlocks are at or behind the Stability Horizon","horizon_hlc":"{expected_hlc_hex}","stale_cids":["{expected_cid_hex}"]}}}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<AuthorityApiError>(&err_json).expect("round-trip error"),
+        api_err
+    );
 }

@@ -7,6 +7,8 @@ pub use loam_core::{
 };
 pub use rusqlite;
 
+/// Optional **Authority** client lifecycle, `_loam_authority` consensus state, and horizon stability projection.
+pub mod authority;
 pub(crate) mod bitpack;
 /// Per-**Document** Last-Write-Wins CRDT inline stamp metadata (`_loam_*`) and dormant state (`_loam_dormant_state`).
 pub mod doc_state;
@@ -37,6 +39,7 @@ pub mod sync;
 /// Transactional [`LoamTx`] handle supporting key-addressed CRUD, savepoints, and raw SQL.
 pub mod tx;
 
+pub use authority::{LoamAuthority, LoamAuthorityReader};
 pub use doc_state::{DocMetaSummary, DocStamps, FieldStamp, InlineMetaRow, PeerId};
 pub use document::{Doc, Document, generate_uuid_v7};
 pub use engine::{

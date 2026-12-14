@@ -492,6 +492,7 @@ fn latch_hook_error(err: &LoamError) -> LoamError {
         LoamError::InvalidQuery(s) => LoamError::InvalidQuery(s.clone()),
         LoamError::IncompatibleStorageFormat(s) => LoamError::IncompatibleStorageFormat(s.clone()),
         LoamError::CausalViolation(s) => LoamError::CausalViolation(s.clone()),
+        LoamError::Authority(s) => LoamError::Authority(s.clone()),
         LoamError::Internal(s) => LoamError::Internal(s.clone()),
         LoamError::Sqlite(e) => LoamError::Internal(format!("sqlite preupdate hook error: {e}")),
     }

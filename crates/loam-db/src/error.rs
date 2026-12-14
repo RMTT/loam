@@ -49,6 +49,10 @@ pub enum LoamError {
     #[error("causal invariant violation: {0}")]
     CausalViolation(String),
 
+    /// Authority configuration, identity pinning, or consensus state error.
+    #[error("authority error: {0}")]
+    Authority(String),
+
     /// Internal synchronization primitive was poisoned or worker failed.
     #[error("internal state error: {0}")]
     Internal(String),

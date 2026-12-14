@@ -29,16 +29,12 @@ The set of maximal **EventBlock** identifiers whose causal histories have alread
 _Avoid_: Unverified DAG tips, vector clock, head set
 
 **Tentative Event**:
-An **EventBlock** created locally or exchanged peer-to-peer that has not yet been ratified by an **Authority** **Admission Receipt**.
+An **EventBlock** created locally or exchanged peer-to-peer whose timestamp lies above the **Stability Horizon** (`hlc_ts > horizon_hlc`), meaning it has not yet been stabilized by **Authority** horizon consensus.
 _Avoid_: Uncommitted write, optimistic op, draft block
 
 **Causally Stable Event**:
-An **EventBlock** ratified by an **Authority** **Admission Receipt** above the **Stability Horizon**, guaranteeing it will survive horizon compaction and become eligible for physical log removal once the **Stability Horizon** advances past its timestamp.
+An **EventBlock** whose timestamp lies at or below the **Authority**'s **Stability Horizon** (`hlc_ts <= horizon_hlc`), guaranteeing all active replicas have observed it and making it eligible for local horizon compaction.
 _Avoid_: Finalized op, confirmed block
-
-**Admission Receipt**:
-A cryptographic attestation signed by the **Authority** certifying that a batch of **Tentative Event**s passed the **Stability Horizon** fence and is now **Causally Stable**.
-_Avoid_: Server ack, commit ticket
 
 **MST**:
 A deterministic, history-independent search tree over uncompacted **EventBlock** keys ordered by logical timestamp, used to isolate missing events between peers in minimal round trips.
@@ -47,15 +43,15 @@ _Avoid_: State tree, B-tree, event store
 ### Stability and Compaction
 
 **Authority**:
-An optional admission and checkpointing service that ratifies **Tentative Event**s, advances the **Stability Horizon**, and publishes **SnapshotBlock**s without impeding offline peer-to-peer operation.
+An optional, transport-agnostic service exposing two capabilities—a blind store-and-forward relay for opaque **EventBlock**s and **SnapshotBlock**s, and consensus data for **Stability Horizon** advancement and linearizable app KV—without impeding offline peer-to-peer operation.
 _Avoid_: Master node, primary server, coordinator
 
 **Stability Horizon**:
-The logical-time cutoff published by the **Authority** at or below which no new **Tentative Event** can be admitted, enabling safe physical removal of historical events and tombstones.
+The logical-time cutoff (`horizon_hlc`) agreed through the **Authority**'s two-stage consensus barrier at or below which no new **Tentative Event** can be admitted, enabling safe local compaction of historical events and tombstones.
 _Avoid_: Watermark, GC threshold, checkpoint timestamp
 
 **SnapshotBlock**:
-An immutable baseline published by the **Authority** at a **Stability Horizon**, capturing all live **Collection** state together with **Compacted Boundary Anchor**s for cold-starting or lagging replicas.
+An immutable baseline exported by a synced replica at a **Stability Horizon** (`horizon_hlc`), verified by SHA-256 (`snapshot_sha256`), and stored opaquely by the **Authority** blind relay, capturing live **Collection** state together with **Compacted Boundary Anchor**s for cold-starting or lagging replicas.
 _Avoid_: Backup dump, database image
 
 **Compacted Boundary Anchor**:

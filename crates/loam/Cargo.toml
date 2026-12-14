@@ -6,6 +6,7 @@ license.workspace = true
 description = "Local-first Document database based-on SQLite"
 
 [dependencies]
+loam-authority = { path = "../loam-authority" }
 loam-core = { path = "../loam-core" }
 loam-db = { path = "../loam-db" }
 loam-macros = { path = "../loam-macros" }

@@ -9,6 +9,7 @@ use loam_core::{
 };
 use rusqlite::{Connection, OpenFlags};
 
+use crate::authority::LoamAuthority;
 use crate::doc_state::{DocState, InlineMetaRow};
 use crate::document::Document;
 use crate::error::LoamError;
@@ -227,7 +228,7 @@ pub struct LoamDb {
     db_path: Option<PathBuf>,
     config: LoamConfig,
     hook_state: Arc<Mutex<HookState>>,
-    catalog: CollectionCatalog,
+    pub(crate) catalog: CollectionCatalog,
     pub(crate) cache: ReplicaCache,
     zstd_compressor: zstd::bulk::Compressor<'static>,
     mst: RollbackCache<Mst>,
@@ -237,9 +238,9 @@ pub struct LoamDb {
 }
 
 pub(crate) struct ReplicaCache {
-    doc_meta: RollbackCache<DocMetaStore>,
+    pub(crate) doc_meta: RollbackCache<DocMetaStore>,
     pub(crate) frontier: BTreeSet<Cid>,
-    hlc: Hlc,
+    pub(crate) hlc: Hlc,
     seen_commit_gen: u64,
 }
 
@@ -580,16 +581,20 @@ impl LoamDb {
         Ok(())
     }
 
-    fn sync_from_worker_in_tx(&mut self) -> Result<(), LoamError> {
+    pub(crate) fn sync_from_worker_in_tx(&mut self) -> Result<(), LoamError> {
         self.cache.sync_in_tx(&self.conn, &self.reactor)
     }
 
-    fn recover_after_rollback(&mut self) {
+    pub(crate) fn recover_after_rollback(&mut self) {
         let conn = &self.conn;
         self.mst.reload_best_effort(|| reload_mst(conn));
         self.cache
             .doc_meta
             .reload_best_effort(|| DocMetaStore::load(conn));
+    }
+
+    pub(crate) fn current_hlc(&self) -> Result<Hlc, LoamError> {
+        Ok(self.cache.hlc.max(load_max_history_hlc(&self.conn)?))
     }
 
     fn seal_local_mutations(
@@ -718,6 +723,23 @@ impl LoamDb {
     /// ```
     pub const fn sync(&mut self) -> LoamSync<'_> {
         LoamSync { db: self }
+    }
+
+    /// Returns a [`LoamAuthority`] handle for pinning an optional **Authority**, preparing and
+    /// applying blind-relay pushes/pulls, advancing the **Stability Horizon**, syncing
+    /// `_loam_authority` consensus KV records, and leaving an Authority cleanly.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::NodeId;
+    /// use loam_db::LoamDb;
+    ///
+    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// assert!(db.authority().authority_id().unwrap().is_none());
+    /// ```
+    pub const fn authority(&mut self) -> LoamAuthority<'_> {
+        LoamAuthority::new(self)
     }
 
     pub(crate) fn with_mst_store<T>(

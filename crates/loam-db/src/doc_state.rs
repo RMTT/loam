@@ -434,6 +434,37 @@ impl DocStamps {
         promoted_values
     }
 
+    /// Promotes any winning field stamps, `LoamMap` sub-keys, extra future fields, and
+    /// tombstone watermarks with `hlc_ts <= horizon` to **Causally Stable** (`is_stable = true`).
+    ///
+    /// Returns `true` if any stamp transitioned from `false` to `true`.
+    pub fn mark_stable_up_to(&mut self, horizon: Hlc) -> bool {
+        let mut changed = false;
+        for fs in self.fields.values_mut() {
+            if !fs.is_stable && fs.stamp.hlc_ts <= horizon {
+                fs.is_stable = true;
+                changed = true;
+            }
+        }
+        for node in self.map_fields.values_mut() {
+            changed |= node.mark_stable_up_to(horizon);
+        }
+        for fw in self.extra_fields.values_mut() {
+            if !fw.is_stable && fw.stamp.hlc_ts <= horizon {
+                fw.is_stable = true;
+                changed = true;
+            }
+        }
+        if let Some(tomb) = &mut self.tombstone
+            && !tomb.is_stable
+            && tomb.stamp.hlc_ts <= horizon
+        {
+            tomb.is_stable = true;
+            changed = true;
+        }
+        changed
+    }
+
     /// Computes live [`DocMetaSummary`] (`updated_hlc`, `updated_by`, `is_stable`).
     #[must_use]
     pub fn summary(&self) -> DocMetaSummary {
@@ -865,6 +896,43 @@ impl DocState {
                 is_stable,
             },
         )
+    }
+
+    /// Promotes any field stamps, `LoamMap` sub-keys, and deletion tombstone watermarks with
+    /// `hlc_ts <= horizon` to **Causally Stable** (`is_stable = true`).
+    ///
+    /// Returns `true` if any stamp transitioned from `false` to `true`.
+    pub fn mark_stable_up_to(&mut self, horizon: Hlc) -> bool {
+        let mut changed = false;
+        for fw in self.fields.values_mut() {
+            if !fw.is_stable && fw.stamp.hlc_ts <= horizon {
+                fw.is_stable = true;
+                changed = true;
+            }
+        }
+        for entry in self.map_fields.values_mut() {
+            changed |= entry.mark_stable_up_to(horizon);
+        }
+        if let Some(tomb) = &mut self.tombstone
+            && !tomb.is_stable
+            && tomb.stamp.hlc_ts <= horizon
+        {
+            tomb.is_stable = true;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Returns `true` iff this [`DocState`] has at least one stamp and every winning field,
+    /// `LoamMap` sub-key, and tombstone watermark is **Causally Stable**.
+    #[must_use]
+    pub fn is_all_stable(&self) -> bool {
+        let has_any =
+            !self.fields.is_empty() || !self.map_fields.is_empty() || self.tombstone.is_some();
+        let all_fields_stable = self.fields.values().all(|w| w.is_stable)
+            && self.map_fields.values().all(MapEntryState::all_stable);
+        let tomb_stable = self.tombstone.is_none_or(|t| t.is_stable);
+        has_any && all_fields_stable && tomb_stable
     }
 
     /// Evaluates liveness, max stamp, and all-field stability for `schema`.
@@ -1766,5 +1834,69 @@ mod tests {
             rehydrated.resolved_field("prefs"),
             state.resolved_field("prefs")
         );
+    }
+
+    #[test]
+    fn doc_stamps_and_doc_state_stability_invariant_across_columns_maps_and_tombstones() {
+        let schema = CollectionSchema::new("docs")
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .field(FieldDef::new("score", FieldType::Integer, false))
+            .field(FieldDef::new("prefs", FieldType::Map, true));
+        let peer_a = NodeId([1u8; 32]);
+        let peer_b = NodeId([2u8; 32]);
+
+        let t100 = LwwStamp::new(Hlc::new(100, 0), peer_a);
+        let t150 = LwwStamp::new(Hlc::new(150, 0), peer_b);
+        let t200 = LwwStamp::new(Hlc::new(200, 0), peer_a);
+        let t250 = LwwStamp::new(Hlc::new(250, 0), peer_b);
+
+        // Mixed stable/tentative columns + map sub-keys + non-zero tombstone watermark.
+        let mut state = DocState::default();
+        state.apply_upsert(
+            &BTreeMap::from([
+                ("title".to_owned(), Value::Text("v1".into())),
+                ("score".to_owned(), Value::Integer(1)),
+            ]),
+            t100,
+            true,
+        );
+        state.apply_map_delta("prefs", &MapDelta::new().set("theme", "light"), t100, true);
+        // Tentative tombstone at 150, then tentative column + map sub-key patch at 200 & 250.
+        state.apply_delete(t150, false);
+        state.apply_upsert(
+            &BTreeMap::from([("score".to_owned(), Value::Integer(2))]),
+            t200,
+            false,
+        );
+        state.apply_map_delta("prefs", &MapDelta::new().remove("theme"), t250, false);
+
+        assert!(!state.evaluate(&schema).is_stable);
+        assert!(!state.is_all_stable());
+
+        // Horizon 150 promotes the tombstone, leaving score(200) and map remove(250) tentative.
+        assert!(state.mark_stable_up_to(Hlc::new(150, 0)));
+        assert!(state.tombstone.unwrap().is_stable);
+        assert!(!state.evaluate(&schema).is_stable);
+        assert!(!state.is_all_stable());
+
+        // Horizon 200 promotes score(200), still blocked by map sub-key tombstone at 250.
+        assert!(state.mark_stable_up_to(Hlc::new(200, 0)));
+        assert!(!state.evaluate(&schema).is_stable);
+
+        // Horizon 250 promotes map sub-key tombstone -> whole document becomes stable.
+        assert!(state.mark_stable_up_to(Hlc::new(250, 0)));
+        assert!(state.evaluate(&schema).is_stable);
+        assert!(state.is_all_stable());
+
+        // Same invariant holds on inline DocStamps directly.
+        let mut stamps = state.to_live_stamps(&schema);
+        stamps.apply_field_stamps(
+            ["title".to_owned()],
+            LwwStamp::new(Hlc::new(300, 0), peer_a),
+            false,
+        );
+        assert!(!stamps.summary().is_stable);
+        assert!(stamps.mark_stable_up_to(Hlc::new(300, 0)));
+        assert!(stamps.summary().is_stable);
     }
 }

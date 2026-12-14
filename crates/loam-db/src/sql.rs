@@ -317,8 +317,33 @@ fn skip_with_cte_preamble(tokens: &[SqlToken<'_>]) -> usize {
     i
 }
 
-/// Validates that `tokens` do not assign Loam's four inline CRDT metadata columns (`_loam_hlc`,
-/// `_loam_peer`, `_loam_flags`, `_loam_deltas`) in `UPDATE SET`, `INSERT`/`REPLACE` column lists,
+fn extract_table_name<'a>(tokens: &'a [SqlToken<'a>], mut i: usize) -> (Option<&'a str>, usize) {
+    let Some(first_ident) = tokens.get(i).and_then(SqlToken::as_ident) else {
+        return (None, i);
+    };
+    let mut target_table = Some(first_ident);
+    i += 1;
+    if tokens.get(i) == Some(&SqlToken::Punct(b'.')) {
+        target_table = tokens.get(i + 1).and_then(SqlToken::as_ident);
+        i += 2;
+    }
+    (target_table, i)
+}
+
+fn reject_if_internal_table(table: Option<&str>, context: &str) -> Result<(), LoamError> {
+    if let Some(tbl) = table
+        && crate::schema::is_internal_table_name(tbl)
+    {
+        return Err(LoamError::InvalidQuery(format!(
+            "cannot mutate internal Loam table '{tbl}' in {context}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that `tokens` do not mutate internal `_`-prefixed Loam tables (`_loam_*`,
+/// `_mst_nodes`) or assign Loam's four inline CRDT metadata columns (`_loam_hlc`, `_loam_peer`,
+/// `_loam_flags`, `_loam_deltas`) in `UPDATE SET`, `INSERT`/`REPLACE` column lists,
 /// `ON CONFLICT ... DO UPDATE SET` (including chained upserts), or positional
 /// `INSERT`/`REPLACE ... VALUES (...)` against replicated **Present Table**s, while allowing
 /// positional `INSERT`/`REPLACE` on `replicated = false` tables and read-only references in
@@ -343,15 +368,9 @@ fn validate_no_protected_loam_write_targets(
             i += 1;
         }
         // Extract target `[schema.]table` and skip optional `AS alias`.
-        let mut target_table: Option<&str> = None;
-        if let Some(first_ident) = tokens.get(i).and_then(SqlToken::as_ident) {
-            target_table = Some(first_ident);
-            i += 1;
-            if tokens.get(i) == Some(&SqlToken::Punct(b'.')) {
-                target_table = tokens.get(i + 1).and_then(SqlToken::as_ident);
-                i += 2;
-            }
-        }
+        let (target_table, next_i) = extract_table_name(tokens, i);
+        i = next_i;
+        reject_if_internal_table(target_table, "INSERT/REPLACE")?;
         if tokens.get(i).is_some_and(|t| t.is_keyword("AS")) {
             i += 2;
         }
@@ -372,7 +391,85 @@ fn validate_no_protected_loam_write_targets(
         // Inspect all top-level `ON CONFLICT ... DO UPDATE SET ...` clauses (including chained upserts).
         check_all_set_clauses(tokens, i)?;
     } else if verb.is_keyword("UPDATE") {
-        check_all_set_clauses(tokens, i + 1)?;
+        i += 1;
+        if tokens.get(i).is_some_and(|t| t.is_keyword("OR")) {
+            i += 2;
+        }
+        let (target_table, next_i) = extract_table_name(tokens, i);
+        reject_if_internal_table(target_table, "UPDATE")?;
+        check_all_set_clauses(tokens, next_i)?;
+    } else if verb.is_keyword("DELETE") {
+        i += 1;
+        if tokens.get(i).is_some_and(|t| t.is_keyword("FROM")) {
+            i += 1;
+        }
+        let (target_table, _) = extract_table_name(tokens, i);
+        reject_if_internal_table(target_table, "DELETE")?;
+    } else if verb.is_keyword("DROP") {
+        i += 1;
+        if tokens.get(i).is_some_and(|t| {
+            t.is_keyword("TABLE")
+                || t.is_keyword("INDEX")
+                || t.is_keyword("VIEW")
+                || t.is_keyword("TRIGGER")
+        }) {
+            i += 1;
+        }
+        if tokens.get(i).is_some_and(|t| t.is_keyword("IF"))
+            && tokens.get(i + 1).is_some_and(|t| t.is_keyword("EXISTS"))
+        {
+            i += 2;
+        }
+        let (target_table, _) = extract_table_name(tokens, i);
+        reject_if_internal_table(target_table, "DROP")?;
+    } else if verb.is_keyword("ALTER") {
+        i += 1;
+        if tokens.get(i).is_some_and(|t| t.is_keyword("TABLE")) {
+            i += 1;
+        }
+        let (target_table, _) = extract_table_name(tokens, i);
+        reject_if_internal_table(target_table, "ALTER")?;
+    } else if verb.is_keyword("CREATE") {
+        i += 1;
+        while tokens.get(i).is_some_and(|t| {
+            t.is_keyword("TEMP") || t.is_keyword("TEMPORARY") || t.is_keyword("UNIQUE")
+        }) {
+            i += 1;
+        }
+        if tokens.get(i).is_some_and(|t| {
+            t.is_keyword("TABLE")
+                || t.is_keyword("INDEX")
+                || t.is_keyword("VIEW")
+                || t.is_keyword("TRIGGER")
+        }) {
+            i += 1;
+        }
+        if tokens.get(i).is_some_and(|t| t.is_keyword("IF"))
+            && tokens.get(i + 1).is_some_and(|t| t.is_keyword("NOT"))
+            && tokens.get(i + 2).is_some_and(|t| t.is_keyword("EXISTS"))
+        {
+            i += 3;
+        }
+        let (created_name, mut j) = extract_table_name(tokens, i);
+        reject_if_internal_table(created_name, "CREATE")?;
+        let mut depth = 0usize;
+        while j < tokens.len() {
+            match tokens[j] {
+                SqlToken::Punct(b'(') => depth += 1,
+                SqlToken::Punct(b')') => depth = depth.saturating_sub(1),
+                _ if depth == 0 && tokens[j].is_keyword("ON") => {
+                    let (on_table, next_j) = extract_table_name(tokens, j + 1);
+                    reject_if_internal_table(on_table, "CREATE")?;
+                    j = next_j;
+                    continue;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    } else if verb.is_keyword("REINDEX") {
+        let (target_table, _) = extract_table_name(tokens, i + 1);
+        reject_if_internal_table(target_table, "REINDEX")?;
     }
 
     Ok(())
@@ -607,6 +704,12 @@ mod tests {
             "UPDATE items SET title = (title IS DISTINCT FROM 'a'), _loam_hlc = X'00'",
             "UPDATE items SET title = (title IS /*c*/ NOT DISTINCT FROM 'a'), _loam_flags = 1",
             "WITH replace AS (SELECT 'a' AS id) UPDATE items SET _loam_hlc = X'00'",
+            "INSERT INTO _loam_authority (key, version, deleted, value) VALUES ('k', 1, 0, '1')",
+            "UPDATE \"_loam_authority\" SET value = '2'",
+            "DELETE FROM main._loam_authority",
+            "DROP TABLE _loam_authority",
+            "ALTER TABLE _loam_authority ADD COLUMN x TEXT",
+            "CREATE INDEX idx_auth ON _loam_authority (version)",
         ] {
             let Err(err) = validate_exec_sql(forbidden, &schemas) else {
                 panic!("expected guard rejection for `{forbidden}`");
