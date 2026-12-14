@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use loam_core::{
-    Cid, DocOp, EventBlock, FieldType, Fields, Hlc, HorizonState, Id, LoamMap, ManualClock,
-    MapDelta, MapKey, NodeId, Value, encode_snapshot_block,
+    AuthorityRecord, Cid, DocOp, EMPTY_ROOT_HASH, EventBlock, FieldType, Fields, Hlc, HorizonState,
+    Id, LoamMap, ManualClock, MapDelta, MapKey, NodeId, RelayBlockEnvelope, RelayPullResponse,
+    Value, decode_snapshot_block, encode_snapshot_block,
 };
 use loam_db::rusqlite::{Connection, params};
-use loam_db::{CollectionSchema, FieldDef, LoamConfig, LoamDb};
+use loam_db::{CollectionSchema, FieldDef, LoamConfig, LoamDb, ReactorStatus};
 use tempfile::tempdir;
 
 fn docs_schema() -> CollectionSchema {
@@ -379,4 +380,470 @@ fn export_snapshot_and_cold_start_materialize_post_horizon_deltas_across_reopen(
         )
         .expect("snapshot row");
     assert_eq!(persisted_sha.as_slice(), snap_sha.as_slice());
+}
+
+fn drive_rbsr_sync(initiator: &mut LoamDb, responder: &mut LoamDb) {
+    let (mut init_sess, first_msg) = initiator.sync().initiate().expect("init hello");
+    let mut resp_sess = responder.sync().responder();
+    let mut outbound = Some(first_msg);
+    while let Some(msg) = outbound {
+        let reply = responder
+            .sync()
+            .step(&mut resp_sess, msg)
+            .expect("responder step");
+        outbound = match reply {
+            Some(r) => initiator.sync().step(&mut init_sess, r).expect("init step"),
+            None => None,
+        };
+    }
+    assert!(init_sess.is_complete());
+    assert!(resp_sess.is_complete());
+}
+
+#[test]
+fn stale_tentative_quarantine_and_fast_forward_recovery_preserve_local_only_and_authority_kv() {
+    let dir = tempdir().expect("tempdir");
+    let clock_p = Arc::new(ManualClock::new(1_000));
+    let clock_l = Arc::new(ManualClock::new(1_000));
+
+    let local_notes_schema = CollectionSchema::new("local_notes")
+        .with_replicated(false)
+        .field(FieldDef::new("note", FieldType::Text, false));
+
+    let primary_path = dir.path().join("primary.sqlite");
+    let mut primary = LoamDb::open_with_config(
+        &primary_path,
+        LoamConfig::new(NodeId([0x01; 32])).with_clock(Arc::clone(&clock_p)),
+    )
+    .expect("open primary");
+    primary.register_collection(&docs_schema()).expect("reg p");
+
+    let lagging_path = dir.path().join("lagging.sqlite");
+    let mut lagging = LoamDb::open_with_config(
+        &lagging_path,
+        LoamConfig::new(NodeId([0x02; 32])).with_clock(Arc::clone(&clock_l)),
+    )
+    .expect("open lagging");
+    lagging.register_collection(&docs_schema()).expect("reg l");
+    lagging
+        .register_collection(&local_notes_schema)
+        .expect("reg local notes");
+
+    // Pre-horizon baseline on primary, then share with lagging before primary compacts.
+    primary
+        .put(
+            &Id::raw("docs", "base"),
+            &Fields::new().set("title", "Base"),
+        )
+        .expect("put base");
+    let base_blocks = primary.sync().export_since(&[]).expect("export base");
+    assert_eq!(base_blocks.len(), 1);
+    let base_cid = base_blocks[0].cid;
+    lagging
+        .sync()
+        .load_blocks(base_blocks)
+        .expect("load base on lagging");
+
+    // Advance horizon to 1_100 on primary, export snapshot, and compact locally.
+    primary
+        .authority()
+        .apply_horizon(HorizonState {
+            horizon_hlc: Hlc::new(1_100, 0),
+            sealed_hlc: Hlc::new(1_100, 0),
+            sealed_seq: 0,
+        })
+        .expect("apply 1100");
+    let snap = primary.authority().export_snapshot().expect("export 1100");
+    let snap_bytes = encode_snapshot_block(&snap).expect("encode snap");
+    let decoded_snap = decode_snapshot_block(&snap_bytes).expect("decode snap");
+    let snap_sha = decoded_snap.sha256().expect("snap sha");
+    primary.authority().compact_to_horizon().expect("compact p");
+
+    // A. Direct ingest_blocks on compacted primary:
+    //    - `direct_at_horizon` (hlc == 1_100) -> quarantined
+    //    - `direct_unanchored` (hlc = 1_200, missing parent not in anchors) -> quarantined
+    //    - `direct_anchored` (hlc = 1_210, parent = base_cid in boundary anchor/frontier) -> admitted
+    let direct_at_horizon = EventBlock::new(
+        vec![base_cid],
+        [(
+            Id::raw("docs", "stale-at"),
+            DocOp::Upsert(Fields::new().set("title", "StaleAt").into_map()),
+        )]
+        .into_iter()
+        .collect(),
+        Hlc::new(1_100, 0),
+        NodeId([0x09; 32]),
+    )
+    .expect("direct at");
+    let direct_unanchored = EventBlock::new(
+        vec![Cid([0xFE; 32])],
+        [(
+            Id::raw("docs", "stale-unanchored"),
+            DocOp::Upsert(Fields::new().set("title", "Unanchored").into_map()),
+        )]
+        .into_iter()
+        .collect(),
+        Hlc::new(1_200, 0),
+        NodeId([0x09; 32]),
+    )
+    .expect("direct unanchored");
+    let direct_anchored = EventBlock::new(
+        vec![base_cid],
+        [(
+            Id::raw("docs", "good-anchored"),
+            DocOp::Upsert(Fields::new().set("title", "AnchoredOK").into_map()),
+        )]
+        .into_iter()
+        .collect(),
+        Hlc::new(1_210, 0),
+        NodeId([0x09; 32]),
+    )
+    .expect("direct anchored");
+
+    let direct_rep = primary
+        .ingest_blocks([
+            direct_at_horizon.clone(),
+            direct_unanchored.clone(),
+            direct_anchored.clone(),
+        ])
+        .expect("direct ingest");
+    assert_eq!(direct_rep.ready, 1);
+    assert_eq!(direct_rep.pending, 0);
+    primary.flush_reactor().expect("flush primary");
+    assert_eq!(
+        primary
+            .get(&Id::raw("docs", "good-anchored"))
+            .unwrap()
+            .unwrap()
+            .get("title"),
+        Some(&Value::Text("AnchoredOK".to_string()))
+    );
+    assert!(primary.get(&Id::raw("docs", "stale-at")).unwrap().is_none());
+    assert!(
+        primary
+            .get(&Id::raw("docs", "stale-unanchored"))
+            .unwrap()
+            .is_none()
+    );
+    let rej_after_direct = primary.authority().rejected_blocks().unwrap();
+    assert_eq!(rej_after_direct.len(), 2);
+    assert!(
+        rej_after_direct
+            .iter()
+            .any(|b| b.cid == direct_at_horizon.cid)
+    );
+    assert!(
+        rej_after_direct
+            .iter()
+            .any(|b| b.cid == direct_unanchored.cid)
+    );
+
+    // B. Create local tentative blocks + local-only draft + dormant row + parked PendingPool block
+    //    + app KV + nonzero last_pulled_seq on uncompacted `lagging`, then run `SyncSession` with
+    //    compacted `primary` -> stale branch on `lagging` quarantines on `primary` while valid
+    //    post-horizon branch converges!
+    clock_l.set_ms(1_050);
+    lagging
+        .put(
+            &Id::raw("docs", "sync-stale-pre"),
+            &Fields::new().set("title", "SyncStalePre"),
+        )
+        .expect("lag stale pre");
+    let stale_pre_cid = lagging
+        .sync()
+        .frontier()
+        .into_iter()
+        .find(|&c| c != base_cid)
+        .expect("stale pre cid");
+
+    // Stale child rooted in `stale_pre_cid` at post-horizon HLC (1_250) quarantines on `primary`
+    // because its pre-horizon parent `stale_pre_cid` was itself rejected/unanchored!
+    clock_l.set_ms(1_250);
+    lagging
+        .put(
+            &Id::raw("docs", "sync-stale-child"),
+            &Fields::new().set("title", "SyncStaleChild"),
+        )
+        .expect("lag stale child");
+
+    // Valid post-horizon branch created directly on `base_cid` (anchored on `primary`), ingested
+    // onto `lagging` so both P2P branches flow across `SyncSession`.
+    let anchored_sync_block = EventBlock::new(
+        vec![base_cid],
+        [(
+            Id::raw("docs", "sync-anchored-post"),
+            DocOp::Upsert(Fields::new().set("title", "SyncAnchored").into_map()),
+        )]
+        .into_iter()
+        .collect(),
+        Hlc::new(1_280, 0),
+        NodeId([0x04; 32]),
+    )
+    .expect("anchored sync block");
+    lagging
+        .sync()
+        .load_blocks([anchored_sync_block.clone()])
+        .expect("load anchored on lagging");
+
+    drive_rbsr_sync(&mut primary, &mut lagging);
+    assert_eq!(
+        primary.reactor_status(),
+        ReactorStatus {
+            ready: 0,
+            pending: 0
+        }
+    );
+    assert_eq!(
+        primary
+            .get(&Id::raw("docs", "sync-anchored-post"))
+            .unwrap()
+            .unwrap()
+            .get("title"),
+        Some(&Value::Text("SyncAnchored".to_string()))
+    );
+    assert!(
+        primary
+            .get(&Id::raw("docs", "sync-stale-pre"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        primary
+            .get(&Id::raw("docs", "sync-stale-child"))
+            .unwrap()
+            .is_none()
+    );
+    let rej_after_sync = primary.authority().rejected_blocks().unwrap();
+    assert!(rej_after_sync.iter().any(|b| b.cid == stale_pre_cid));
+    assert_eq!(rej_after_sync.len(), 4);
+
+    // Add dormant tombstone, local-only doc, parked PendingPool block, _loam_authority app KV,
+    // and non-zero last_pulled_seq on `lagging`, then execute `fast_forward_to_snapshot`.
+    clock_l.set_ms(1_300);
+    lagging
+        .put(
+            &Id::raw("docs", "dorm-old"),
+            &Fields::new().set("title", "Dorm"),
+        )
+        .expect("put dorm");
+    clock_l.set_ms(1_310);
+    lagging
+        .delete(&Id::raw("docs", "dorm-old"))
+        .expect("del dorm");
+
+    lagging
+        .put(
+            &Id::raw("local_notes", "n1"),
+            &Fields::new().set("note", "KeepLocalNote"),
+        )
+        .expect("put local note");
+
+    let parked = EventBlock::new(
+        vec![Cid([0xFD; 32])],
+        [(
+            Id::raw("docs", "never-ready"),
+            DocOp::Upsert(Fields::new().set("title", "Parked").into_map()),
+        )]
+        .into_iter()
+        .collect(),
+        Hlc::new(1_320, 0),
+        NodeId([0x05; 32]),
+    )
+    .expect("parked");
+    lagging
+        .ingest_blocks([parked])
+        .expect("ingest parked block");
+    assert_eq!(lagging.reactor_status().pending, 1);
+
+    // Also include a local (`NodeId([0x02; 32])`) anchored post-horizon block that was already
+    // pushed to the relay before fast-forward, to verify it is re-admitted on pull after reset.
+    let lagging_anchored_post = EventBlock::new(
+        vec![base_cid],
+        [(
+            Id::raw("docs", "lagging-anchored-post"),
+            DocOp::Upsert(Fields::new().set("title", "ReAdmitted").into_map()),
+        )]
+        .into_iter()
+        .collect(),
+        Hlc::new(1_350, 0),
+        NodeId([0x02; 32]),
+    )
+    .expect("lagging anchored post");
+    lagging
+        .sync()
+        .load_blocks([lagging_anchored_post.clone()])
+        .expect("load lagging anchored post");
+
+    lagging
+        .authority()
+        .apply_records(&[AuthorityRecord {
+            key: "app/ui/theme".to_string(),
+            version: 1,
+            deleted: false,
+            value: Some("\"dark\"".to_string()),
+        }])
+        .expect("apply app kv");
+    lagging
+        .authority()
+        .apply_relay_blocks(&RelayPullResponse {
+            blocks: Vec::new(),
+            next_seq: 9,
+            latest_relay_seq: 9,
+            max_pruned_seq: 0,
+            has_more: false,
+        })
+        .expect("set pulled seq 9");
+    assert_eq!(lagging.authority().last_pulled_seq().unwrap(), 9);
+
+    let ff = lagging
+        .authority()
+        .fast_forward_to_snapshot(&decoded_snap, snap_sha)
+        .expect("fast forward");
+    assert_eq!(ff.horizon_hlc, Hlc::new(1_100, 0));
+    assert!(!ff.evicted_blocks.is_empty());
+    assert_eq!(
+        lagging.authority().rejected_blocks().unwrap(),
+        ff.evicted_blocks
+    );
+    assert_eq!(
+        lagging.reactor_status(),
+        ReactorStatus {
+            ready: 0,
+            pending: 0
+        }
+    );
+    assert_eq!(lagging.authority().last_pulled_seq().unwrap(), 0);
+    assert_eq!(lagging.sync_root_hash().unwrap(), EMPTY_ROOT_HASH);
+    assert_eq!(
+        lagging
+            .sql_query_one("SELECT COUNT(*) FROM _loam_dormant_state", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        lagging
+            .sql_query_one("SELECT COUNT(*) FROM _loam_history_log", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        lagging
+            .sql_query_one("SELECT COUNT(*) FROM _mst_nodes", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    // Reopen with a lagging clock (< 1_100) and verify snapshot baseline, local-only data, app KV,
+    // rejected log (via LoamReader), and post-horizon HLC monotonicity across reopen!
+    drop(lagging);
+    let reopened = LoamDb::open_with_config(
+        &lagging_path,
+        LoamConfig::new(NodeId([0x02; 32])).with_clock(Arc::new(ManualClock::new(500))),
+    )
+    .expect("reopen lagging");
+    let mut reopened = reopened;
+    assert_eq!(
+        reopened
+            .get(&Id::raw("docs", "base"))
+            .unwrap()
+            .unwrap()
+            .get("title"),
+        Some(&Value::Text("Base".to_string()))
+    );
+    assert!(
+        reopened
+            .get(&Id::raw("docs", "sync-stale-pre"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        reopened
+            .get(&Id::raw("local_notes", "n1"))
+            .unwrap()
+            .unwrap()
+            .get("note"),
+        Some(&Value::Text("KeepLocalNote".to_string()))
+    );
+    assert_eq!(
+        reopened
+            .authority()
+            .consensus_get("app/ui/theme")
+            .unwrap()
+            .unwrap()
+            .value
+            .as_deref(),
+        Some("\"dark\"")
+    );
+    let reader = reopened.open_reader().expect("open reader");
+    assert_eq!(
+        reader.authority().rejected_blocks().unwrap(),
+        ff.evicted_blocks
+    );
+    drop(reader);
+
+    reopened
+        .put(
+            &Id::raw("docs", "after-ff"),
+            &Fields::new().set("title", "Fresh"),
+        )
+        .expect("fresh write after ff");
+    assert!(
+        reopened
+            .meta(&Id::raw("docs", "after-ff"))
+            .unwrap()
+            .unwrap()
+            .updated_hlc
+            > Hlc::new(1_100, 0)
+    );
+
+    // Receiving an archived anchored post-horizon block back from the relay after
+    // `fast_forward_to_snapshot` re-admits it cleanly, materializes it, and removes it from
+    // `_loam_rejected_log`, whereas an archived stale pre-horizon block still deduplicates cleanly.
+    let stale_evicted = ff
+        .evicted_blocks
+        .iter()
+        .find(|b| b.cid == stale_pre_cid)
+        .expect("stale evicted")
+        .clone();
+    let relay_back = RelayPullResponse {
+        blocks: vec![
+            RelayBlockEnvelope::from_event_block(&stale_evicted).unwrap(),
+            RelayBlockEnvelope::from_event_block(&lagging_anchored_post).unwrap(),
+        ],
+        next_seq: 10,
+        latest_relay_seq: 10,
+        max_pruned_seq: 9,
+        has_more: false,
+    };
+    let back_rep = reopened
+        .authority()
+        .apply_relay_blocks(&relay_back)
+        .expect("re-admit relayed post-horizon block");
+    assert_eq!(back_rep.applied, 1);
+    assert_eq!(back_rep.pending, 0);
+    assert_eq!(back_rep.duplicates, 1);
+    assert_eq!(
+        reopened
+            .get(&Id::raw("docs", "lagging-anchored-post"))
+            .unwrap()
+            .unwrap()
+            .get("title"),
+        Some(&Value::Text("ReAdmitted".to_string()))
+    );
+    let remaining_rejected: Vec<Cid> = reopened
+        .authority()
+        .rejected_blocks()
+        .unwrap()
+        .into_iter()
+        .map(|b| b.cid)
+        .collect();
+    assert!(!remaining_rejected.contains(&lagging_anchored_post.cid));
+    assert!(remaining_rejected.contains(&stale_pre_cid));
+    assert_eq!(remaining_rejected.len(), ff.evicted_blocks.len() - 1);
 }

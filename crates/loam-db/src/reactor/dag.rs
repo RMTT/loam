@@ -7,9 +7,32 @@ use rusqlite::Connection;
 use super::ReactorStatus;
 use crate::error::LoamError;
 use crate::storage::{
-    META_COMPACTED_ANCHORS, META_COMPACTED_FRONTIER, load_compacted_cids,
-    load_latest_snapshot_anchors,
+    META_COMPACTED_ANCHORS, META_COMPACTED_FRONTIER, load_compacted_cids, load_last_compacted_hlc,
+    load_latest_snapshot_anchors, load_rejected_cids,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuarantineReason {
+    AtOrBelowHorizon,
+    UnanchoredParent,
+}
+
+impl QuarantineReason {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::AtOrBelowHorizon => "stale_tentative_at_or_below_horizon",
+            Self::UnanchoredParent => "unanchored_stale_parent",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ValidatedBatch {
+    pub(crate) admitted: Vec<EventBlock>,
+    pub(crate) quarantined: Vec<(EventBlock, QuarantineReason)>,
+    pub(crate) duplicates: usize,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct PendingEntry {
@@ -26,6 +49,8 @@ struct PendingEntry {
 pub(crate) struct ReactorState {
     materialized: HashSet<Cid>,
     anchored: HashSet<Cid>,
+    rejected_cids: HashSet<Cid>,
+    compacted_horizon: Option<Hlc>,
     known_hlcs: HashMap<Cid, Hlc>,
     pending_pool: HashMap<Cid, PendingEntry>,
     reverse_listeners: HashMap<Cid, Vec<Cid>>,
@@ -35,9 +60,14 @@ pub(crate) struct ReactorState {
 
 impl ReactorState {
     /// Rehydrates `MaterializedSet`, `PendingPool`, `ReverseListeners`, and `ReadyQueue` from
-    /// persisted snapshot/compaction anchors and `_loam_history_log`.
+    /// persisted snapshot/compaction anchors, `_loam_rejected_log`, and `_loam_history_log`.
     pub(crate) fn load(conn: &Connection) -> Result<Self, LoamError> {
         let mut state = Self::default();
+
+        let last_compacted = load_last_compacted_hlc(conn)?;
+        if last_compacted > Hlc::ZERO {
+            state.compacted_horizon = Some(last_compacted);
+        }
 
         for cid in load_compacted_cids(conn, META_COMPACTED_FRONTIER)?
             .into_iter()
@@ -46,6 +76,10 @@ impl ReactorState {
         {
             state.anchored.insert(cid);
             state.materialized.insert(cid);
+        }
+
+        for cid in load_rejected_cids(conn)? {
+            state.rejected_cids.insert(cid);
         }
 
         {
@@ -123,13 +157,39 @@ impl ReactorState {
         self.plan_batch(max_blocks).len() >= max_blocks
     }
 
+    /// Returns the quarantine reason if an incoming block must be diverted into
+    /// `_loam_rejected_log` rather than entering `_loam_history_log` / `PendingPool`.
+    pub(crate) fn quarantine_reason(
+        &self,
+        block: &EventBlock,
+        is_stable: bool,
+        admitted_in_batch: &HashSet<Cid>,
+    ) -> Option<QuarantineReason> {
+        if is_stable {
+            return None;
+        }
+        let t_horizon = self.compacted_horizon?;
+        if block.hlc_ts <= t_horizon {
+            return Some(QuarantineReason::AtOrBelowHorizon);
+        }
+        for &parent_cid in &block.parents {
+            if !self.materialized.contains(&parent_cid)
+                && !self.known_hlcs.contains_key(&parent_cid)
+                && !admitted_in_batch.contains(&parent_cid)
+            {
+                return Some(QuarantineReason::UnanchoredParent);
+            }
+        }
+        None
+    }
+
     /// Verifies CID and strict causal clock monotonicity (`parent.hlc_ts < child.hlc_ts`) for an
-    /// incoming batch, returning deduplicated new blocks and the duplicate count without mutating
-    /// reactor state.
+    /// incoming batch, returning deduplicated admitted blocks, quarantined stale tentative blocks,
+    /// and the duplicate count without mutating reactor state.
     pub(crate) fn validate_and_filter_batch(
         &self,
         blocks: Vec<EventBlock>,
-    ) -> Result<(Vec<EventBlock>, usize), LoamError> {
+    ) -> Result<ValidatedBatch, LoamError> {
         let mut unique_new: Vec<EventBlock> = Vec::with_capacity(blocks.len());
         let mut batch_hlcs: HashMap<Cid, Hlc> = HashMap::new();
         let mut duplicates = 0usize;
@@ -188,15 +248,52 @@ impl ReactorState {
             }
         }
 
-        Ok((unique_new, duplicates))
+        if self.compacted_horizon.is_none() {
+            return Ok(ValidatedBatch {
+                admitted: unique_new,
+                quarantined: Vec::new(),
+                duplicates,
+            });
+        }
+
+        unique_new.sort_unstable_by_key(|b| (b.hlc_ts, b.cid));
+        let mut admitted = Vec::with_capacity(unique_new.len());
+        let mut quarantined = Vec::new();
+        let mut admitted_in_batch = HashSet::with_capacity(unique_new.len());
+        for block in unique_new {
+            if let Some(reason) = self.quarantine_reason(&block, false, &admitted_in_batch) {
+                if self.rejected_cids.contains(&block.cid) {
+                    duplicates += 1;
+                } else {
+                    quarantined.push((block, reason));
+                }
+            } else {
+                admitted_in_batch.insert(block.cid);
+                admitted.push(block);
+            }
+        }
+
+        Ok(ValidatedBatch {
+            admitted,
+            quarantined,
+            duplicates,
+        })
     }
 
     /// Registers newly persisted (`is_materialized = 0`) blocks into `ReadyQueue` or `PendingPool`
-    /// after SQLite `COMMIT` succeeds.
-    pub(crate) fn register_ingested_batch(&mut self, blocks: &[EventBlock]) -> (usize, usize) {
+    /// and records newly quarantined [`Cid`]s after SQLite `COMMIT` succeeds.
+    pub(crate) fn register_ingested_batch(
+        &mut self,
+        admitted: &[EventBlock],
+        quarantined_cids: &[Cid],
+    ) -> (usize, usize) {
+        for block in admitted {
+            self.rejected_cids.remove(&block.cid);
+        }
+        self.rejected_cids.extend(quarantined_cids.iter().copied());
         let mut ready = 0usize;
         let mut pending = 0usize;
-        for block in blocks {
+        for block in admitted {
             self.known_hlcs.insert(block.cid, block.hlc_ts);
             if self.enqueue_unmaterialized(block.cid, block.hlc_ts, &block.parents) {
                 ready += 1;
@@ -214,23 +311,41 @@ impl ReactorState {
     }
 
     /// Seeds **Compacted Boundary Anchor**s and snapshot frontier [`Cid`]s into
-    /// `MaterializedSet` and unblocks any waiting dependents in `PendingPool`.
-    pub(crate) fn seed_anchors(&mut self, anchors: impl IntoIterator<Item = Cid>) {
+    /// `MaterializedSet`, updates the compacted horizon floor, and unblocks waiting dependents.
+    pub(crate) fn seed_anchors(
+        &mut self,
+        horizon_hlc: Hlc,
+        anchors: impl IntoIterator<Item = Cid>,
+    ) {
+        if horizon_hlc > Hlc::ZERO {
+            self.compacted_horizon = Some(
+                self.compacted_horizon
+                    .map_or(horizon_hlc, |prev| prev.max(horizon_hlc)),
+            );
+        }
         for cid in anchors {
             self.anchored.insert(cid);
             self.mark_materialized(cid);
         }
     }
 
-    /// Resets reactor DAG state from a verified **SnapshotBlock**'s frontier and boundary anchors.
-    pub(crate) fn reset_from_snapshot(&mut self, anchors: impl IntoIterator<Item = Cid>) {
+    /// Resets reactor DAG state from a verified **SnapshotBlock**'s frontier and boundary anchors,
+    /// retaining archived/evicted CIDs in `rejected_cids`.
+    pub(crate) fn reset_from_snapshot(
+        &mut self,
+        horizon_hlc: Hlc,
+        anchors: impl IntoIterator<Item = Cid>,
+        evicted_rejected: impl IntoIterator<Item = Cid>,
+    ) {
         self.materialized.clear();
         self.anchored.clear();
         self.known_hlcs.clear();
         self.pending_pool.clear();
         self.reverse_listeners.clear();
         self.ready_queue.clear();
-        self.seed_anchors(anchors);
+        self.rejected_cids.extend(evicted_rejected);
+        self.compacted_horizon = (horizon_hlc > Hlc::ZERO).then_some(horizon_hlc);
+        self.seed_anchors(horizon_hlc, anchors);
     }
 
     /// Plans up to `max_blocks` causally ready [`Cid`]s in ascending `(hlc_ts, cid)` topological
@@ -336,5 +451,127 @@ impl ReactorState {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+
+    use loam_core::{Cid, DocOp, EventBlock, Hlc, Id, NodeId, Value};
+
+    use super::{QuarantineReason, ReactorState};
+
+    fn make_block(parents: Vec<Cid>, hlc_ms: u64, key_suffix: &str) -> EventBlock {
+        EventBlock::new(
+            parents,
+            BTreeMap::from([(
+                Id::raw("items", format!("doc-{key_suffix}")),
+                DocOp::Upsert(BTreeMap::from([(
+                    "title".to_string(),
+                    Value::Text(key_suffix.to_string()),
+                )])),
+            )]),
+            Hlc::new(hlc_ms, 0),
+            NodeId([0x01; 32]),
+        )
+        .expect("block")
+    }
+
+    #[test]
+    fn quarantine_predicate_handles_horizon_equality_stability_and_boundary_anchors() {
+        let horizon = Hlc::new(1_000, 0);
+        let anchor = Cid([0xA1; 32]);
+        let missing_parent = Cid([0xB2; 32]);
+        let empty = HashSet::new();
+
+        // 1. Uncompacted replica admits tentative pre-horizon and post-horizon blocks without quarantine.
+        let uncompacted = ReactorState::default();
+        let b_at = make_block(vec![missing_parent], 1_000, "at-uncomp");
+        let b_above_unanchored = make_block(vec![missing_parent], 1_100, "above-uncomp");
+        assert_eq!(uncompacted.quarantine_reason(&b_at, false, &empty), None);
+        assert_eq!(
+            uncompacted.quarantine_reason(&b_above_unanchored, false, &empty),
+            None
+        );
+
+        // 2. Compacted replica quarantines tentative `hlc_ts < T`, `hlc_ts == T`, and unanchored
+        //    post-horizon blocks, while admitting `is_stable == true` and anchored/in-batch chains.
+        let mut compacted = ReactorState::default();
+        compacted.seed_anchors(horizon, [anchor]);
+
+        let b_below = make_block(vec![anchor], 999, "below");
+        let b_exact = make_block(vec![anchor], 1_000, "exact");
+        let b_anchored = make_block(vec![anchor], 1_001, "anchored");
+        let b_missing = make_block(vec![missing_parent], 1_050, "missing");
+
+        assert_eq!(
+            compacted.quarantine_reason(&b_below, false, &empty),
+            Some(QuarantineReason::AtOrBelowHorizon)
+        );
+        assert_eq!(
+            compacted.quarantine_reason(&b_exact, false, &empty),
+            Some(QuarantineReason::AtOrBelowHorizon)
+        );
+        assert_eq!(compacted.quarantine_reason(&b_exact, true, &empty), None);
+        assert_eq!(
+            compacted.quarantine_reason(&b_anchored, false, &empty),
+            None
+        );
+        assert_eq!(
+            compacted.quarantine_reason(&b_missing, false, &empty),
+            Some(QuarantineReason::UnanchoredParent)
+        );
+
+        // 3. Batch partitioning admits child rooted in valid in-batch anchored parent while
+        //    quarantining child rooted in an in-batch quarantined block.
+        let valid_child = make_block(vec![b_anchored.cid], 1_200, "valid-child");
+        let stale_child = make_block(vec![b_exact.cid], 1_250, "stale-child");
+        let validated = compacted
+            .validate_and_filter_batch(vec![
+                stale_child.clone(),
+                valid_child.clone(),
+                b_anchored.clone(),
+                b_exact.clone(),
+                b_missing.clone(),
+            ])
+            .expect("validate batch");
+
+        let admitted_cids: HashSet<Cid> = validated.admitted.iter().map(|b| b.cid).collect();
+        assert_eq!(
+            admitted_cids,
+            HashSet::from([b_anchored.cid, valid_child.cid])
+        );
+        let quarantined_map: BTreeMap<Cid, QuarantineReason> = validated
+            .quarantined
+            .iter()
+            .map(|(b, r)| (b.cid, *r))
+            .collect();
+        assert_eq!(
+            quarantined_map,
+            BTreeMap::from([
+                (b_exact.cid, QuarantineReason::AtOrBelowHorizon),
+                (b_missing.cid, QuarantineReason::UnanchoredParent),
+                (stale_child.cid, QuarantineReason::UnanchoredParent),
+            ])
+        );
+
+        // 4. Archived `rejected_cids` dedup vs re-admission:
+        //    - Re-submitting an archived block that STILL fails quarantine counts as duplicate.
+        //    - Re-submitting a previously evicted anchored post-horizon block (`hlc > T`, valid
+        //      anchored parent) re-admits it cleanly and clears it from `rejected_cids`.
+        compacted.reset_from_snapshot(horizon, [anchor], [b_exact.cid, b_anchored.cid]);
+        let resubmit = compacted
+            .validate_and_filter_batch(vec![b_exact.clone(), b_anchored.clone()])
+            .expect("validate resubmit");
+        assert_eq!(resubmit.duplicates, 1);
+        assert!(resubmit.quarantined.is_empty());
+        assert_eq!(
+            resubmit.admitted.iter().map(|b| b.cid).collect::<Vec<_>>(),
+            vec![b_anchored.cid]
+        );
+        compacted.register_ingested_batch(&resubmit.admitted, &[]);
+        assert!(!compacted.rejected_cids.contains(&b_anchored.cid));
+        assert!(compacted.rejected_cids.contains(&b_exact.cid));
     }
 }

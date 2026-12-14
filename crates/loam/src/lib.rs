@@ -61,11 +61,11 @@ pub use loam_core::{
 };
 pub use loam_db::{
     CollectionSchema, CompactionReport, DEFAULT_REACTOR_BATCH_BLOCKS, DEFAULT_REACTOR_BATCH_WAIT,
-    DEFAULT_WAL_AUTOCHECKPOINT, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget, Document, FieldDef,
-    IndexDef, IngestReport, LoamAuthority, LoamAuthorityReader, LoamConfig, LoamDb, LoamError,
-    LoamReader, LoamSync, LoamTx, Query, QueryParams, ReactorIngestReport, ReactorStatus,
-    ReactorWorkerConfig, Reader, SyncConfig, SyncSession, SyncStats, WalCheckpointMode,
-    WalCheckpointStatus, WalSynchronous, Writer, generate_uuid_v7,
+    DEFAULT_WAL_AUTOCHECKPOINT, DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget, Document,
+    FastForwardReport, FieldDef, IndexDef, IngestReport, LoamAuthority, LoamAuthorityReader,
+    LoamConfig, LoamDb, LoamError, LoamReader, LoamSync, LoamTx, Query, QueryParams,
+    ReactorIngestReport, ReactorStatus, ReactorWorkerConfig, Reader, SyncConfig, SyncSession,
+    SyncStats, WalCheckpointMode, WalCheckpointStatus, WalSynchronous, Writer, generate_uuid_v7,
 };
 pub use loam_macros::collection;
 pub use rusqlite::{self, named_params, params};

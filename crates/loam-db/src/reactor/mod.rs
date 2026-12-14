@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use loam_core::{Cid, EventBlock, Hlc};
 use rusqlite::Connection;
 
-pub(crate) use self::dag::ReactorState;
+pub(crate) use self::dag::{ReactorState, ValidatedBatch};
 use self::materialize::materialize_batch_in_tx;
 use crate::error::LoamError;
 use crate::storage::{CollectionCatalog, DocMetaStore, RollbackCache};
@@ -183,7 +183,7 @@ impl ReactorShared {
     pub(crate) fn validate_and_filter_batch(
         &self,
         blocks: Vec<EventBlock>,
-    ) -> Result<(Vec<EventBlock>, usize), LoamError> {
+    ) -> Result<ValidatedBatch, LoamError> {
         self.lock_state()?.validate_and_filter_batch(blocks)
     }
 
@@ -194,12 +194,13 @@ impl ReactorShared {
 
     pub(crate) fn register_ingested_batch(
         &self,
-        blocks: &[EventBlock],
+        admitted: &[EventBlock],
+        quarantined_cids: &[Cid],
         wake_worker: bool,
     ) -> Result<(usize, usize, u64), LoamError> {
         let (ready, pending, should_wake) = {
             let mut guard = self.lock_state()?;
-            let (ready, pending) = guard.register_ingested_batch(blocks);
+            let (ready, pending) = guard.register_ingested_batch(admitted, quarantined_cids);
             // Wake the worker if new roots entered ReadyQueue OR if new pending descendants
             // extended an already-ready subgraph (which may now cross the immediate-flush threshold).
             let should_wake = wake_worker && (ready > 0 || (pending > 0 && guard.has_ready_work()));
@@ -227,18 +228,22 @@ impl ReactorShared {
 
     pub(crate) fn seed_anchors(
         &self,
+        horizon_hlc: Hlc,
         anchors: impl IntoIterator<Item = Cid>,
     ) -> Result<u64, LoamError> {
-        self.lock_state()?.seed_anchors(anchors);
+        self.lock_state()?.seed_anchors(horizon_hlc, anchors);
         self.bump_commit_gen()
     }
 
     pub(crate) fn reset_from_snapshot(
         &self,
+        horizon_hlc: Hlc,
         frontier: BTreeSet<Cid>,
         anchors: impl IntoIterator<Item = Cid>,
+        evicted_rejected: impl IntoIterator<Item = Cid>,
     ) -> Result<u64, LoamError> {
-        self.lock_state()?.reset_from_snapshot(anchors);
+        self.lock_state()?
+            .reset_from_snapshot(horizon_hlc, anchors, evicted_rejected);
         let mut commit = self.lock_commit_state()?;
         commit.frontier = frontier;
         commit.commit_gen = commit.commit_gen.wrapping_add(1);

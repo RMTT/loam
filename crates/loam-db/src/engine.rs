@@ -27,9 +27,10 @@ use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
     CollectionCatalog, DocMetaStore, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY,
-    check_storage_format_version, init_internal_tables, insert_history_block, load_frontier,
-    load_max_persisted_hlc, load_registered_schemas, promote_extra_fields_on_upgrade,
-    save_frontier, update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
+    check_storage_format_version, delete_rejected_block_in_tx, init_internal_tables,
+    insert_history_block, insert_rejected_block_in_tx, load_frontier, load_max_persisted_hlc,
+    load_registered_schemas, promote_extra_fields_on_upgrade, save_frontier,
+    update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
 };
 use crate::sync::{IngestReport, LoamSync};
 use crate::tx::LoamTx;
@@ -977,8 +978,11 @@ impl LoamDb {
         incoming: Vec<EventBlock>,
         wake_worker: bool,
     ) -> Result<(Vec<Cid>, ReactorIngestReport), LoamError> {
-        let (new_blocks, duplicates) = reactor.validate_and_filter_batch(incoming)?;
-        if new_blocks.is_empty() {
+        let validated = reactor.validate_and_filter_batch(incoming)?;
+        let duplicates = validated.duplicates;
+        let new_blocks = validated.admitted;
+        let quarantined = validated.quarantined;
+        if new_blocks.is_empty() && quarantined.is_empty() {
             return Ok((
                 Vec::new(),
                 ReactorIngestReport {
@@ -995,21 +999,27 @@ impl LoamDb {
         }
         let persist_res = (|| -> Result<(), LoamError> {
             let conn = &self.conn;
-            let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
-            let doc_meta = self
-                .cache
-                .doc_meta
-                .ensure_loaded(|| DocMetaStore::load(conn))?;
-
-            for block in &new_blocks {
-                let peer_id = doc_meta.intern_peer(conn, block.node_id)?;
-                insert_history_block(conn, &mut self.zstd_compressor, block, peer_id, false)?;
+            for (q_block, reason) in &quarantined {
+                insert_rejected_block_in_tx(conn, q_block, reason.as_str())?;
             }
-            insert_mst_keys_in_tx(
-                conn,
-                mst,
-                new_blocks.iter().map(|b| MstKey::new(b.hlc_ts, b.cid)),
-            )?;
+            if !new_blocks.is_empty() {
+                let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
+                let doc_meta = self
+                    .cache
+                    .doc_meta
+                    .ensure_loaded(|| DocMetaStore::load(conn))?;
+
+                for block in &new_blocks {
+                    delete_rejected_block_in_tx(conn, block.cid)?;
+                    let peer_id = doc_meta.intern_peer(conn, block.node_id)?;
+                    insert_history_block(conn, &mut self.zstd_compressor, block, peer_id, false)?;
+                }
+                insert_mst_keys_in_tx(
+                    conn,
+                    mst,
+                    new_blocks.iter().map(|b| MstKey::new(b.hlc_ts, b.cid)),
+                )?;
+            }
             Ok(())
         })();
 
@@ -1025,8 +1035,9 @@ impl LoamDb {
             self.cache.hlc.observe(block.hlc_ts);
             new_cids.push(block.cid);
         }
+        let quarantined_cids: Vec<Cid> = quarantined.iter().map(|(b, _)| b.cid).collect();
         let (ready, pending, next_gen) =
-            reactor.register_ingested_batch(&new_blocks, wake_worker)?;
+            reactor.register_ingested_batch(&new_blocks, &quarantined_cids, wake_worker)?;
         self.cache.seen_commit_gen = next_gen;
 
         Ok((

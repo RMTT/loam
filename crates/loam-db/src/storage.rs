@@ -6,7 +6,7 @@ use std::sync::Arc;
 use loam_core::codec::{decode_parents, encode_parents};
 use loam_core::{
     AUTHORITY_HORIZON_KEY, Cid, CoreError, DocOp, EventBlock, Hlc, HorizonState, LwwStamp, NodeId,
-    SnapshotBlock, Value, decode_snapshot_block,
+    SnapshotBlock, Value, decode_event_block, decode_snapshot_block, encode_event_block,
 };
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -619,6 +619,13 @@ pub(crate) fn init_internal_tables(conn: &Connection) -> Result<(), LoamError> {
                 frontier_blob BLOB NOT NULL,
                 anchors_blob BLOB NOT NULL,
                 snapshot_blob BLOB
+            ) STRICT;
+
+            CREATE TABLE IF NOT EXISTS _loam_rejected_log (
+                cid BLOB PRIMARY KEY NOT NULL,
+                hlc_ts BLOB NOT NULL,
+                block_blob BLOB NOT NULL,
+                reason TEXT NOT NULL
             ) STRICT;",
         )?;
         conn.execute(
@@ -1407,6 +1414,78 @@ pub(crate) fn load_latest_snapshot_anchors(conn: &Connection) -> Result<Vec<Cid>
     let mut out = decode_parents(&frontier_blob)?;
     out.extend(decode_parents(&anchors_blob)?);
     Ok(out)
+}
+
+pub(crate) fn insert_rejected_block_in_tx(
+    conn: &Connection,
+    block: &EventBlock,
+    reason: &str,
+) -> Result<(), LoamError> {
+    let block_blob = encode_event_block(block)?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR IGNORE INTO _loam_rejected_log (cid, hlc_ts, block_blob, reason)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    stmt.execute(params![
+        block.cid.0.as_slice(),
+        block.hlc_ts.to_bytes().as_slice(),
+        block_blob,
+        reason,
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn delete_rejected_block_in_tx(conn: &Connection, cid: Cid) -> Result<(), LoamError> {
+    let mut stmt = conn.prepare_cached("DELETE FROM _loam_rejected_log WHERE cid = ?1")?;
+    stmt.execute(params![cid.0.as_slice()])?;
+    Ok(())
+}
+
+pub(crate) fn load_rejected_blocks(conn: &Connection) -> Result<Vec<EventBlock>, LoamError> {
+    let mut stmt = conn.prepare(
+        "SELECT block_blob
+         FROM _loam_rejected_log
+         ORDER BY hlc_ts ASC, cid ASC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut blocks = Vec::new();
+    for row in rows {
+        blocks.push(decode_event_block(&row?)?);
+    }
+    Ok(blocks)
+}
+
+pub(crate) fn load_rejected_cids(conn: &Connection) -> Result<Vec<Cid>, LoamError> {
+    let mut stmt = conn.prepare("SELECT cid FROM _loam_rejected_log")?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut cids = Vec::new();
+    for row in rows {
+        cids.push(Cid::from_slice(&row?)?);
+    }
+    Ok(cids)
+}
+
+pub(crate) fn load_local_tentative_blocks(
+    conn: &Connection,
+    local_node_id: NodeId,
+) -> Result<Vec<EventBlock>, LoamError> {
+    let mut stmt = conn.prepare(
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+         FROM _loam_history_log h
+         JOIN _loam_peers p ON p.peer_id = h.peer_id
+         WHERE h.is_stable = 0 AND p.node_id = ?1
+         ORDER BY h.hlc_ts ASC, h.cid ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![local_node_id.0.as_slice()],
+        StoredHistoryRow::from_row,
+    )?;
+    let mut blocks = Vec::new();
+    for item in rows {
+        let (block, _) = decode_history_row(item?)?;
+        blocks.push(block);
+    }
+    Ok(blocks)
 }
 
 #[cfg(test)]

@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use loam_core::codec::decode_parents;
 use loam_core::{
-    AUTHORITY_HORIZON_KEY, AUTHORITY_SNAPSHOT_KEY, Cid, Hlc, HorizonState, LwwStamp, MstKey,
-    SNAPSHOT_WIRE_VERSION, SnapshotBlock, SnapshotCollection, SnapshotDocument, SnapshotField,
-    SnapshotMapEntry, SnapshotMeta, SnapshotStamp, encode_snapshot_block,
+    AUTHORITY_HORIZON_KEY, AUTHORITY_SNAPSHOT_KEY, Cid, EventBlock, Hlc, HorizonState, LwwStamp,
+    Mst, MstKey, SNAPSHOT_WIRE_VERSION, SnapshotBlock, SnapshotCollection, SnapshotDocument,
+    SnapshotField, SnapshotMapEntry, SnapshotMeta, SnapshotStamp, encode_snapshot_block,
 };
 use rusqlite::{Connection, params};
 
@@ -19,12 +19,28 @@ use crate::schema::{
 };
 use crate::storage::{
     CollectionCatalog, CollectionId, DocMetaStore, META_COMPACTED_ANCHORS, META_COMPACTED_FRONTIER,
-    load_compacted_cids, load_has_dormant, load_last_compacted_hlc, load_latest_snapshot_up_to,
+    insert_rejected_block_in_tx, load_compacted_cids, load_has_dormant, load_last_compacted_hlc,
+    load_latest_snapshot_up_to, load_local_tentative_blocks,
     load_stable_materialized_blocks_in_range, save_compacted_cids, save_frontier,
     save_last_compacted_hlc, update_inline_meta_row, upsert_meta_bytes, upsert_snapshot_row,
 };
 
 /// Summary returned by [`LoamAuthority::compact_to_horizon`].
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::Hlc;
+/// use loam_db::CompactionReport;
+///
+/// let report = CompactionReport {
+///     horizon_hlc: Hlc::new(1_000, 0),
+///     blocks_removed: 4,
+///     dormant_rows_removed: 1,
+///     boundary_anchors_retained: 2,
+/// };
+/// assert_eq!(report.blocks_removed, 4);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionReport {
     /// **Stability Horizon** cutoff applied by compaction.
@@ -35,6 +51,29 @@ pub struct CompactionReport {
     pub dormant_rows_removed: usize,
     /// Number of **Compacted Boundary Anchor**s retained for surviving post-horizon blocks.
     pub boundary_anchors_retained: usize,
+}
+
+/// Summary returned by [`LoamAuthority::fast_forward_to_snapshot`].
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::Hlc;
+/// use loam_db::FastForwardReport;
+///
+/// let report = FastForwardReport {
+///     horizon_hlc: Hlc::new(1_000, 0),
+///     evicted_blocks: Vec::new(),
+/// };
+/// assert!(report.evicted_blocks.is_empty());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastForwardReport {
+    /// **Stability Horizon** restored by the fast-forward **SnapshotBlock**.
+    pub horizon_hlc: Hlc,
+    /// Local **Tentative Event**s archived into `_loam_rejected_log` during fast-forward reset so
+    /// the host application can inspect or replay user intent cleanly above `horizon_hlc`.
+    pub evicted_blocks: Vec<EventBlock>,
 }
 
 impl LoamAuthority<'_> {
@@ -91,9 +130,9 @@ impl LoamAuthority<'_> {
                 }
                 let mst = db.mst.ensure_loaded(|| reload_mst(conn))?;
                 remove_mst_keys_in_tx(conn, mst, mst_keys)?;
-                let prev_compacted = load_last_compacted_hlc(conn)?;
-                save_last_compacted_hlc(conn, prev_compacted.max(horizon_hlc))?;
             }
+            let prev_compacted = load_last_compacted_hlc(conn)?;
+            save_last_compacted_hlc(conn, prev_compacted.max(horizon_hlc))?;
 
             let doc_meta = db
                 .cache
@@ -116,7 +155,7 @@ impl LoamAuthority<'_> {
 
         let mut seed_cids = frontier;
         seed_cids.extend(anchors);
-        let next_gen = self.db.reactor.seed_anchors(seed_cids)?;
+        let next_gen = self.db.reactor.seed_anchors(horizon_hlc, seed_cids)?;
         self.db.cache.seen_commit_gen = next_gen;
         Ok(report)
     }
@@ -226,102 +265,26 @@ impl LoamAuthority<'_> {
         snapshot: &SnapshotBlock,
         expected_sha256: [u8; 32],
     ) -> Result<(), LoamError> {
-        snapshot.validate()?;
-        let bytes = encode_snapshot_block(snapshot)?;
-        let actual_sha = snapshot.sha256()?;
-        if actual_sha != expected_sha256 {
-            return Err(LoamError::Authority(
-                "SnapshotBlock SHA-256 digest does not match expected_sha256".to_string(),
-            ));
-        }
-
-        for col in &snapshot.collections {
-            let (schema, _) = self.db.catalog.get_entry(&col.collection)?;
-            if !schema.replicated {
-                return Err(LoamError::InvalidSchema(format!(
-                    "cannot cold-start local-only Collection '{}' from SnapshotBlock",
-                    schema.name
-                )));
-            }
-        }
-
-        let horizon_state = HorizonState {
-            horizon_hlc: snapshot.horizon_hlc,
-            sealed_hlc: snapshot.horizon_hlc,
-            sealed_seq: 0,
-        };
-        let horizon_json = serde_json::to_string(&horizon_state)
-            .map_err(|e| LoamError::Authority(format!("failed to serialize HorizonState: {e}")))?;
-        let snap_meta = SnapshotMeta {
-            horizon_hlc: snapshot.horizon_hlc,
-            snapshot_sha256: expected_sha256,
-        };
-        let snap_meta_json = serde_json::to_string(&snap_meta)
-            .map_err(|e| LoamError::Authority(format!("failed to serialize SnapshotMeta: {e}")))?;
+        let (bytes, horizon_json, snap_meta_json) =
+            prepare_verified_snapshot(snapshot, expected_sha256, &self.db.catalog)?;
 
         let (empty_mst, frontier_set) = self.with_authority_write_tx(|db| {
             let conn = &db.conn;
             ensure_clean_cold_start_replica(conn, &db.catalog)?;
-
             let doc_meta = db
                 .cache
                 .doc_meta
                 .ensure_loaded(|| DocMetaStore::load(conn))?;
-
-            for col in &snapshot.collections {
-                let (schema, entry) = db.catalog.get_entry(&col.collection)?;
-                for sdoc in &col.documents {
-                    let state = doc_state_from_snapshot_doc(sdoc);
-                    let summary = state.evaluate(schema);
-                    if summary.is_live {
-                        let live_stamps = state.to_live_stamps(schema);
-                        let inline_meta =
-                            doc_meta.encode_inline_stamps(conn, &live_stamps, schema)?;
-                        entry.upsert_live_doc(conn, schema, &sdoc.doc_id, &inline_meta, &state)?;
-                    } else {
-                        let state_bytes = state.to_bytes()?;
-                        doc_meta.upsert_dormant_row(
-                            conn,
-                            entry.id,
-                            &sdoc.doc_id,
-                            summary,
-                            &state_bytes,
-                        )?;
-                    }
-                }
-            }
-
-            let empty_mst = reset_mst_empty_in_tx(conn)?;
-            let frontier_set: BTreeSet<Cid> = snapshot.frontier.iter().copied().collect();
-            save_frontier(conn, &frontier_set)?;
-            save_compacted_cids(conn, META_COMPACTED_FRONTIER, &snapshot.frontier)?;
-            save_compacted_cids(conn, META_COMPACTED_ANCHORS, &snapshot.boundary_anchors)?;
-            save_last_compacted_hlc(conn, snapshot.horizon_hlc)?;
-            upsert_snapshot_row(
+            project_snapshot_in_tx(
                 conn,
-                snapshot.horizon_hlc,
+                &db.catalog,
+                doc_meta,
+                snapshot,
                 expected_sha256,
-                &snapshot.frontier,
-                &snapshot.boundary_anchors,
-                Some(&bytes),
-            )?;
-            upsert_meta_bytes(conn, META_LAST_PULLED_SEQ, &0u64.to_be_bytes())?;
-
-            for (key, val) in [
-                (AUTHORITY_HORIZON_KEY, horizon_json.as_str()),
-                (AUTHORITY_SNAPSHOT_KEY, snap_meta_json.as_str()),
-            ] {
-                conn.execute(
-                    "INSERT INTO _loam_authority (key, version, deleted, value)
-                     VALUES (?1, 0, 0, ?2)
-                     ON CONFLICT(key) DO UPDATE SET
-                         deleted = 0,
-                         value = excluded.value",
-                    params![key, val],
-                )?;
-            }
-
-            Ok((empty_mst, frontier_set))
+                &bytes,
+                &horizon_json,
+                &snap_meta_json,
+            )
         })?;
 
         self.db.mst.replace(empty_mst);
@@ -329,10 +292,200 @@ impl LoamAuthority<'_> {
         self.db.cache.hlc.observe(snapshot.horizon_hlc);
         let mut anchors = snapshot.frontier.clone();
         anchors.extend_from_slice(&snapshot.boundary_anchors);
-        let next_gen = self.db.reactor.reset_from_snapshot(frontier_set, anchors)?;
+        let next_gen = self.db.reactor.reset_from_snapshot(
+            snapshot.horizon_hlc,
+            frontier_set,
+            anchors,
+            std::iter::empty(),
+        )?;
         self.db.cache.seen_commit_gen = next_gen;
         Ok(())
     }
+
+    /// Force-fast-forwards an evicted or lagging replica to a verified [`SnapshotBlock`],
+    /// archiving local unratified **Tentative Event**s into `_loam_rejected_log` and returning
+    /// them in [`FastForwardReport`], resetting replicated **Present Table**s,
+    /// `_loam_dormant_state`, `_loam_history_log`, **MST**, `PendingPool`, and
+    /// `authority_last_pulled_seq = 0` while preserving `replicated = false` collections and
+    /// existing `_loam_authority` app KV records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] atomically without mutating database state if `snapshot` fails
+    /// validation or SHA-256 verification, has `snapshot.horizon_hlc` older than the replica's
+    /// current horizon, or references an unregistered or local-only **Collection**.
+    pub fn fast_forward_to_snapshot(
+        &mut self,
+        snapshot: &SnapshotBlock,
+        expected_sha256: [u8; 32],
+    ) -> Result<FastForwardReport, LoamError> {
+        let (bytes, horizon_json, snap_meta_json) =
+            prepare_verified_snapshot(snapshot, expected_sha256, &self.db.catalog)?;
+        let local_node_id = self.db.config().node_id;
+
+        let (empty_mst, frontier_set, evicted_blocks) = self.with_authority_write_tx(|db| {
+            let conn = &db.conn;
+            let current_horizon = read_horizon_row(conn)?
+                .1
+                .map_or(Hlc::ZERO, |h| h.horizon_hlc)
+                .max(load_last_compacted_hlc(conn)?);
+            if snapshot.horizon_hlc < current_horizon {
+                return Err(LoamError::Authority(format!(
+                    "fast_forward_to_snapshot horizon {:?} is older than current horizon {:?}",
+                    snapshot.horizon_hlc, current_horizon
+                )));
+            }
+
+            let evicted_blocks = load_local_tentative_blocks(conn, local_node_id)?;
+            for block in &evicted_blocks {
+                insert_rejected_block_in_tx(conn, block, "fast_forward_evicted")?;
+            }
+
+            for schema in db.catalog.schemas().values().filter(|s| s.replicated) {
+                let sql = format!("DELETE FROM \"{}\"", schema.name);
+                conn.execute(&sql, [])?;
+            }
+            conn.execute("DELETE FROM _loam_dormant_state", [])?;
+            conn.execute("DELETE FROM _loam_history_log", [])?;
+
+            let doc_meta = db
+                .cache
+                .doc_meta
+                .ensure_loaded(|| DocMetaStore::load(conn))?;
+            doc_meta.has_dormant = false;
+
+            let (empty_mst, frontier_set) = project_snapshot_in_tx(
+                conn,
+                &db.catalog,
+                doc_meta,
+                snapshot,
+                expected_sha256,
+                &bytes,
+                &horizon_json,
+                &snap_meta_json,
+            )?;
+            Ok((empty_mst, frontier_set, evicted_blocks))
+        })?;
+
+        self.db.mst.replace(empty_mst);
+        self.db.cache.frontier = frontier_set.clone();
+        self.db.cache.hlc.observe(snapshot.horizon_hlc);
+        let mut anchors = snapshot.frontier.clone();
+        anchors.extend_from_slice(&snapshot.boundary_anchors);
+        let evicted_cids: Vec<Cid> = evicted_blocks.iter().map(|b| b.cid).collect();
+        let next_gen = self.db.reactor.reset_from_snapshot(
+            snapshot.horizon_hlc,
+            frontier_set,
+            anchors,
+            evicted_cids,
+        )?;
+        self.db.cache.seen_commit_gen = next_gen;
+
+        Ok(FastForwardReport {
+            horizon_hlc: snapshot.horizon_hlc,
+            evicted_blocks,
+        })
+    }
+}
+
+fn prepare_verified_snapshot(
+    snapshot: &SnapshotBlock,
+    expected_sha256: [u8; 32],
+    catalog: &CollectionCatalog,
+) -> Result<(Vec<u8>, String, String), LoamError> {
+    snapshot.validate()?;
+    let bytes = encode_snapshot_block(snapshot)?;
+    let actual_sha = snapshot.sha256()?;
+    if actual_sha != expected_sha256 {
+        return Err(LoamError::Authority(
+            "SnapshotBlock SHA-256 digest does not match expected_sha256".to_string(),
+        ));
+    }
+
+    for col in &snapshot.collections {
+        let (schema, _) = catalog.get_entry(&col.collection)?;
+        if !schema.replicated {
+            return Err(LoamError::InvalidSchema(format!(
+                "cannot load local-only Collection '{}' from SnapshotBlock",
+                schema.name
+            )));
+        }
+    }
+
+    let horizon_state = HorizonState {
+        horizon_hlc: snapshot.horizon_hlc,
+        sealed_hlc: snapshot.horizon_hlc,
+        sealed_seq: 0,
+    };
+    let horizon_json = serde_json::to_string(&horizon_state)
+        .map_err(|e| LoamError::Authority(format!("failed to serialize HorizonState: {e}")))?;
+    let snap_meta = SnapshotMeta {
+        horizon_hlc: snapshot.horizon_hlc,
+        snapshot_sha256: expected_sha256,
+    };
+    let snap_meta_json = serde_json::to_string(&snap_meta)
+        .map_err(|e| LoamError::Authority(format!("failed to serialize SnapshotMeta: {e}")))?;
+    Ok((bytes, horizon_json, snap_meta_json))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_snapshot_in_tx(
+    conn: &Connection,
+    catalog: &CollectionCatalog,
+    doc_meta: &mut DocMetaStore,
+    snapshot: &SnapshotBlock,
+    expected_sha256: [u8; 32],
+    bytes: &[u8],
+    horizon_json: &str,
+    snap_meta_json: &str,
+) -> Result<(Mst, BTreeSet<Cid>), LoamError> {
+    for col in &snapshot.collections {
+        let (schema, entry) = catalog.get_entry(&col.collection)?;
+        for sdoc in &col.documents {
+            let state = doc_state_from_snapshot_doc(sdoc);
+            let summary = state.evaluate(schema);
+            if summary.is_live {
+                let live_stamps = state.to_live_stamps(schema);
+                let inline_meta = doc_meta.encode_inline_stamps(conn, &live_stamps, schema)?;
+                entry.upsert_live_doc(conn, schema, &sdoc.doc_id, &inline_meta, &state)?;
+            } else {
+                let state_bytes = state.to_bytes()?;
+                doc_meta.upsert_dormant_row(conn, entry.id, &sdoc.doc_id, summary, &state_bytes)?;
+            }
+        }
+    }
+
+    let empty_mst = reset_mst_empty_in_tx(conn)?;
+    let frontier_set: BTreeSet<Cid> = snapshot.frontier.iter().copied().collect();
+    save_frontier(conn, &frontier_set)?;
+    save_compacted_cids(conn, META_COMPACTED_FRONTIER, &snapshot.frontier)?;
+    save_compacted_cids(conn, META_COMPACTED_ANCHORS, &snapshot.boundary_anchors)?;
+    save_last_compacted_hlc(conn, snapshot.horizon_hlc)?;
+    upsert_snapshot_row(
+        conn,
+        snapshot.horizon_hlc,
+        expected_sha256,
+        &snapshot.frontier,
+        &snapshot.boundary_anchors,
+        Some(bytes),
+    )?;
+    upsert_meta_bytes(conn, META_LAST_PULLED_SEQ, &0u64.to_be_bytes())?;
+
+    for (key, val) in [
+        (AUTHORITY_HORIZON_KEY, horizon_json),
+        (AUTHORITY_SNAPSHOT_KEY, snap_meta_json),
+    ] {
+        conn.execute(
+            "INSERT INTO _loam_authority (key, version, deleted, value)
+             VALUES (?1, 0, 0, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                 deleted = 0,
+                 value = excluded.value",
+            params![key, val],
+        )?;
+    }
+    doc_meta.has_dormant = load_has_dormant(conn)?;
+    Ok((empty_mst, frontier_set))
 }
 
 fn ensure_clean_cold_start_replica(
@@ -1061,5 +1214,69 @@ mod tests {
             .export_snapshot()
             .expect_err("cannot export snapshot without base snapshot or pre-horizon history");
         assert!(matches!(missing_hist_err, LoamError::Authority(_)));
+    }
+
+    #[test]
+    fn fast_forward_to_snapshot_rejects_bad_sha256_or_older_horizon_atomically_without_mutation() {
+        let mut db = LoamDb::open_in_memory(NodeId([0x01; 32])).expect("open");
+        db.register_collection(&CollectionSchema::new("items").field(FieldDef::new(
+            "title",
+            FieldType::Text,
+            false,
+        )))
+        .expect("register");
+        db.put(
+            &Id::raw("items", "local-item"),
+            &Fields::new().set("title", "KeepMe"),
+        )
+        .expect("put local");
+        db.authority()
+            .apply_horizon(HorizonState {
+                horizon_hlc: Hlc::new(2_000, 0),
+                sealed_hlc: Hlc::new(2_000, 0),
+                sealed_seq: 0,
+            })
+            .expect("apply 2000");
+
+        let newer_snap = SnapshotBlock {
+            version: SNAPSHOT_WIRE_VERSION,
+            horizon_hlc: Hlc::new(2_500, 0),
+            frontier: vec![Cid([0xAA; 32])],
+            boundary_anchors: Vec::new(),
+            collections: Vec::new(),
+        };
+        let wrong_sha_err = db
+            .authority()
+            .fast_forward_to_snapshot(&newer_snap, [0xFF; 32])
+            .expect_err("bad sha256 must fail");
+        assert!(matches!(wrong_sha_err, LoamError::Authority(_)));
+
+        let older_snap = SnapshotBlock {
+            version: SNAPSHOT_WIRE_VERSION,
+            horizon_hlc: Hlc::new(1_500, 0),
+            frontier: vec![Cid([0xBB; 32])],
+            boundary_anchors: Vec::new(),
+            collections: Vec::new(),
+        };
+        let older_sha = older_snap.sha256().expect("older sha");
+        let older_err = db
+            .authority()
+            .fast_forward_to_snapshot(&older_snap, older_sha)
+            .expect_err("older horizon must fail");
+        assert!(matches!(older_err, LoamError::Authority(_)));
+
+        // Local state, horizon, and rejected log remain completely unmutated.
+        assert_eq!(
+            db.get(&Id::raw("items", "local-item"))
+                .unwrap()
+                .unwrap()
+                .get("title"),
+            Some(&Value::Text("KeepMe".to_string()))
+        );
+        assert_eq!(
+            db.authority().horizon().unwrap().unwrap().horizon_hlc,
+            Hlc::new(2_000, 0)
+        );
+        assert!(db.authority().rejected_blocks().unwrap().is_empty());
     }
 }

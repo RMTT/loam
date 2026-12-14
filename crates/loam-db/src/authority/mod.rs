@@ -18,11 +18,12 @@ use crate::schema::{
 };
 use crate::storage::{
     CollectionCatalog, DocMetaStore, delete_meta_keys, load_history_blocks_after_hlc,
-    load_meta_bytes, update_inline_meta_row, upsert_meta_bytes, with_immediate_tx,
+    load_meta_bytes, load_rejected_blocks, update_inline_meta_row, upsert_meta_bytes,
+    with_immediate_tx,
 };
 use crate::sync::IngestReport;
 
-pub use snapshot::CompactionReport;
+pub use snapshot::{CompactionReport, FastForwardReport};
 
 const META_AUTHORITY_ID: &str = "authority_id";
 const META_LAST_PULLED_SEQ: &str = "authority_last_pulled_seq";
@@ -153,6 +154,16 @@ impl<'a> LoamAuthorityReader<'a> {
         read_last_pulled_seq(self.conn)
     }
 
+    /// Returns all quarantined and fast-forward-archived **EventBlock**s persisted in
+    /// `_loam_rejected_log` in ascending `(hlc_ts, cid)` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if `_loam_rejected_log` cannot be queried or decoded.
+    pub fn rejected_blocks(&self) -> Result<Vec<EventBlock>, LoamError> {
+        load_rejected_blocks(self.conn)
+    }
+
     /// Returns the highest `version` currently stored in `_loam_authority` (`0` when empty),
     /// suitable as `since_version` for incremental `GET /v1/authority/consensus/kv` polling.
     ///
@@ -250,6 +261,16 @@ impl<'a> LoamAuthority<'a> {
     /// Returns [`LoamError`] if `_loam_meta` cannot be read or contains malformed cursor bytes.
     pub fn last_pulled_seq(&self) -> Result<u64, LoamError> {
         self.as_reader().last_pulled_seq()
+    }
+
+    /// Returns all quarantined and fast-forward-archived **EventBlock**s persisted in
+    /// `_loam_rejected_log` in ascending `(hlc_ts, cid)` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError`] if `_loam_rejected_log` cannot be queried or decoded.
+    pub fn rejected_blocks(&self) -> Result<Vec<EventBlock>, LoamError> {
+        self.as_reader().rejected_blocks()
     }
 
     /// Returns the highest `version` currently stored in `_loam_authority` (`0` when empty).

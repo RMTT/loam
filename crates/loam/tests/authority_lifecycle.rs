@@ -14,6 +14,12 @@ struct Task {
     votes: i64,
 }
 
+#[collection("local_drafts", replicated = false)]
+#[derive(Debug, Clone, PartialEq)]
+struct LocalDraft {
+    note: String,
+}
+
 fn run_rbsr_sync(initiator: &mut LoamDb, responder: &mut LoamDb) {
     let (mut init_sess, first_msg) = initiator.sync().initiate().expect("init hello");
     let mut resp_sess = responder.sync().responder();
@@ -513,5 +519,294 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
             .value
             .as_deref(),
         Some("\"production\"")
+    );
+}
+
+#[test]
+fn stale_branch_quarantine_evicted_node_detection_and_forced_fast_forward_rejoin() {
+    let dir = tempdir().expect("tempdir");
+    let clock_a = Arc::new(ManualClock::new(1_000));
+    let clock_b = Arc::new(ManualClock::new(1_000));
+    let clock_c = Arc::new(ManualClock::new(1_000));
+    let node_a = NodeId([0xA1; 32]);
+    let node_b = NodeId([0xB2; 32]);
+    let node_c = NodeId([0xC3; 32]);
+
+    let mut db_a = LoamDb::open_with_config(
+        dir.path().join("ff-a.sqlite"),
+        LoamConfig::new(node_a).with_clock(Arc::clone(&clock_a)),
+    )
+    .expect("open a");
+    let mut db_b = LoamDb::open_with_config(
+        dir.path().join("ff-b.sqlite"),
+        LoamConfig::new(node_b).with_clock(Arc::clone(&clock_b)),
+    )
+    .expect("open b");
+    let mut db_c = LoamDb::open_with_config(
+        dir.path().join("ff-c.sqlite"),
+        LoamConfig::new(node_c).with_clock(Arc::clone(&clock_c)),
+    )
+    .expect("open c");
+    for db in [&mut db_a, &mut db_b, &mut db_c] {
+        db.register::<Task>().expect("register Task");
+    }
+    db_c.register::<LocalDraft>().expect("register LocalDraft");
+
+    let mut auth = AuthorityService::new("auth-cluster-ff", None, Arc::clone(&clock_a) as _);
+    let auth_id = auth.status().authority_id;
+    for db in [&mut db_a, &mut db_b, &mut db_c] {
+        db.authority().pin_authority_id(&auth_id).expect("pin");
+    }
+
+    for (node_id, db) in [
+        (node_a, &mut db_a),
+        (node_b, &mut db_b),
+        (node_c, &mut db_c),
+    ] {
+        let resp = auth
+            .join_node(node_id, &db.authority().prepare_join().unwrap())
+            .expect("join");
+        db.authority().apply_join(&resp).expect("apply join");
+    }
+
+    // 1. Sync initial pre-horizon task `t-0` across A, B, and C, then C goes offline.
+    db_a.put(
+        &Task::id("t-0"),
+        &Task {
+            title: "SharedBase".to_string(),
+            votes: 1,
+        },
+    )
+    .expect("put t-0");
+    let base_push = db_a.authority().prepare_push().unwrap().unwrap();
+    auth.push_blocks(&base_push).expect("push t-0");
+    for db in [&mut db_a, &mut db_b, &mut db_c] {
+        let pull = auth
+            .pull_blocks(db.authority().last_pulled_seq().unwrap(), 64)
+            .expect("pull base");
+        db.authority()
+            .apply_relay_blocks(&pull)
+            .expect("apply base");
+    }
+
+    // Offline C produces local tentative replicated branch (`t-offline-c` at 1_200, plus chained
+    // `t-offline-c-child` at 1_650) AND local-only `LocalDraft`.
+    clock_c.set_ms(1_200);
+    db_c.put(
+        &Task::id("t-offline-c"),
+        &Task {
+            title: "OfflineIntent".to_string(),
+            votes: 42,
+        },
+    )
+    .expect("put offline c");
+    clock_c.set_ms(1_650);
+    db_c.put(
+        &Task::id("t-offline-c-child"),
+        &Task {
+            title: "OfflineChild".to_string(),
+            votes: 43,
+        },
+    )
+    .expect("put offline c child");
+    db_c.put(
+        &LocalDraft::id("d-keep"),
+        &LocalDraft {
+            note: "MustSurviveFastForward".to_string(),
+        },
+    )
+    .expect("put local draft");
+    let offline_blocks_c = db_c
+        .sync()
+        .export_since(&db_a.sync().frontier())
+        .expect("export offline c");
+    assert_eq!(offline_blocks_c.len(), 2);
+
+    // 2. Evict long-offline C on Authority; A & B advance horizon to 1_450, push a post-horizon
+    //    delta `t-post-b` (1_600), export + upload SnapshotBlock (pruning <= 1_450), and A compacts.
+    auth.remove_node(node_c).expect("evict c");
+    clock_a.set_ms(1_450);
+    db_a.put(
+        &Task::id("t-pre-a"),
+        &Task {
+            title: "PreCompacted".to_string(),
+            votes: 2,
+        },
+    )
+    .expect("put pre a");
+    auth.push_blocks(&db_a.authority().prepare_push().unwrap().unwrap())
+        .expect("push pre a");
+    let pull_a1 = auth
+        .pull_blocks(db_a.authority().last_pulled_seq().unwrap(), 64)
+        .unwrap();
+    db_a.authority().apply_relay_blocks(&pull_a1).unwrap();
+    let pull_b1 = auth
+        .pull_blocks(db_b.authority().last_pulled_seq().unwrap(), 64)
+        .unwrap();
+    db_b.authority().apply_relay_blocks(&pull_b1).unwrap();
+
+    auth.ack(&ConsensusAckRequest {
+        node_id: node_a,
+        pushed_hlc: Hlc::new(1_450, 0),
+        pulled_seq: 2,
+    })
+    .expect("ack a");
+    let ack_b = auth
+        .ack(&db_b.authority().prepare_ack().unwrap())
+        .expect("ack b");
+    let horizon_1450 = Hlc::new(1_450, 0);
+    assert_eq!(ack_b.horizon.horizon_hlc, horizon_1450);
+    db_a.authority().apply_horizon(ack_b.horizon).unwrap();
+    db_b.authority().apply_horizon(ack_b.horizon).unwrap();
+
+    // Create post-horizon block on B (`t-post-b` at 1_600, rooted in pre-horizon frontier anchor)
+    // and push it to the Authority before A exports and compacts.
+    clock_b.set_ms(1_600);
+    db_b.put(
+        &Task::id("t-post-b"),
+        &Task {
+            title: "PostFromB".to_string(),
+            votes: 10,
+        },
+    )
+    .expect("put post b");
+    auth.push_blocks(&db_b.authority().prepare_push().unwrap().unwrap())
+        .expect("push post b");
+
+    let snap_1450 = db_a.authority().export_snapshot().expect("export 1450");
+    let snap_bytes = encode_snapshot_block(&snap_1450).expect("encode 1450");
+    let snap_meta = auth
+        .upload_snapshot(
+            horizon_1450,
+            &SnapshotUploadRequest {
+                snapshot: snap_bytes,
+            },
+        )
+        .expect("upload 1450");
+    db_a.authority().compact_to_horizon().expect("compact a");
+
+    // 3. Compacted A receives evicted C's stale branch alongside B's valid anchored post-horizon
+    //    block: stale branch quarantines cleanly without entering PendingPool while `t-post-b`
+    //    materializes immediately.
+    let pull_a2 = auth
+        .pull_blocks(db_a.authority().last_pulled_seq().unwrap(), 64)
+        .unwrap();
+    assert_eq!(pull_a2.blocks.len(), 1);
+    let valid_b_block = pull_a2.blocks[0].decode_event_block().unwrap();
+    let mut mixed_p2p = offline_blocks_c.clone();
+    mixed_p2p.push(valid_b_block);
+    let ingest_rep = db_a
+        .sync()
+        .load_blocks(mixed_p2p)
+        .expect("load mixed p2p on compacted a");
+    assert_eq!(ingest_rep.applied, 1);
+    assert_eq!(ingest_rep.pending, 0);
+    assert_eq!(db_a.reactor_status().pending, 0);
+    assert_eq!(
+        db_a.get(&Task::id("t-post-b")).unwrap().unwrap().title,
+        "PostFromB"
+    );
+    assert!(db_a.get(&Task::id("t-offline-c")).unwrap().is_none());
+    assert!(db_a.get(&Task::id("t-offline-c-child")).unwrap().is_none());
+    assert_eq!(
+        db_a.authority().rejected_blocks().unwrap(),
+        offline_blocks_c
+    );
+
+    // Sync `authority_last_pulled_seq` on A as well.
+    db_a.authority().apply_relay_blocks(&pull_a2).unwrap();
+
+    // 4. Evicted C gets `409 node_evicted` on relay push & consensus ack, downloads latest
+    //    SnapshotBlock, verifies sha256, runs `fast_forward_to_snapshot`, inspects evicted blocks,
+    //    preserves `LocalDraft`, pulls surviving deltas from `after_seq = 0`, replays user intent at
+    //    a fresh HLC (> 1_450), re-joins, and converges with A and B.
+    let push_err = auth
+        .push_blocks(&db_c.authority().prepare_push().unwrap().unwrap())
+        .expect_err("evicted push must fail");
+    assert_eq!(push_err.http_status(), 409);
+    assert_eq!(push_err.error.code, "node_evicted");
+
+    let ack_err = auth
+        .ack(&db_c.authority().prepare_ack().unwrap())
+        .expect_err("evicted ack must fail");
+    assert_eq!(ack_err.http_status(), 409);
+    assert_eq!(ack_err.error.code, "node_evicted");
+
+    let dl = auth.latest_snapshot().expect("dl snapshot");
+    assert_eq!(dl.snapshot_sha256, snap_meta.snapshot_sha256);
+    let dl_snap = decode_snapshot_block(&dl.snapshot).expect("decode snapshot");
+    let ff = db_c
+        .authority()
+        .fast_forward_to_snapshot(&dl_snap, dl.snapshot_sha256)
+        .expect("fast forward c");
+    assert_eq!(ff.horizon_hlc, horizon_1450);
+    assert_eq!(ff.evicted_blocks.len(), 2);
+    assert_eq!(
+        db_c.authority().rejected_blocks().unwrap(),
+        ff.evicted_blocks
+    );
+    assert_eq!(db_c.authority().last_pulled_seq().unwrap(), 0);
+    assert_eq!(
+        db_c.get(&LocalDraft::id("d-keep")).unwrap().unwrap().note,
+        "MustSurviveFastForward"
+    );
+
+    let pull_c = auth.pull_blocks(0, 64).expect("pull surviving after ff");
+    db_c.authority()
+        .apply_relay_blocks(&pull_c)
+        .expect("apply pull c");
+    let kv_c = auth.list_kv(None, None);
+    db_c.authority()
+        .apply_records(&kv_c.records)
+        .expect("apply kv c");
+
+    // Replay evicted intent (`t-offline-c`) at a fresh HLC above `horizon_1450`, then re-join and
+    // push so all active replicas converge cleanly.
+    clock_c.set_ms(1_700);
+    db_c.put(
+        &Task::id("t-offline-c"),
+        &Task {
+            title: "ReplayedOfflineC".to_string(),
+            votes: 99,
+        },
+    )
+    .expect("replay offline intent");
+    let rejoin_c = auth
+        .join_node(node_c, &db_c.authority().prepare_join().unwrap())
+        .expect("rejoin c");
+    db_c.authority()
+        .apply_join(&rejoin_c)
+        .expect("apply rejoin c");
+    auth.push_blocks(&db_c.authority().prepare_push().unwrap().unwrap())
+        .expect("push replayed c");
+
+    for db in [&mut db_a, &mut db_b, &mut db_c] {
+        let pull = auth
+            .pull_blocks(db.authority().last_pulled_seq().unwrap(), 64)
+            .expect("final pull");
+        db.authority()
+            .apply_relay_blocks(&pull)
+            .expect("apply final pull");
+    }
+
+    assert_eq!(
+        db_a.get(&Task::id("t-offline-c")).unwrap().unwrap().title,
+        "ReplayedOfflineC"
+    );
+    assert_eq!(
+        db_c.get(&Task::id("t-post-b")).unwrap().unwrap().title,
+        "PostFromB"
+    );
+    assert_eq!(
+        db_c.get(&LocalDraft::id("d-keep")).unwrap().unwrap().note,
+        "MustSurviveFastForward"
+    );
+    assert_eq!(
+        db_a.sync_root_hash().unwrap(),
+        db_c.sync_root_hash().unwrap()
+    );
+    assert_eq!(
+        db_a.get(&Task::id("t-pre-a")).unwrap().unwrap(),
+        db_b.get(&Task::id("t-pre-a")).unwrap().unwrap()
     );
 }

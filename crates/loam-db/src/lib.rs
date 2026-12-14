@@ -39,7 +39,7 @@ pub mod sync;
 /// Transactional [`LoamTx`] handle supporting key-addressed CRUD, savepoints, and raw SQL.
 pub mod tx;
 
-pub use authority::{CompactionReport, LoamAuthority, LoamAuthorityReader};
+pub use authority::{CompactionReport, FastForwardReport, LoamAuthority, LoamAuthorityReader};
 pub use doc_state::{DocMetaSummary, DocStamps, FieldStamp, InlineMetaRow, PeerId};
 pub use document::{Doc, Document, generate_uuid_v7};
 pub use engine::{
