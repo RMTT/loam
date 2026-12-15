@@ -70,14 +70,11 @@ impl MstStore for SqliteMstStore<'_> {
 }
 
 /// Initializes `_mst_nodes` and ensures the packed `'mst_meta'` entry exists in `_loam_meta`
-/// (idempotent).
+/// (idempotent; assumes `_loam_meta` has already been created by
+/// [`crate::storage::init_internal_tables`]).
 pub(crate) fn init_mst_tables(conn: &Connection) -> Result<(), LoamError> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _loam_meta (
-            key TEXT PRIMARY KEY NOT NULL,
-            value BLOB NOT NULL
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS _mst_nodes (
+        "CREATE TABLE IF NOT EXISTS _mst_nodes (
             id INTEGER PRIMARY KEY,
             level INTEGER NOT NULL,
             hash BLOB NOT NULL,
@@ -367,7 +364,7 @@ mod tests {
 
     fn setup_conn() -> Connection {
         let conn = Connection::open_in_memory().expect("open memory");
-        init_mst_tables(&conn).expect("init mst tables");
+        crate::storage::init_internal_tables(&conn).expect("init internal tables");
         conn
     }
 
@@ -458,22 +455,6 @@ mod tests {
     #[test]
     fn remove_mst_keys_in_tx_prunes_unreachable_nodes_and_matches_rebuild_mst() {
         let conn = setup_conn();
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS _loam_peers (
-                peer_id INTEGER PRIMARY KEY,
-                node_id BLOB NOT NULL UNIQUE
-            ) STRICT;
-            CREATE TABLE IF NOT EXISTS _loam_history_log (
-                cid BLOB PRIMARY KEY NOT NULL,
-                parents_blob BLOB NOT NULL,
-                ops_blob BLOB NOT NULL,
-                hlc_ts BLOB NOT NULL,
-                peer_id INTEGER NOT NULL,
-                is_stable INTEGER NOT NULL DEFAULT 0,
-                is_materialized INTEGER NOT NULL DEFAULT 0
-            ) STRICT;",
-        )
-        .expect("history table");
 
         let mut mst = reload_mst(&conn).expect("load mst");
         let keys: Vec<MstKey> = (1..=64u8)
