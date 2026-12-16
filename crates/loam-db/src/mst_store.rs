@@ -213,21 +213,11 @@ pub(crate) fn read_mst_range_snapshot(
     lower: Option<MstKey>,
     upper: Option<MstKey>,
 ) -> Result<Vec<MstRangeEntry>, LoamError> {
-    struct ReadTxGuard<'a>(&'a Connection);
-    impl Drop for ReadTxGuard<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.execute_batch("ROLLBACK;");
-        }
-    }
-
-    conn.execute_batch("BEGIN DEFERRED;")?;
-    let guard = ReadTxGuard(conn);
-    let mut mst = reload_mst(conn)?;
-    let mut store = SqliteMstStore::new(conn);
-    let rows = mst.range_with_node_meta(&mut store, lower, upper)?;
-    conn.execute_batch("COMMIT;")?;
-    std::mem::forget(guard);
-    Ok(rows)
+    crate::storage::with_deferred_tx(conn, |conn| {
+        let mut mst = reload_mst(conn)?;
+        let mut store = SqliteMstStore::new(conn);
+        Ok(mst.range_with_node_meta(&mut store, lower, upper)?)
+    })
 }
 
 /// Persists an [`MstFlushDelta`] into `_mst_nodes` and `_loam_meta['mst_meta']` inside the active
@@ -277,16 +267,7 @@ fn persist_meta(conn: &Connection, meta: MstMeta) -> Result<(), LoamError> {
 }
 
 fn try_load_healthy_mst(conn: &Connection) -> Result<Option<Mst>, LoamError> {
-    struct ReadTxGuard<'a>(&'a Connection);
-    impl Drop for ReadTxGuard<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.execute_batch("ROLLBACK;");
-        }
-    }
-
-    conn.execute_batch("BEGIN DEFERRED;")?;
-    let guard = ReadTxGuard(conn);
-    let res = (|| -> Result<Option<Mst>, LoamError> {
+    crate::storage::with_deferred_tx(conn, |conn| {
         let (log_count_i64, log_max_hlc_blob): (i64, Option<Vec<u8>>) = conn.query_row(
             "SELECT COUNT(*), MAX(hlc_ts) FROM _loam_history_log",
             [],
@@ -338,10 +319,7 @@ fn try_load_healthy_mst(conn: &Connection) -> Result<Option<Mst>, LoamError> {
                 }
             }
         }
-    })();
-    conn.execute_batch("COMMIT;")?;
-    std::mem::forget(guard);
-    res
+    })
 }
 
 fn load_meta_row(conn: &Connection) -> Result<Option<MstMeta>, LoamError> {

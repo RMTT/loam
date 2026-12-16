@@ -270,26 +270,48 @@ impl CollectionCatalog {
     }
 }
 
+fn with_tx<T>(
+    conn: &Connection,
+    begin_sql: &str,
+    f: impl FnOnce(&Connection) -> Result<T, LoamError>,
+) -> Result<T, LoamError> {
+    struct TxGuard<'a> {
+        conn: &'a Connection,
+        active: bool,
+    }
+
+    impl Drop for TxGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+            }
+        }
+    }
+
+    conn.execute_batch(begin_sql)?;
+    let mut guard = TxGuard { conn, active: true };
+    let val = f(conn)?;
+    conn.execute_batch("COMMIT;")?;
+    guard.active = false;
+    Ok(val)
+}
+
 /// Executes `f` atomically inside a SQLite `BEGIN IMMEDIATE ... COMMIT` transaction, rolling back
-/// on any closure or `COMMIT` failure.
+/// on any closure failure, `COMMIT` failure, or panic.
 pub(crate) fn with_immediate_tx<T>(
     conn: &Connection,
     f: impl FnOnce(&Connection) -> Result<T, LoamError>,
 ) -> Result<T, LoamError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    match f(conn) {
-        Ok(val) => {
-            if let Err(err) = conn.execute_batch("COMMIT;") {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(LoamError::Sqlite(err));
-            }
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
-    }
+    with_tx(conn, "BEGIN IMMEDIATE;", f)
+}
+
+/// Executes `f` inside a SQLite `BEGIN DEFERRED ... COMMIT` snapshot transaction, rolling back
+/// on any closure failure, `COMMIT` failure, or panic.
+pub(crate) fn with_deferred_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, LoamError>,
+) -> Result<T, LoamError> {
+    with_tx(conn, "BEGIN DEFERRED;", f)
 }
 
 /// Generic rollback-safe wrapper around an in-memory cache that can fail to reload immediately
