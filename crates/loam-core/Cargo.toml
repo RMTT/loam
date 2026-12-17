@@ -3,7 +3,7 @@ name = "loam-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Core causal clock, EventBlock, and binary codecs for Loam"
+description = "Core CRDT, causal clock, EventBlock, MST, SnapshotBlock, Authority DTOs, and binary codecs for Loam"
 
 [dependencies]
 base64.workspace = true

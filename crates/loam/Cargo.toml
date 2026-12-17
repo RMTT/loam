@@ -3,7 +3,7 @@ name = "loam"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Local-first Document database based-on SQLite"
+description = "Local-first Document database based on SQLite"
 
 [dependencies]
 loam-authority = { path = "../loam-authority" }

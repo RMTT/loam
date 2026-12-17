@@ -1,4 +1,4 @@
-//! Core causal types, **Document** mutation payloads, and binary codecs for Loam.
+//! Core CRDT, causal clock, **Document**/**EventBlock** models, **MST**, **SnapshotBlock**, **Authority** DTOs, and binary codecs for Loam.
 
 /// Optional **Authority** wire records, strict hex/base64 adapters, and REST API v1 JSON DTOs.
 pub mod authority;

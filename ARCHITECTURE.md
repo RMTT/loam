@@ -11,18 +11,21 @@ loam/
 ├── crates/
 │   ├── loam/                # Public facade crate for all public APIs and rusqlite
 │   │   ├── src/             # Public crate exports
-│   │   ├── examples/        # Runnable end-to-end usage examples
 │   │   └── tests/           # Global integration tests via the public loam API
 │   ├── loam-macros/         # Procedural macro crate for #[collection(...)]
 │   │   └── src/             # Document code generation and compile-time schema validation
-│   ├── loam-core/           # Pure CRDT and causal types with no SQLite dependency
-│   │   ├── src/             # Clocks, Document and EventBlock models, LoamMap, MST, and binary codecs
-│   │   └── tests/           # Module spec tests for MST and LoamMap
-│   └── loam-db/             # Embedded SQLite runtime, C hooks, CRDT state, causal reactor, and SQL queries
-│       ├── src/             # Engine, transactions, WAL reader, hooks, CRDT state, causal reactor, MST store, and SQL guard
-│       └── tests/           # Module spec tests for transactions, schema, query_sql, mst, storage, loam_map, and reactor
+│   ├── loam-core/           # Pure CRDT, causal, MST, snapshot, and Authority DTO types (no SQLite)
+│   │   ├── src/             # Clocks, Document/EventBlock models, LoamMap, MST, RBSR sync, SnapshotBlock, Authority DTOs, and codecs
+│   │   └── tests/           # Module spec tests for codec, LoamMap, and MST
+│   ├── loam-db/             # Embedded SQLite runtime, C hooks, CRDT state, causal reactor, sync, and Authority client
+│   │   ├── src/             # Engine, transactions, WAL reader, hooks, CRDT state, causal reactor, MST store, sync, Authority/snapshot client, and SQL guard
+│   │   └── tests/           # Module spec tests for authority, compaction_and_snapshots, loam_map, mst, query_sql, reactor, schema, storage, sync, and transactions
+│   └── loam-authority/      # Optional transport-agnostic Authority blind relay, horizon consensus, and CAS KV service
+│       ├── src/             # AuthorityService reference engine
+│       └── tests/           # Module spec tests for authority consensus/relay and snapshots
 ├── docs/
 │   ├── adr/                 # Architecture decision records 0001 through 0007
+│   ├── authority-api.md     # Authority REST API v1 specification
 │   └── testing.md           # Three-tier testing regulation for unit, module spec, and global integration tests
 ├── Cargo.toml               # Cargo workspace manifest for Rust Edition 2024
 ├── flake.nix                # Nix development shell with Rust, Clippy, Rustfmt, and SQLite
@@ -80,7 +83,7 @@ Every mutation method (`create`, `create_raw`, `put`, `update`, `patch`, `delete
 
 ### 3.1. Public facade (`loam`)
 
-The `loam` crate is the single entry point for applications. It re-exports core CRDT types from `loam-core`, SQLite engine types from `loam-db`, the `#[collection]` macro from `loam-macros`, and the `rusqlite` parameter macros `params!` and `named_params!`. The crate uses Rust Edition 2024 and holds only re-exports and global integration tests.
+The `loam` crate is the single entry point for applications. It re-exports core CRDT, sync, snapshot, and Authority DTO types from `loam-core`, SQLite engine types from `loam-db`, the optional `AuthorityService` from `loam-authority`, the `#[collection]` macro from `loam-macros`, and the `rusqlite` parameter macros `params!` and `named_params!`. The crate uses Rust Edition 2024 and holds only re-exports and global integration tests.
 
 ### 3.2. Schema macro (`loam-macros`)
 
@@ -88,15 +91,15 @@ The `loam-macros` crate implements the `#[collection(...)]` procedural macro wit
 
 ### 3.3. Pure CRDT and causal core (`loam-core`)
 
-The `loam-core` crate implements database-independent CRDT, causal history, and synchronization types with Rust, `sha2`, `hex`, `serde`, and `thiserror`. It has zero SQLite dependencies because all persistence logic lives in `loam-db`.
+The `loam-core` crate implements database-independent CRDT, causal history, synchronization, snapshot, and Authority wire types with Rust, `sha2`, `hex`, `base64`, `serde`, `serde_json`, and `thiserror`. It has zero SQLite dependencies because all persistence logic lives in `loam-db`.
 
-It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order matches `(physical_ms, counter)`, `LwwStamp`, SHA-256 `Cid`, `CollectionName`, typed `Id<T = Fields>`, and dynamic `Fields`. It provides the recursive `LoamMap<K = MapKey, V = Value>`, `MapKey`, `MapDelta`, and `MapOp` types together with standard `From` / `TryFrom` conversions and canonical binary encoding. It also defines `DocOp`, content-addressed `EventBlock` values that exclude mutable lifecycle flags from the CID preimage, the base-16 `Mst` (including RBSR interval summaries and splits), Sans-I/O `SyncMessage` protocol types, and deterministic binary codecs.
+It defines the 32-byte `NodeId`, the 10-byte big-endian `Hlc` whose byte order matches `(physical_ms, counter)`, `LwwStamp`, SHA-256 `Cid`, `CollectionName`, typed `Id<T = Fields>`, and dynamic `Fields`. It provides the recursive `LoamMap<K = MapKey, V = Value>`, `MapKey`, `MapDelta`, and `MapOp` types together with standard `From` / `TryFrom` conversions and canonical binary encoding. It also defines `DocOp`, content-addressed `EventBlock` values that exclude mutable lifecycle flags from the CID preimage, the base-16 `Mst` (including RBSR interval summaries and splits), Sans-I/O `SyncMessage` protocol types, canonical `SnapshotBlock` baselines (`snapshot.rs`), Authority wire records and REST API v1 JSON DTOs (`authority.rs`), and deterministic binary codecs.
 
 ### 3.4. Embedded SQLite engine (`loam-db`)
 
-The `loam-db` crate implements the stateful replica engine with Rust, `rusqlite` with bundled SQLite, `zstd`, `uuid`, and `thiserror`. It connects SQLite `STRICT` Present Tables to CRDT metadata, C change-capture hooks, compressed history storage, persistent MST tables, and SQL queries.
+The `loam-db` crate implements the stateful replica engine with Rust, `rusqlite` with bundled SQLite, `zstd`, `uuid`, `serde`, `serde_json`, and `thiserror`. It connects SQLite `STRICT` Present Tables to CRDT metadata, C change-capture hooks, compressed history storage, persistent MST tables, causal synchronization, Authority/snapshot lifecycle management, and SQL queries.
 
-Its internal modules divide into seven areas:
+Its internal modules divide into eight areas:
 
 - `engine.rs`, `tx.rs`, `reader.rs`, `sync.rs`, and `ops.rs` implement `LoamDb`, `LoamTx`, concurrent read-only `LoamReader`, and the transport-agnostic `LoamSync` / Sans-I/O RBSR `SyncSession` handle (`db.sync()`) with key-addressed read and write methods plus the sealed `Reader` and `Writer` traits.
 - `schema.rs` and `document.rs` create `STRICT` Present Tables, non-unique B-tree indexes, and `<collection>_meta` views, and apply additive `ALTER TABLE ADD COLUMN` and `CREATE INDEX` changes when `register()` runs.
@@ -104,6 +107,7 @@ Its internal modules divide into seven areas:
 - `doc_state.rs`, `map_state.rs`, `bitpack.rs`, and `storage.rs` manage inline `DocStamps`, value-free `MapStampNode` trees under `FLAG_HAS_MAP_META`, dormant `DocState` records for tombstones and incomplete `NOT NULL` Documents, `PeerCache` interning, and size-guarded zstd history framing.
 - `reactor/mod.rs`, `reactor/dag.rs`, and `reactor/materialize.rs` implement the Pipelined Causal Reactor. They handle `ingest_blocks`, `materialize_step`, `flush_reactor`, startup `PendingPool` rehydration, automatic re-admission of quarantined post-horizon blocks once missing parents arrive, per-column and recursive `LoamMap` LWW materialization, `NOT NULL`-safe delete and revival, partial-root withholding, and the optional `std::thread` background WAL worker with 50-block and 25ms micro-batching.
 - `mst_store.rs` stores base-16 MST nodes in normal SQLite tables with a 512-node LRU cache, pinned right-spine ancestors, and linear startup verification and rebuild.
+- `authority/mod.rs` and `authority/snapshot.rs` implement `LoamAuthority` and `LoamAuthorityReader` (`db.authority()`, `reader.authority()`): `authority_id` pinning, blind relay push/pull preparation and application, two-stage Stability Horizon acks and stability projection, CAS consensus KV sync, `compact_to_horizon`, `export_snapshot`, `cold_start_from_snapshot`, `fast_forward_to_snapshot`, and `leave`.
 - `query.rs` and `sql.rs` provide the typed and raw `Query` builder, a re-entrant `PRAGMA query_only = ON` guard, and defense-in-depth SQL protection combining a single-pass SQL tokenizer, a per-statement SQLite `authorizer` allowlist, and statement savepoint rollback to block mutations to `_loam_*` columns, internal tables, DDL/connection-state SQL, `OR ROLLBACK`/`OR FAIL`, and transaction-control statements.
 
 #### Operations to storage mapping
@@ -113,14 +117,20 @@ Its internal modules divide into seven areas:
 | `register::<T>()` and `register_collection()` | Off | `<collection>`, indexes, `<collection>_meta`, and `_loam_collections`. |
 | Replicated writes: `create`, `put`, `update`, `patch`, `delete`, `sql_exec` | On via `preupdate_hook` | `<collection>` inline `_loam_*` columns, `_loam_peers`, `_loam_dormant_state` on delete or revive, `_loam_history_log`, `_mst_nodes`, and `_loam_meta`. |
 | Local-only writes where `replicated` is `false` | Ignored | `<collection>` only, with no `_loam_*` columns and no EventBlock. |
-| `get`, `query`, `query_raw`, `sql_query`, and `sql_query_one` | Off with `query_only = ON` | `<collection>` and `<collection>_meta`. |
+| `get`, `query`, `query_raw`, `sql_query`, and `sql_query_one` | Off with `query_only = ON` | `<collection>`, `<collection>_meta`, and read-only `_loam_authority`. |
 | `meta(&id)` | Off | `<collection>` joined with `_loam_peers`, or `_loam_dormant_state` when the Document is dormant. |
 | `sync_root_hash`, `mst_range`, and `rebuild_mst` | Off | `_loam_meta` (`mst_meta`) and `_mst_nodes`, plus `_loam_history_log` during rebuild. |
 | `db.sync().frontier()`, `export_since`, `export_cids` | Off | `_loam_meta` (`materialized_frontier`) and `_loam_history_log` ordered by `(hlc_ts, cid)`. |
-| `db.sync().load_blocks` | Off | `_loam_peers`, `_loam_history_log`, `_mst_nodes`, `<collection>`, `_loam_dormant_state`, and `_loam_meta` via the causal reactor. |
+| `db.sync().load_blocks` | Off | `_loam_peers`, `_loam_history_log`, `_mst_nodes`, `<collection>`, `_loam_dormant_state`, `_loam_rejected_log`, and `_loam_meta` via the causal reactor. |
 | `db.sync().initiate()`, `responder()`, `step()` | Off | `_loam_meta` (`mst_meta`), `_mst_nodes`, `_loam_history_log`, and full causal reactor materialization per chunk (enforcing phase order, round/request limits, and optional `max_clock_drift_ms`). |
-| `ingest_blocks` | Off | `_loam_peers`, `_loam_history_log` with `is_materialized = 0`, `_mst_nodes`, and `_loam_meta`. |
+| `ingest_blocks` | Off | `_loam_peers`, `_loam_history_log` with `is_materialized = 0`, `_mst_nodes`, `_loam_rejected_log`, and `_loam_meta`. |
 | `materialize_step`, `flush_reactor`, and background WAL worker | Off | `<collection>` inline `_loam_*` and domain columns, `_loam_peers`, `_loam_dormant_state`, `_loam_history_log` with `is_materialized = 1`, and `_loam_meta`. |
+| `db.authority().apply_records`, `apply_horizon`, `apply_relay_blocks`, `leave` | Off | `_loam_authority`, `_loam_meta`, `<collection>` inline `_loam_flags`, `_loam_dormant_state`, `_loam_history_log`, `_loam_rejected_log`, and `_mst_nodes`. |
+| `compact_to_horizon`, `export_snapshot`, `cold_start_from_snapshot`, `fast_forward_to_snapshot` | Off | `_loam_snapshots`, `_loam_history_log`, `_mst_nodes`, `<collection>`, `_loam_dormant_state`, `_loam_authority`, and `_loam_meta`. |
+
+### 3.5. Optional Authority service (`loam-authority`)
+
+The `loam-authority` crate implements the optional, transport-agnostic `AuthorityService` reference engine using `loam-core`, `serde_json`, and `sha2`. Host servers wire its methods to HTTP/REST endpoints matching [docs/authority-api.md](docs/authority-api.md) to provide an opaque blind `EventBlock` relay, state-checked node membership and eviction, a two-stage Stability Horizon consensus barrier, linearizable CAS consensus KV, and `SnapshotBlock` upload/pruning without blocking offline peer-to-peer operation.
 
 ## 4. Data stores
 
@@ -128,7 +138,7 @@ Its internal modules divide into seven areas:
 
 Each replica stores all durable state in an embedded SQLite 3 database bundled through `rusqlite`. File-backed databases run in WAL mode with `busy_timeout = 5000`, `synchronous` defaulting to `NORMAL`, `wal_autocheckpoint` defaulting to 4000 pages, and optional bounded remote clock drift (`max_clock_drift_ms`) through `LoamConfig`. Tests and ephemeral replicas can also open in-memory databases.
 
-The database contains eight table and view structures:
+The database contains eleven table and view structures:
 
 - `<collection>` is a `STRICT` Present Table. Column 0 is `_id TEXT PRIMARY KEY NOT NULL CHECK(length("_id") > 0)`. Replicated Collections place `_loam_hlc`, `_loam_peer`, `_loam_flags`, and `_loam_deltas` at columns 1 through 4, followed by declared domain fields starting at column 5. `LoamMap` fields store canonical binary `BLOB`s. Local-only Collections omit the four `_loam_*` columns. During `apply_horizon`, stability projection scans all uncommitted (`(_loam_flags & 1) = 0`) delta rows and uncommitted dormant rows (`is_stable = 0`) so hot documents flatten pre-horizon tombstones cleanly; `export_snapshot` rejects unmaterialized blocks at or below `horizon_hlc`.
 - `<collection>_meta` is a SQL view created for replicated Collections. It joins `<collection>` with `_loam_peers` to expose `_id`, `updated_hlc`, `updated_by`, and `is_stable` without SQLite user-defined functions.
@@ -136,8 +146,11 @@ The database contains eight table and view structures:
 - `_loam_dormant_state` is a `STRICT, WITHOUT ROWID` table keyed by `(collection_id, doc_id)`. It holds full `DocState` blobs only for tombstoned Documents and incomplete `NOT NULL` Documents. Live Documents have no rows in this table.
 - `_loam_history_log` is a `STRICT` table keyed by 32-byte `cid`. It stores `parents_blob`, size-guarded `ops_blob` tagged with `0x00` for raw bytes or `0x01` for zstd, 10-byte `hlc_ts`, interned `peer_id`, `is_stable`, and `is_materialized`. It defines a covering index on `(hlc_ts, cid)` and a partial index on `hlc_ts` where `is_materialized = 0`.
 - `_loam_collections` is a `STRICT` table that assigns a stable integer `collection_id` and stores the serialized `CollectionSchema` for each Collection.
-- `_loam_meta` is a `STRICT` key-value table that stores `storage_format_version`, `materialized_frontier`, and packed `mst_meta` (`root_id`, `root_hash`, `entry_count`, `next_id`, and `max_hlc`).
-- `_mst_nodes` is a normal SQLite table keyed by `id`. Each row stores `level`, `hash`, and packed base-16 node `data` kept under 4096 bytes.
+- `_loam_meta` is a `STRICT` key-value table that stores `storage_format_version`, `materialized_frontier`, packed `mst_meta` (`root_id`, `root_hash`, `entry_count`, `next_id`, and `max_hlc`), Authority state (`authority_id`, `authority_last_pulled_seq`, `authority_last_pushed_hlc`), and compaction state (`last_compacted_hlc`, `compacted_frontier`, `compacted_anchors`).
+- `_loam_authority` is a `STRICT, WITHOUT ROWID` table keyed by `key` that caches synced Authority system records (`_loam/horizon`, `_loam/snapshot`) and linearizable CAS consensus KV records (`version`, `deleted`, `value`).
+- `_loam_snapshots` is a `STRICT` table keyed by `horizon_hlc` storing immutable snapshot metadata (`snapshot_sha256`, `frontier_blob`, `anchors_blob`) and optional encoded `SnapshotBlock` payloads (`snapshot_blob`).
+- `_loam_rejected_log` is a `STRICT` table keyed by `cid` that quarantines stale-branch or unanchored `EventBlock`s (`hlc_ts`, `block_blob`, `reason`) outside `_loam_history_log`.
+- `_mst_nodes` is a `STRICT` SQLite table keyed by `id`. Each row stores `level`, `hash`, and packed base-16 node `data` kept under 4096 bytes.
 
 ### 4.2. In-memory runtime caches
 

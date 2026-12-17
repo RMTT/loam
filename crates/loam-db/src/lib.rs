@@ -7,7 +7,7 @@ pub use loam_core::{
 };
 pub use rusqlite;
 
-/// Optional **Authority** client lifecycle, `_loam_authority` consensus state, and horizon stability projection.
+/// Optional **Authority** client lifecycle, `_loam_authority` consensus state, horizon compaction, and **SnapshotBlock** onboarding.
 pub mod authority;
 pub(crate) mod bitpack;
 /// Per-**Document** Last-Write-Wins CRDT inline stamp metadata (`_loam_*`) and dormant state (`_loam_dormant_state`).
