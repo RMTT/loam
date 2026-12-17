@@ -156,10 +156,8 @@ impl LoamAuthority<'_> {
                 Ok((report, purged_cids, retained_anchors))
             },
             |db, (report, purged_cids, retained_anchors)| {
-                let next_gen =
-                    db.reactor
-                        .apply_compaction(horizon_hlc, &purged_cids, &retained_anchors)?;
-                db.cache.seen_commit_gen = next_gen;
+                db.reactor
+                    .apply_compaction(horizon_hlc, &purged_cids, &retained_anchors);
                 Ok(report)
             },
         )
@@ -310,17 +308,12 @@ impl LoamAuthority<'_> {
             },
             |db, (empty_mst, frontier_set)| {
                 db.mst.replace(empty_mst);
-                db.cache.frontier = frontier_set.clone();
+                db.cache.frontier = frontier_set;
                 db.cache.hlc.observe(snapshot.horizon_hlc);
                 let mut anchors = snapshot.frontier.clone();
                 anchors.extend_from_slice(&snapshot.boundary_anchors);
-                let next_gen = db.reactor.reset_from_snapshot(
-                    snapshot.horizon_hlc,
-                    frontier_set,
-                    anchors,
-                    std::iter::empty(),
-                )?;
-                db.cache.seen_commit_gen = next_gen;
+                db.reactor
+                    .reset_from_snapshot(snapshot.horizon_hlc, anchors, std::iter::empty());
                 Ok(())
             },
         )
@@ -393,18 +386,13 @@ impl LoamAuthority<'_> {
             },
             |db, (empty_mst, frontier_set, evicted_blocks)| {
                 db.mst.replace(empty_mst);
-                db.cache.frontier = frontier_set.clone();
+                db.cache.frontier = frontier_set;
                 db.cache.hlc.observe(snapshot.horizon_hlc);
                 let mut anchors = snapshot.frontier.clone();
                 anchors.extend_from_slice(&snapshot.boundary_anchors);
                 let evicted_cids: Vec<Cid> = evicted_blocks.iter().map(|b| b.cid).collect();
-                let next_gen = db.reactor.reset_from_snapshot(
-                    snapshot.horizon_hlc,
-                    frontier_set,
-                    anchors,
-                    evicted_cids,
-                )?;
-                db.cache.seen_commit_gen = next_gen;
+                db.reactor
+                    .reset_from_snapshot(snapshot.horizon_hlc, anchors, evicted_cids);
 
                 Ok(FastForwardReport {
                     horizon_hlc: snapshot.horizon_hlc,

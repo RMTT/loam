@@ -215,12 +215,10 @@ fn sync_load_blocks_materializes_dedups_parks_out_of_order_and_validates() {
         Some(&Value::Bool(true))
     );
 
-    // Duplicate reload reports duplicates only; also verify load_blocks stays atomic even when a
-    // background reactor worker is active.
-    let mut b_worker = LoamDb::open(&path_b, NodeId([2u8; 32])).unwrap();
-    b_worker.register_collection(&task_schema()).unwrap();
-    b_worker.start_reactor_worker().unwrap();
-    let rep4 = b_worker.sync().load_blocks(chain).unwrap();
+    // Duplicate reload reports duplicates only; also verify subsequent load_blocks stays atomic.
+    let mut b_reopened2 = LoamDb::open(&path_b, NodeId([2u8; 32])).unwrap();
+    b_reopened2.register_collection(&task_schema()).unwrap();
+    let rep4 = b_reopened2.sync().load_blocks(chain).unwrap();
     assert_eq!(
         rep4,
         IngestReport {
@@ -235,19 +233,18 @@ fn sync_load_blocks_materializes_dedups_parks_out_of_order_and_validates() {
         &Fields::new().set("title", "worker-test").set("done", false),
     )
     .unwrap();
-    let worker_rep = b_worker
+    let next_rep = b_reopened2
         .sync()
         .load_blocks(d.sync().export_since(&[]).unwrap())
         .unwrap();
     assert_eq!(
-        worker_rep,
+        next_rep,
         IngestReport {
             applied: 1,
             pending: 0,
             duplicates: 0,
         }
     );
-    b_worker.stop_reactor_worker().unwrap();
 }
 
 fn drive_sync(

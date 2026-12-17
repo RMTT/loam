@@ -2,9 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use loam::{
-    Fields, IngestReport, LoamConfig, LoamDb, LoamMap, ManualClock, NodeId, SyncConfig, SyncStats,
-    collection, decode_event_blocks, decode_frontier, decode_sync_message, encode_event_blocks,
-    encode_frontier, encode_sync_message,
+    DEFAULT_REACTOR_BATCH_BLOCKS, EventBlock, Fields, Id, IngestReport, LoamConfig, LoamDb,
+    LoamMap, ManualClock, NodeId, SyncConfig, SyncStats, collection, decode_event_blocks,
+    decode_frontier, decode_sync_message, encode_event_blocks, encode_frontier,
+    encode_sync_message,
 };
 use tempfile::tempdir;
 
@@ -166,10 +167,16 @@ fn two_replicas_concurrent_edits_loam_map_and_mst_convergence() {
 }
 
 #[test]
-fn background_reactor_worker_sync_with_concurrent_app_reads_and_writes() {
+fn app_driven_reactor_thread_sync_with_concurrent_reads_and_writes() {
+    enum DbCmd {
+        Ingest(Vec<EventBlock>),
+        CreateTask(String, std::sync::mpsc::Sender<Id<Task>>),
+        Shutdown,
+    }
+
     let dir = tempdir().expect("tempdir");
     let (mut peer, clock_peer) = open_replica(&dir.path().join("peer.db"), 1, 1_000);
-    let (mut app, clock_app) = open_replica(&dir.path().join("app.db"), 2, 1_000);
+    let (app, clock_app) = open_replica(&dir.path().join("app.db"), 2, 1_000);
 
     // Peer creates a 2-block causal chain (parent -> child) and an independent ready block.
     let chain_id = Task::id("chain-task");
@@ -203,11 +210,44 @@ fn background_reactor_worker_sync_with_concurrent_app_reads_and_writes() {
     let peer_chain = peer.sync().export_since(&[]).unwrap();
     let ready_blocks = peer2.sync().export_since(&[]).unwrap();
 
-    // App starts background worker, opens WAL reader, ingests child (parked) + ready block.
+    // App opens a concurrent WAL reader and runs its own writer/reactor thread.
     let reader = app.open_reader().expect("reader");
-    app.start_reactor_worker().expect("start worker");
-    app.ingest_blocks([peer_chain[1].clone(), ready_blocks[0].clone()])
-        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<DbCmd>();
+    let worker = std::thread::spawn(move || {
+        let mut db = app;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(DbCmd::Ingest(blocks)) => {
+                    db.ingest_blocks(blocks).expect("ingest");
+                }
+                Ok(DbCmd::CreateTask(title, reply)) => {
+                    let id = db
+                        .create(&Task {
+                            title,
+                            done: false,
+                            notes: None,
+                        })
+                        .expect("local write");
+                    let _ = reply.send(id);
+                }
+                Ok(DbCmd::Shutdown) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    db.flush_reactor().expect("flush");
+                    return db;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if db.reactor_status().ready > 0 {
+                db.materialize_step(DEFAULT_REACTOR_BATCH_BLOCKS)
+                    .expect("materialize step");
+            }
+        }
+    });
+
+    tx.send(DbCmd::Ingest(vec![
+        peer_chain[1].clone(),
+        ready_blocks[0].clone(),
+    ]))
+    .unwrap();
 
     // Ready block becomes visible to WAL reader without waiting on parked chain.
     assert!(wait_until(Duration::from_secs(3), || {
@@ -217,23 +257,21 @@ fn background_reactor_worker_sync_with_concurrent_app_reads_and_writes() {
 
     // Local app foreground writes proceed concurrently while child is still parked.
     clock_app.advance_ms(100);
-    let local_id = app
-        .create(&Task {
-            title: "Local App Task".into(),
-            done: false,
-            notes: None,
-        })
-        .expect("local write");
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    tx.send(DbCmd::CreateTask("Local App Task".into(), reply_tx))
+        .unwrap();
+    let local_id = reply_rx.recv().expect("local id");
     assert!(reader.get(&local_id).unwrap().is_some());
 
-    // Missing parent arrives -> worker cascades chain and makes final state visible.
-    app.ingest_blocks([peer_chain[0].clone()]).unwrap();
+    // Missing parent arrives -> app reactor loop cascades chain and makes final state visible.
+    tx.send(DbCmd::Ingest(vec![peer_chain[0].clone()])).unwrap();
     assert!(wait_until(Duration::from_secs(3), || {
         reader.get(&chain_id).unwrap().is_some_and(|t| t.done)
     }));
 
-    app.stop_reactor_worker().expect("stop worker");
-    assert_eq!(app.query::<Task>().count().unwrap(), 3);
+    tx.send(DbCmd::Shutdown).unwrap();
+    let db = worker.join().expect("join app worker");
+    assert_eq!(db.query::<Task>().count().unwrap(), 3);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use loam_core::{
     Cid, Clock, CoreError, DocOp, EventBlock, Hlc, Id, LwwStamp, Mst, MstKey, MstRangeEntry,
@@ -20,8 +20,8 @@ use crate::mst_store::{
 };
 use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed};
 use crate::reactor::{
-    DEFAULT_REACTOR_BATCH_BLOCKS, ReactorIngestReport, ReactorShared, ReactorState, ReactorStatus,
-    ReactorWorkerConfig, ReactorWorkerHandle,
+    DEFAULT_REACTOR_BATCH_BLOCKS, ReactorIngestReport, ReactorState, ReactorStatus,
+    execute_materialization_batch,
 };
 use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
@@ -256,8 +256,7 @@ pub struct LoamDb {
     pub(crate) cache: ReplicaCache,
     zstd_compressor: zstd::bulk::Compressor<'static>,
     pub(crate) mst: RollbackCache<Mst>,
-    pub(crate) reactor: Arc<ReactorShared>,
-    worker: Option<ReactorWorkerHandle>,
+    pub(crate) reactor: ReactorState,
     query_only_depth: Cell<usize>,
 }
 
@@ -265,22 +264,6 @@ pub(crate) struct ReplicaCache {
     pub(crate) doc_meta: RollbackCache<DocMetaStore>,
     pub(crate) frontier: BTreeSet<Cid>,
     pub(crate) hlc: Hlc,
-    pub(crate) seen_commit_gen: u64,
-}
-
-impl ReplicaCache {
-    fn sync_in_tx(&mut self, conn: &Connection, reactor: &ReactorShared) -> Result<(), LoamError> {
-        let current_gen = reactor.commit_gen()?;
-        if current_gen != self.seen_commit_gen {
-            self.doc_meta
-                .ensure_loaded(|| DocMetaStore::load(conn))?
-                .refresh_has_dormant(conn)?;
-            self.frontier = load_frontier(conn)?;
-            self.hlc.observe(load_max_persisted_hlc(conn)?);
-            self.seen_commit_gen = current_gen;
-        }
-        Ok(())
-    }
 }
 
 impl LoamDb {
@@ -333,7 +316,7 @@ impl LoamDb {
         check_storage_format_version(&conn)?;
 
         if db_path.is_some() {
-            configure_wal_pragmas(&conn, &config, true)?;
+            configure_wal_pragmas(&conn, &config)?;
         }
 
         init_internal_tables(&conn)?;
@@ -356,11 +339,7 @@ impl LoamDb {
         })?;
         let hlc = load_max_persisted_hlc(&conn)?;
         let frontier = load_frontier(&conn)?;
-        let reactor = Arc::new(ReactorShared::new(
-            ReactorState::load(&conn)?,
-            Arc::new(catalog.clone()),
-            frontier.clone(),
-        ));
+        let reactor = ReactorState::load(&conn)?;
 
         Ok(Self {
             conn,
@@ -372,12 +351,10 @@ impl LoamDb {
                 doc_meta: RollbackCache::new(doc_meta),
                 frontier,
                 hlc,
-                seen_commit_gen: 0,
             },
             zstd_compressor,
             mst: RollbackCache::new(mst),
             reactor,
-            worker: None,
             query_only_depth: Cell::new(0),
         })
     }
@@ -452,13 +429,10 @@ impl LoamDb {
         }
 
         let schema_blob = target_schema.to_bytes()?;
-        let reactor = Arc::clone(&self.reactor);
-        let _write_guard = reactor.lock_write();
         let conn = &self.conn;
-        let cache = &mut self.cache;
+        let doc_meta = &mut self.cache.doc_meta;
         let apply_res = with_immediate_tx(conn, |conn| {
-            cache.sync_in_tx(conn, &reactor)?;
-            let doc_meta = cache.doc_meta.ensure_loaded(|| DocMetaStore::load(conn))?;
+            let doc_meta = doc_meta.ensure_loaded(|| DocMetaStore::load(conn))?;
             if existing_schema.is_none() {
                 for check_name in [
                     target_schema.name.as_str(),
@@ -498,8 +472,6 @@ impl LoamDb {
         };
 
         let shared = self.catalog.upsert(target_schema, col_id);
-        self.cache.seen_commit_gen =
-            reactor.record_catalog_update(Arc::new(self.catalog.clone()))?;
         let mut guard = self
             .hook_state
             .lock()
@@ -526,12 +498,7 @@ impl LoamDb {
     where
         F: FnOnce(&mut LoamTx<'_>) -> Result<R, LoamError>,
     {
-        let reactor = Arc::clone(&self.reactor);
-        let _write_guard = reactor.lock_write();
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        if let Err(err) = self.sync_from_worker_in_tx() {
-            return Err(self.abort_tx(err));
-        }
 
         let out = {
             let tx_guard = TxAbortGuard {
@@ -601,9 +568,9 @@ impl LoamDb {
                 if let Err(e) = self.conn.execute_batch("COMMIT;") {
                     return Err(self.abort_tx(LoamError::Sqlite(e)));
                 }
-                self.cache.frontier = next_frontier.clone();
-                self.cache.seen_commit_gen =
-                    reactor.record_local_tx_commit(block_cid, block_hlc, next_frontier)?;
+                self.cache.frontier = next_frontier;
+                self.reactor
+                    .register_local_materialized(block_cid, block_hlc);
                 Ok(out)
             }
             Err(err) => Err(self.abort_tx(err)),
@@ -630,10 +597,6 @@ impl LoamDb {
             )?;
         }
         Ok(())
-    }
-
-    pub(crate) fn sync_from_worker_in_tx(&mut self) -> Result<(), LoamError> {
-        self.cache.sync_in_tx(&self.conn, &self.reactor)
     }
 
     pub(crate) fn recover_after_rollback(&mut self) {
@@ -821,127 +784,9 @@ impl LoamDb {
     /// let db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
     /// assert_eq!(db.reactor_status(), ReactorStatus { ready: 0, pending: 0 });
     /// ```
-    ///
-    /// # Panics
-    ///
-    /// Does not panic; returns zeroed status if the internal reactor lock were poisoned.
     #[must_use]
     pub fn reactor_status(&self) -> ReactorStatus {
         self.reactor.status()
-    }
-
-    /// Starts the optional `std::thread` background WAL materialization worker with default
-    /// micro-batching settings (50 blocks / 25ms).
-    ///
-    /// The worker opens its own dedicated SQLite WAL connection and automatically materializes
-    /// causally ready **EventBlock**s as they arrive via [`Self::ingest_blocks`]. Stopping happens
-    /// via [`Self::stop_reactor_worker`] or automatically when this [`LoamDb`] is dropped.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use loam_core::NodeId;
-    /// use loam_db::LoamDb;
-    ///
-    /// let dir = tempfile::tempdir().unwrap();
-    /// let mut db = LoamDb::open(dir.path().join("worker.db"), NodeId([1u8; 32])).unwrap();
-    /// db.start_reactor_worker().unwrap();
-    /// db.stop_reactor_worker().unwrap();
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError::WorkerUnavailable`] if this [`LoamDb`] is not file-backed,
-    /// [`LoamError::Internal`] if a worker is already running or thread spawning fails, or
-    /// [`LoamError::Sqlite`] if the worker WAL connection cannot be opened.
-    pub fn start_reactor_worker(&mut self) -> Result<(), LoamError> {
-        self.start_reactor_worker_with_config(ReactorWorkerConfig::default())
-    }
-
-    /// Starts the optional `std::thread` background WAL materialization worker with custom
-    /// [`ReactorWorkerConfig`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::time::Duration;
-    /// use loam_core::NodeId;
-    /// use loam_db::{LoamDb, ReactorWorkerConfig};
-    ///
-    /// let dir = tempfile::tempdir().unwrap();
-    /// let mut db = LoamDb::open(dir.path().join("worker_cfg.db"), NodeId([1u8; 32])).unwrap();
-    /// db.start_reactor_worker_with_config(ReactorWorkerConfig {
-    ///     max_batch_blocks: 50,
-    ///     max_batch_wait: Duration::from_millis(25),
-    /// })
-    /// .unwrap();
-    /// db.stop_reactor_worker().unwrap();
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError::WorkerUnavailable`] if this [`LoamDb`] is not file-backed,
-    /// [`LoamError::Internal`] if a worker is already running or thread spawning fails, or
-    /// [`LoamError::Sqlite`] if the worker WAL connection cannot be opened.
-    pub fn start_reactor_worker_with_config(
-        &mut self,
-        config: ReactorWorkerConfig,
-    ) -> Result<(), LoamError> {
-        if let Some(mut existing) = self.worker.take() {
-            if self.reactor.is_worker_alive() {
-                self.worker = Some(existing);
-                return Err(LoamError::Internal(
-                    "background reactor worker is already running".to_string(),
-                ));
-            }
-            let _ = existing.stop(&self.reactor);
-            let _ = self.reactor.take_worker_error();
-        }
-        let Some(path) = &self.db_path else {
-            return Err(LoamError::WorkerUnavailable(
-                "background reactor worker requires a file-backed LoamDb".to_string(),
-            ));
-        };
-
-        let worker_conn = Connection::open(path)?;
-        worker_conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
-        worker_conn.pragma_update(None, "busy_timeout", 5000)?;
-        configure_wal_pragmas(&worker_conn, &self.config, false)?;
-
-        let initial_gen = self.reactor.commit_gen()?;
-        let handle = ReactorWorkerHandle::spawn(
-            worker_conn,
-            Arc::clone(&self.reactor),
-            config,
-            initial_gen,
-        )?;
-        self.worker = Some(handle);
-        Ok(())
-    }
-
-    /// Signals the background WAL reactor worker to shut down, joins its thread, and returns any
-    /// error encountered by the worker.
-    ///
-    /// Calling this method when no worker is running is a no-op and returns `Ok(())`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use loam_core::NodeId;
-    /// use loam_db::LoamDb;
-    ///
-    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
-    /// db.stop_reactor_worker().unwrap();
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoamError`] if the background worker exited with an error or panicked.
-    pub fn stop_reactor_worker(&mut self) -> Result<(), LoamError> {
-        if let Some(mut handle) = self.worker.take() {
-            return handle.stop(&self.reactor);
-        }
-        Ok(())
     }
 
     /// Verifies, deduplicates, and crash-safely persists incoming remote [`EventBlock`]s into
@@ -972,32 +817,16 @@ impl LoamDb {
         if incoming.is_empty() {
             return Ok(ReactorIngestReport::default());
         }
-        let reactor = Arc::clone(&self.reactor);
-        let write_guard = reactor.lock_write();
-        let (_new_cids, report) =
-            self.ingest_blocks_locked(&reactor, &write_guard, incoming, true)?;
+        let (_new_cids, report) = self.ingest_blocks_inner(incoming)?;
         Ok(report)
     }
 
-    /// Atomically ingests `blocks` and drains all causally ready blocks under one continuous
-    /// `write_lock` guard so a running background reactor worker cannot interleave between staging
-    /// and materialization.
+    /// Atomically ingests `blocks` and drains all causally ready blocks.
     pub(crate) fn load_blocks_atomic(
         &mut self,
         blocks: impl IntoIterator<Item = EventBlock>,
     ) -> Result<IngestReport, LoamError> {
         let incoming: Vec<EventBlock> = blocks.into_iter().collect();
-        let reactor = Arc::clone(&self.reactor);
-        let write_guard = reactor.lock_write();
-        self.load_blocks_atomic_locked(&reactor, &write_guard, incoming)
-    }
-
-    pub(crate) fn load_blocks_atomic_locked(
-        &mut self,
-        reactor: &ReactorShared,
-        write_guard: &MutexGuard<'_, ()>,
-        incoming: Vec<EventBlock>,
-    ) -> Result<IngestReport, LoamError> {
         if incoming.is_empty() {
             return Ok(IngestReport::default());
         }
@@ -1014,8 +843,7 @@ impl LoamDb {
             }
         }
 
-        let (new_cids, staged) =
-            self.ingest_blocks_locked(reactor, write_guard, incoming, false)?;
+        let (new_cids, staged) = self.ingest_blocks_inner(incoming)?;
         if new_cids.is_empty() {
             return Ok(IngestReport {
                 applied: 0,
@@ -1025,21 +853,21 @@ impl LoamDb {
         }
 
         let mut applied = 0usize;
-        while let Some((batch_applied, next_frontier)) = reactor
-            .execute_materialization_batch_locked(
-                write_guard,
-                &self.conn,
-                Some(&self.catalog),
-                &mut self.cache.doc_meta,
-                &mut self.cache.seen_commit_gen,
-                DEFAULT_REACTOR_BATCH_BLOCKS,
-            )?
-        {
+        while let Some((batch_applied, next_frontier)) = execute_materialization_batch(
+            &mut self.reactor,
+            &self.conn,
+            &self.catalog,
+            &mut self.cache.doc_meta,
+            DEFAULT_REACTOR_BATCH_BLOCKS,
+        )? {
             self.cache.frontier = next_frontier;
             applied += batch_applied;
         }
 
-        let pending = reactor.count_pending(&new_cids)?;
+        let pending = new_cids
+            .iter()
+            .filter(|cid| self.reactor.is_pending(cid))
+            .count();
         Ok(IngestReport {
             applied,
             pending,
@@ -1065,14 +893,11 @@ impl LoamDb {
         Ok(())
     }
 
-    fn ingest_blocks_locked(
+    fn ingest_blocks_inner(
         &mut self,
-        reactor: &ReactorShared,
-        _write_guard: &MutexGuard<'_, ()>,
         incoming: Vec<EventBlock>,
-        wake_worker: bool,
     ) -> Result<(Vec<Cid>, ReactorIngestReport), LoamError> {
-        let validated = reactor.validate_and_filter_batch(incoming)?;
+        let validated = self.reactor.validate_and_filter_batch(incoming)?;
         let duplicates = validated.duplicates;
         let mut all_admitted = validated.admitted;
         let quarantined = validated.quarantined;
@@ -1095,12 +920,9 @@ impl LoamDb {
             self.validate_remote_block_hlc(q_block.hlc_ts, &mut checked_hlc)?;
         }
 
-        let unblocked_candidates = reactor.collect_unblocked_rejected_cids(&all_admitted)?;
+        let unblocked_candidates = self.reactor.collect_unblocked_rejected_cids(&all_admitted);
 
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        if let Err(err) = self.sync_from_worker_in_tx() {
-            return Err(self.abort_tx(err));
-        }
         let persist_res = (|| -> Result<Hlc, LoamError> {
             let conn = &self.conn;
             for (q_block, reason) in &quarantined {
@@ -1108,7 +930,9 @@ impl LoamDb {
             }
             if !unblocked_candidates.is_empty() {
                 let candidates = load_rejected_blocks_by_cids(conn, &unblocked_candidates)?;
-                let readmitted = reactor.filter_valid_readmitted(candidates, &all_admitted)?;
+                let readmitted = self
+                    .reactor
+                    .filter_valid_readmitted(candidates, &all_admitted);
                 for block in readmitted {
                     if self
                         .validate_remote_block_hlc(block.hlc_ts, &mut checked_hlc)
@@ -1149,9 +973,9 @@ impl LoamDb {
 
         self.cache.hlc = final_hlc;
         let new_cids: Vec<Cid> = all_admitted.iter().map(|b| b.cid).collect();
-        let (ready, pending, next_gen) =
-            reactor.register_ingested_batch(&all_admitted, &quarantined, wake_worker)?;
-        self.cache.seen_commit_gen = next_gen;
+        let (ready, pending) = self
+            .reactor
+            .register_ingested_batch(&all_admitted, &quarantined);
 
         Ok((
             new_cids,
@@ -1190,12 +1014,11 @@ impl LoamDb {
     /// SQLite fails while applying or committing the batch (in which case all SQLite and reactor
     /// state rolls back atomically).
     pub fn materialize_step(&mut self, max_blocks: usize) -> Result<usize, LoamError> {
-        let reactor = Arc::clone(&self.reactor);
-        let Some((applied, next_frontier)) = reactor.execute_materialization_batch(
+        let Some((applied, next_frontier)) = execute_materialization_batch(
+            &mut self.reactor,
             &self.conn,
-            Some(&self.catalog),
+            &self.catalog,
             &mut self.cache.doc_meta,
-            &mut self.cache.seen_commit_gen,
             max_blocks,
         )?
         else {
@@ -1307,8 +1130,6 @@ impl LoamDb {
     /// Returns [`LoamError`] if `_loam_history_log` contains malformed keys or SQLite persistence
     /// fails.
     pub fn rebuild_mst(&mut self) -> Result<[u8; 32], LoamError> {
-        let reactor = Arc::clone(&self.reactor);
-        let _write_guard = reactor.lock_write();
         let rebuilt = rebuild_mst_tx(&self.conn)?;
         let hash = rebuilt.root_hash();
         self.mst.replace(rebuilt);
@@ -1339,12 +1160,6 @@ impl LoamDb {
         &mut self,
         mode: WalCheckpointMode,
     ) -> Result<WalCheckpointStatus, LoamError> {
-        let reactor = Arc::clone(&self.reactor);
-        let _write_guard = matches!(
-            mode,
-            WalCheckpointMode::Full | WalCheckpointMode::Restart | WalCheckpointMode::Truncate
-        )
-        .then(|| reactor.lock_write());
         let (busy, log_frames, checkpointed_frames): (i32, i32, i32) =
             self.conn.query_row(mode.pragma_sql(), [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -1374,8 +1189,6 @@ impl LoamDb {
     /// Returns [`LoamError::Sqlite`] if SQLite cannot complete `VACUUM` (e.g. an active concurrent
     /// transaction holds a lock or disk space is insufficient).
     pub fn vacuum(&mut self) -> Result<(), LoamError> {
-        let reactor = Arc::clone(&self.reactor);
-        let _write_guard = reactor.lock_write();
         self.conn.execute_batch("VACUUM;")?;
         Ok(())
     }
@@ -1403,14 +1216,6 @@ impl LoamDb {
     }
 }
 
-impl Drop for LoamDb {
-    fn drop(&mut self) {
-        if let Some(mut handle) = self.worker.take() {
-            let _ = handle.stop(&self.reactor);
-        }
-    }
-}
-
 impl sealed::ReaderSealed for LoamDb {
     fn read_ctx(&self) -> sealed::DocReadCtx<'_> {
         sealed::DocReadCtx {
@@ -1434,14 +1239,8 @@ impl sealed::WriterSealed for LoamDb {
 
 impl Writer for LoamDb {}
 
-fn configure_wal_pragmas(
-    conn: &Connection,
-    config: &LoamConfig,
-    set_journal_mode: bool,
-) -> Result<(), LoamError> {
-    if set_journal_mode {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-    }
+fn configure_wal_pragmas(conn: &Connection, config: &LoamConfig) -> Result<(), LoamError> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", config.synchronous.pragma_str())?;
     let clamped_ckpt = i32::try_from(config.wal_autocheckpoint).unwrap_or(i32::MAX);
     conn.pragma_update(None, "wal_autocheckpoint", clamped_ckpt)?;

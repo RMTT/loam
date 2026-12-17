@@ -369,11 +369,6 @@ impl DocMetaStore {
         })
     }
 
-    pub(crate) fn refresh_has_dormant(&mut self, conn: &Connection) -> Result<(), LoamError> {
-        self.has_dormant = load_has_dormant(conn)?;
-        Ok(())
-    }
-
     pub(crate) fn intern_peer(
         &mut self,
         conn: &Connection,

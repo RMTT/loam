@@ -1,7 +1,5 @@
 mod snapshot;
 
-use std::sync::Arc;
-
 use loam_core::{
     AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SNAPSHOT_KEY, AuthorityRecord,
     ConsensusAckRequest, EventBlock, Hlc, HorizonState, JoinNodeRequest, JoinNodeResponse,
@@ -295,7 +293,6 @@ impl<'a> LoamAuthority<'a> {
                 "authority_id cannot be empty".to_string(),
             ));
         }
-        let _write_guard = self.db.reactor.lock_write();
         with_immediate_tx(&self.db.conn, |conn| {
             pin_authority_id_in_tx(conn, authority_id)
         })
@@ -340,7 +337,6 @@ impl<'a> LoamAuthority<'a> {
     ///
     /// Returns [`LoamError`] if `_loam_meta` cannot be read or updated.
     pub fn record_pushed_hlc(&mut self, pushed_hlc: Hlc) -> Result<(), LoamError> {
-        let _write_guard = self.db.reactor.lock_write();
         with_immediate_tx(&self.db.conn, |conn| {
             let prev = read_last_pushed_hlc(conn)?;
             let next = prev.max(pushed_hlc);
@@ -458,11 +454,7 @@ impl<'a> LoamAuthority<'a> {
         for env in &resp.blocks {
             blocks.push(env.decode_event_block()?);
         }
-        let reactor = Arc::clone(&self.db.reactor);
-        let write_guard = reactor.lock_write();
-        let report = self
-            .db
-            .load_blocks_atomic_locked(&reactor, &write_guard, blocks)?;
+        let report = self.db.load_blocks_atomic(blocks)?;
 
         with_immediate_tx(&self.db.conn, |conn| {
             let prev = read_last_pulled_seq(conn)?;
@@ -694,14 +686,8 @@ impl<'a> LoamAuthority<'a> {
         f: impl FnOnce(&mut LoamDb) -> Result<T, LoamError>,
         post_commit: impl FnOnce(&mut LoamDb, T) -> Result<U, LoamError>,
     ) -> Result<U, LoamError> {
-        let reactor = Arc::clone(&self.db.reactor);
-        let _write_guard = reactor.lock_write();
         self.db.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let tx_res = (|| -> Result<T, LoamError> {
-            self.db.sync_from_worker_in_tx()?;
-            f(self.db)
-        })();
-        match tx_res {
+        match f(self.db) {
             Ok(val) => {
                 if let Err(err) = self.db.conn.execute_batch("COMMIT;") {
                     let _ = self.db.conn.execute_batch("ROLLBACK;");
@@ -726,7 +712,6 @@ impl<'a> LoamAuthority<'a> {
     ///
     /// Returns [`LoamError::Sqlite`] if the SQLite transaction fails.
     pub fn leave(&mut self) -> Result<(), LoamError> {
-        let _write_guard = self.db.reactor.lock_write();
         with_immediate_tx(&self.db.conn, |conn| {
             conn.execute("DELETE FROM _loam_authority", [])?;
             delete_meta_keys(

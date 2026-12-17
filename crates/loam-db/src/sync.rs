@@ -265,10 +265,7 @@ impl LoamSync<'_> {
     /// ```
     #[must_use]
     pub fn frontier(&self) -> Vec<Cid> {
-        self.db
-            .reactor
-            .frontier()
-            .unwrap_or_else(|| self.db.cache.frontier.iter().copied().collect())
+        self.db.cache.frontier.iter().copied().collect()
     }
 
     /// Exports all [`EventBlock`]s missing from `remote_frontier` in ascending `(hlc_ts, cid)`
@@ -669,7 +666,7 @@ impl LoamSync<'_> {
                 children,
             } => {
                 for &entry in &entries {
-                    if !self.db.reactor.is_known_or_compacted(&entry)?
+                    if !self.db.reactor.is_known_or_compacted(&entry)
                         && !storage::history_contains_cid(&self.db.conn, entry.cid())?
                         && session.mark_requested(entry)?
                     {
@@ -735,7 +732,7 @@ impl LoamSync<'_> {
                     |remote_only| remote_only_keys.push(remote_only),
                 );
                 for remote_only in remote_only_keys {
-                    if !self.db.reactor.is_known_or_compacted(&remote_only)?
+                    if !self.db.reactor.is_known_or_compacted(&remote_only)
                         && session.mark_requested(remote_only)?
                     {
                         out_wants.insert(remote_only);

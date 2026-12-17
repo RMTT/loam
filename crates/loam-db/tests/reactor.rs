@@ -1,14 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use loam_core::{
     Cid, CoreError, DocOp, EventBlock, FieldType, Fields, Hlc, Id, ManualClock, MapDelta, MapKey,
     NodeId, Value,
 };
 use loam_db::{
-    CollectionSchema, DEFAULT_REACTOR_BATCH_BLOCKS, DEFAULT_REACTOR_BATCH_WAIT, FieldDef,
-    LoamConfig, LoamDb, LoamError, ReactorWorkerConfig,
+    CollectionSchema, DEFAULT_REACTOR_BATCH_BLOCKS, FieldDef, LoamConfig, LoamDb, LoamError,
 };
 use tempfile::tempdir;
 
@@ -46,17 +44,6 @@ fn open_file(path: &std::path::Path, node: u8, ms: u64) -> (LoamDb, Arc<ManualCl
     db.register_collection(&task_schema()).expect("tasks");
     db.register_collection(&profile_schema()).expect("profiles");
     (db, clock)
-}
-
-fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if pred() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    pred()
 }
 
 #[test]
@@ -490,18 +477,10 @@ fn not_null_dormant_revival_and_incomplete_root_patch_withholding() {
 }
 
 #[test]
-fn background_wal_worker_batches_non_blocking_for_readers_and_foreground_tx() {
-    // In-memory DB rejects background worker.
-    let (mut mem, _) = open_mem(1, 100);
-    assert!(matches!(
-        mem.start_reactor_worker(),
-        Err(LoamError::WorkerUnavailable(_))
-    ));
-
+fn batched_materialization_with_concurrent_reader_revival_and_frontier_anchoring() {
     let dir = tempdir().expect("tempdir");
-    let (mut db, _) = open_file(&dir.path().join("worker.db"), 2, 1_000);
+    let (mut db, _) = open_file(&dir.path().join("batched.db"), 2, 1_000);
     let reader = db.open_reader().expect("reader");
-    db.start_reactor_worker().expect("start worker");
 
     // 60 ready blocks + 1 parked branch.
     let ready: Vec<EventBlock> = (0..60u64)
@@ -551,15 +530,27 @@ fn background_wal_worker_batches_non_blocking_for_readers_and_foreground_tx() {
 
     let mut batch = ready;
     batch.push(child);
-    db.ingest_blocks(batch).unwrap();
+    let report = db.ingest_blocks(batch).unwrap();
+    assert_eq!(report.ready, 60);
+    assert_eq!(report.pending, 1);
 
-    assert!(wait_until(Duration::from_secs(3), || {
-        let s = db.reactor_status();
-        s.ready == 0 && s.pending == 1
-    }));
+    // First batched step materializes 50 blocks; concurrent LoamReader sees the committed batch.
+    assert_eq!(
+        db.materialize_step(DEFAULT_REACTOR_BATCH_BLOCKS).unwrap(),
+        DEFAULT_REACTOR_BATCH_BLOCKS
+    );
+    assert_eq!(reader.query_raw("tasks").count().unwrap(), 50);
+
+    // Second step drains the remaining 10 ready blocks while child remains parked.
+    assert_eq!(
+        db.materialize_step(DEFAULT_REACTOR_BATCH_BLOCKS).unwrap(),
+        10
+    );
+    let status = db.reactor_status();
+    assert_eq!((status.ready, status.pending), (0, 1));
     assert_eq!(reader.query_raw("tasks").count().unwrap(), 60);
 
-    // Foreground delete + worker dormant revival + register/ingest frontier sync.
+    // Foreground delete + remote dormant revival + missing parent cascades parked child.
     let del_id = Id::raw("tasks", "r-0");
     assert!(db.delete(&del_id).unwrap());
     let revive = EventBlock::new(
@@ -573,11 +564,9 @@ fn background_wal_worker_batches_non_blocking_for_readers_and_foreground_tx() {
     )
     .unwrap();
     db.ingest_blocks([parent, revive]).unwrap();
-
-    assert!(wait_until(Duration::from_secs(3), || {
-        let s = db.reactor_status();
-        s.ready == 0 && s.pending == 0
-    }));
+    assert_eq!(db.flush_reactor().unwrap(), 3);
+    let status = db.reactor_status();
+    assert_eq!((status.ready, status.pending), (0, 0));
     assert_eq!(
         db.get(&del_id).unwrap().unwrap().get("done"),
         Some(&Value::Bool(true))
@@ -590,10 +579,9 @@ fn background_wal_worker_batches_non_blocking_for_readers_and_foreground_tx() {
         Some(&Value::Bool(true))
     );
 
-    // Calling register_collection + ingest_blocks after worker commit still syncs frontier for next write.
-    db.register_collection(&task_schema()).unwrap();
+    // Subsequent local write anchors to the post-materialization frontier.
     db.put(
-        &Id::raw("tasks", "after-worker"),
+        &Id::raw("tasks", "after-batch"),
         &Fields::new().set("title", "fg").set("done", false),
     )
     .unwrap();
@@ -602,70 +590,9 @@ fn background_wal_worker_batches_non_blocking_for_readers_and_foreground_tx() {
         .export_since(&[])
         .unwrap()
         .into_iter()
-        .find(|b| b.mutations.contains_key(&Id::raw("tasks", "after-worker")))
+        .find(|b| b.mutations.contains_key(&Id::raw("tasks", "after-batch")))
         .unwrap();
     assert!(!fg_block.parents.is_empty());
-
-    db.stop_reactor_worker().expect("stop worker");
-}
-
-#[test]
-fn background_worker_threshold_timer_causal_chain_and_drop_shutdown() {
-    let default_cfg = ReactorWorkerConfig::default();
-    assert_eq!(default_cfg.max_batch_blocks, DEFAULT_REACTOR_BATCH_BLOCKS);
-    assert_eq!(default_cfg.max_batch_wait, DEFAULT_REACTOR_BATCH_WAIT);
-
-    let dir = tempdir().expect("tempdir");
-
-    // 1. 50-block causal chain (only 1 root in ready_queue, 49 in pending_pool) flushes
-    //    immediately via the 50-block threshold without waiting for a 10s timer.
-    let (mut db, _) = open_file(&dir.path().join("chain.db"), 3, 1_000);
-    db.start_reactor_worker_with_config(ReactorWorkerConfig {
-        max_batch_blocks: 50,
-        max_batch_wait: Duration::from_secs(10),
-    })
-    .expect("start chain worker");
-
-    let mut chain = Vec::with_capacity(50);
-    let mut prev: Vec<Cid> = Vec::new();
-    for i in 0..50u64 {
-        let blk = EventBlock::new(
-            prev,
-            BTreeMap::from([(
-                Id::raw("tasks", "chain"),
-                DocOp::Upsert(
-                    Fields::new()
-                        .set("title", format!("step-{i}"))
-                        .set("done", false)
-                        .into(),
-                ),
-            )]),
-            Hlc::new(1_000 + i, 0),
-            NodeId([20u8; 32]),
-        )
-        .unwrap();
-        prev = vec![blk.cid];
-        chain.push(blk);
-    }
-
-    let start = Instant::now();
-    db.ingest_blocks(chain[..25].to_vec()).unwrap();
-    db.ingest_blocks(chain[25..].to_vec()).unwrap();
-    assert!(wait_until(Duration::from_secs(2), || {
-        let s = db.reactor_status();
-        s.ready == 0 && s.pending == 0
-    }));
-    assert!(start.elapsed() < Duration::from_secs(2));
-    // Dropping LoamDb joins and shuts down the worker cleanly.
-    drop(db);
-
-    // 2. Sub-threshold batch flushes via the default 25ms timer.
-    let (mut db2, _) = open_file(&dir.path().join("timer.db"), 4, 1_000);
-    db2.start_reactor_worker().expect("start default worker");
-    db2.ingest_blocks([chain[0].clone()]).unwrap();
-    assert!(wait_until(Duration::from_secs(2), || {
-        db2.reactor_status().ready == 0 && db2.get(&Id::raw("tasks", "chain")).unwrap().is_some()
-    }));
 }
 
 #[test]

@@ -28,10 +28,6 @@ pub enum LoamError {
     #[error("reader connection unavailable: {0}")]
     ReaderUnavailable(String),
 
-    /// Background reactor worker is unavailable (e.g. unnamed in-memory database without file backing).
-    #[error("background reactor worker unavailable: {0}")]
-    WorkerUnavailable(String),
-
     /// Read-only SQL primitive was given a mutating, DDL, or transaction-control statement.
     #[error("read-only query violation: {0}")]
     ReadOnly(String),
@@ -53,7 +49,7 @@ pub enum LoamError {
     #[error("authority error: {0}")]
     Authority(String),
 
-    /// Internal synchronization primitive was poisoned or worker failed.
+    /// Internal synchronization primitive was poisoned or internal invariant failed.
     #[error("internal state error: {0}")]
     Internal(String),
 }

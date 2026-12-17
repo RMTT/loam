@@ -487,7 +487,6 @@ fn latch_hook_error(err: &LoamError) -> LoamError {
         LoamError::UnknownSchemaItem(s) => LoamError::UnknownSchemaItem(s.clone()),
         LoamError::Aborted(s) => LoamError::Aborted(s.clone()),
         LoamError::ReaderUnavailable(s) => LoamError::ReaderUnavailable(s.clone()),
-        LoamError::WorkerUnavailable(s) => LoamError::WorkerUnavailable(s.clone()),
         LoamError::ReadOnly(s) => LoamError::ReadOnly(s.clone()),
         LoamError::InvalidQuery(s) => LoamError::InvalidQuery(s.clone()),
         LoamError::IncompatibleStorageFormat(s) => LoamError::IncompatibleStorageFormat(s.clone()),

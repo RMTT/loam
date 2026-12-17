@@ -57,7 +57,6 @@ pub(crate) struct ReactorState {
     ready_queue: BTreeSet<(Hlc, Cid)>,
     unanchored_rejected_waiters: HashMap<Cid, Vec<Cid>>,
     unanchored_rejected_missing: HashMap<Cid, (Hlc, HashSet<Cid>)>,
-    pub(crate) shutdown: bool,
 }
 
 impl ReactorState {
@@ -149,28 +148,8 @@ impl ReactorState {
         }
     }
 
-    pub(crate) fn has_ready_work(&self) -> bool {
-        !self.ready_queue.is_empty()
-    }
-
     pub(crate) fn is_pending(&self, cid: &Cid) -> bool {
         self.pending_pool.contains_key(cid)
-    }
-
-    /// Returns `true` iff at least `max_blocks` causally ready blocks can be materialized in a
-    /// single batch (including descendants in `PendingPool` that cascade as earlier blocks in the
-    /// batch materialize).
-    pub(crate) fn has_full_batch(&self, max_blocks: usize) -> bool {
-        if max_blocks == 0 {
-            return false;
-        }
-        if self.ready_queue.len() >= max_blocks {
-            return true;
-        }
-        if self.ready_queue.is_empty() {
-            return false;
-        }
-        self.traverse_ready_batch(max_blocks, false).0 >= max_blocks
     }
 
     pub(crate) fn is_known_or_compacted(&self, key: &MstKey) -> bool {
