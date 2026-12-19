@@ -1075,6 +1075,7 @@ pub(crate) fn mark_history_block_materialized(
 }
 
 pub(crate) fn load_history_blocks(conn: &Connection) -> Result<Vec<EventBlock>, LoamError> {
+    // TODO: pagination rather than "load all"
     let mut stmt = conn.prepare(
         "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
          FROM _loam_history_log h
