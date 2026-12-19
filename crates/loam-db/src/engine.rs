@@ -27,10 +27,11 @@ use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
     CollectionCatalog, DocMetaStore, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY,
-    check_storage_format_version, delete_rejected_block_in_tx, init_internal_tables,
-    insert_history_block, insert_rejected_block_in_tx, load_frontier, load_max_persisted_hlc,
-    load_registered_schemas, load_rejected_blocks_by_cids, promote_extra_fields_on_upgrade,
-    save_frontier, update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
+    check_pinned_node_id, check_storage_format_version, delete_rejected_block_in_tx,
+    init_internal_tables, insert_history_block, insert_rejected_block_in_tx, load_frontier,
+    load_max_persisted_hlc, load_registered_schemas, load_rejected_blocks_by_cids,
+    promote_extra_fields_on_upgrade, save_frontier, update_inline_meta_row,
+    upsert_collection_schema, with_immediate_tx,
 };
 use crate::sync::{IngestReport, LoamSync};
 use crate::tx::LoamTx;
@@ -269,18 +270,25 @@ pub(crate) struct ReplicaCache {
 impl LoamDb {
     /// Opens or initializes a file-backed [`LoamDb`] in SQLite WAL mode.
     ///
+    /// Pins `node_id` in `_loam_meta` on first open so subsequent reopens verify replica identity.
+    ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if SQLite cannot open/initialize the file or stored metadata is invalid.
+    /// Returns [`LoamError::NodeIdMismatch`] if the database is pinned to a different [`NodeId`],
+    /// or [`LoamError`] if SQLite cannot open/initialize the file or stored metadata is invalid.
     pub fn open(path: impl AsRef<Path>, node_id: NodeId) -> Result<Self, LoamError> {
         Self::open_with_config(path, LoamConfig::new(node_id))
     }
 
     /// Opens or initializes a file-backed [`LoamDb`] with custom [`LoamConfig`].
     ///
+    /// Pins `config.node_id` in `_loam_meta` on first open so subsequent reopens verify replica
+    /// identity.
+    ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if SQLite cannot open/initialize the file or stored metadata is invalid.
+    /// Returns [`LoamError::NodeIdMismatch`] if the database is pinned to a different [`NodeId`],
+    /// or [`LoamError`] if SQLite cannot open/initialize the file or stored metadata is invalid.
     pub fn open_with_config(path: impl AsRef<Path>, config: LoamConfig) -> Result<Self, LoamError> {
         let path_buf = path.as_ref().to_path_buf();
         let conn = Connection::open(&path_buf)?;
@@ -314,12 +322,13 @@ impl LoamDb {
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         conn.pragma_update(None, "busy_timeout", 5000)?;
         check_storage_format_version(&conn)?;
+        check_pinned_node_id(&conn, config.node_id)?;
 
         if db_path.is_some() {
             configure_wal_pragmas(&conn, &config)?;
         }
 
-        init_internal_tables(&conn)?;
+        init_internal_tables(&conn, config.node_id)?;
         let mst = load_or_heal_mst(&conn)?;
 
         let hook_state = Arc::new(Mutex::new(HookState::default()));

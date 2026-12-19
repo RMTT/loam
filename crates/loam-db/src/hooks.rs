@@ -490,6 +490,10 @@ fn latch_hook_error(err: &LoamError) -> LoamError {
         LoamError::ReadOnly(s) => LoamError::ReadOnly(s.clone()),
         LoamError::InvalidQuery(s) => LoamError::InvalidQuery(s.clone()),
         LoamError::IncompatibleStorageFormat(s) => LoamError::IncompatibleStorageFormat(s.clone()),
+        LoamError::NodeIdMismatch { expected, provided } => LoamError::NodeIdMismatch {
+            expected: *expected,
+            provided: *provided,
+        },
         LoamError::CausalViolation(s) => LoamError::CausalViolation(s.clone()),
         LoamError::Authority(s) => LoamError::Authority(s.clone()),
         LoamError::Internal(s) => LoamError::Internal(s.clone()),

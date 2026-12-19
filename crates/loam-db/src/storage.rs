@@ -594,8 +594,42 @@ pub(crate) fn check_storage_format_version(conn: &Connection) -> Result<(), Loam
     Ok(())
 }
 
-/// Atomically initializes Loam's internal tables, `storage_format_version`, and MST tables.
-pub(crate) fn init_internal_tables(conn: &Connection) -> Result<(), LoamError> {
+/// Validates that an existing database matches the supplied `node_id` without mutating it.
+pub(crate) fn check_pinned_node_id(conn: &Connection, node_id: NodeId) -> Result<(), LoamError> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_loam_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(());
+    }
+
+    let raw: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT value FROM _loam_meta WHERE key = ?1",
+            params![META_LOCAL_NODE_ID],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(bytes) = raw {
+        let expected = NodeId::from_slice(&bytes)?;
+        if expected != node_id {
+            return Err(LoamError::NodeIdMismatch {
+                expected,
+                provided: node_id,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Atomically initializes Loam's internal tables, `storage_format_version`, `local_node_id`, and
+/// MST tables.
+pub(crate) fn init_internal_tables(
+    conn: &Connection,
+    local_node_id: NodeId,
+) -> Result<(), LoamError> {
     with_immediate_tx(conn, |conn| {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS _loam_peers (
@@ -662,6 +696,20 @@ pub(crate) fn init_internal_tables(conn: &Connection) -> Result<(), LoamError> {
             "INSERT OR IGNORE INTO _loam_meta (key, value) VALUES ('storage_format_version', ?1)",
             params![STORAGE_FORMAT_VERSION.to_be_bytes().as_slice()],
         )?;
+        match load_meta_bytes(conn, META_LOCAL_NODE_ID)? {
+            Some(bytes) => {
+                let expected = NodeId::from_slice(&bytes)?;
+                if expected != local_node_id {
+                    return Err(LoamError::NodeIdMismatch {
+                        expected,
+                        provided: local_node_id,
+                    });
+                }
+            }
+            None => {
+                upsert_meta_bytes(conn, META_LOCAL_NODE_ID, local_node_id.as_bytes())?;
+            }
+        }
         init_mst_tables(conn)?;
         Ok(())
     })
@@ -1428,6 +1476,7 @@ pub(crate) fn delete_meta_keys(conn: &Connection, keys: &[&str]) -> Result<(), L
     Ok(())
 }
 
+pub(crate) const META_LOCAL_NODE_ID: &str = "local_node_id";
 pub(crate) const META_COMPACTED_FRONTIER: &str = "compacted_frontier";
 pub(crate) const META_COMPACTED_ANCHORS: &str = "compacted_anchors";
 pub(crate) const META_LAST_COMPACTED_HLC: &str = "last_compacted_hlc";

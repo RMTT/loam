@@ -1,4 +1,4 @@
-use loam_core::CoreError;
+use loam_core::{CoreError, NodeId};
 use thiserror::Error;
 
 /// Errors returned by `loam-db` operations.
@@ -40,6 +40,15 @@ pub enum LoamError {
     /// Database file uses an unsupported on-disk storage format version.
     #[error("incompatible storage format: {0}")]
     IncompatibleStorageFormat(String),
+
+    /// Database file is pinned to a different replica [`NodeId`] than the one supplied on open.
+    #[error("replica node_id mismatch: database is pinned to {expected}, got {provided}")]
+    NodeIdMismatch {
+        /// Replica [`NodeId`] persisted in `_loam_meta`.
+        expected: NodeId,
+        /// Replica [`NodeId`] supplied on open.
+        provided: NodeId,
+    },
 
     /// Incoming **EventBlock** violated causal clock monotonicity (`parent.hlc_ts < child.hlc_ts`).
     #[error("causal invariant violation: {0}")]

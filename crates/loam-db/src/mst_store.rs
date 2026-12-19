@@ -342,7 +342,8 @@ mod tests {
 
     fn setup_conn() -> Connection {
         let conn = Connection::open_in_memory().expect("open memory");
-        crate::storage::init_internal_tables(&conn).expect("init internal tables");
+        crate::storage::init_internal_tables(&conn, loam_core::NodeId([1u8; 32]))
+            .expect("init internal tables");
         conn
     }
 

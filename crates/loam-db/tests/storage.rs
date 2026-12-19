@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use loam_core::{FieldType, Fields, Id, ManualClock, NodeId, Value};
+use loam_core::{CoreError, FieldType, Fields, Id, ManualClock, NodeId, Value};
 use loam_db::doc_state::{DocState, InlineMetaRow};
 use loam_db::rusqlite::{Connection, params};
 use loam_db::{
@@ -194,15 +194,123 @@ fn zstd_history_log_incompatible_format_and_peer_table_errors() {
 
     // Dropping `_loam_peers` out of band while open surfaces as `LoamError::Sqlite` on peer intern.
     drop(db);
-    let mut broken = LoamDb::open(&db_path, NodeId([0x99; 32])).expect("reopen");
+    let broken_path = dir.path().join("broken_peers.db");
+    let mut broken = LoamDb::open(&broken_path, NodeId([0x99; 32])).expect("open broken");
+    broken
+        .register_collection(&items_schema())
+        .expect("register");
     {
-        let raw = Connection::open(&db_path).expect("raw");
+        let raw = Connection::open(&broken_path).expect("raw");
         raw.execute("DROP TABLE _loam_peers", []).unwrap();
     }
     assert!(matches!(
         broken.create_raw("items", &Fields::new().set("title", "x").set("score", 1i64)),
         Err(LoamError::Sqlite(_))
     ));
+}
+
+#[test]
+fn node_id_pinning_enforces_identity_across_reopens() {
+    let dir = tempdir().expect("tempdir");
+    let node_a = NodeId([0x11; 32]);
+    let node_b = NodeId([0x22; 32]);
+
+    // 1. Fresh open persists `_loam_meta['local_node_id']`, reopen with same NodeId succeeds.
+    let db_path = dir.path().join("pinned.db");
+    {
+        let db = LoamDb::open(&db_path, node_a).expect("open A");
+        let stored: Vec<u8> = db
+            .sql_query_one(
+                "SELECT value FROM _loam_meta WHERE key = 'local_node_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.as_slice(), node_a.as_bytes());
+    }
+    drop(LoamDb::open(&db_path, node_a).expect("reopen A"));
+
+    // 2. Reopen with a different NodeId fails with NodeIdMismatch.
+    let err = LoamDb::open(&db_path, node_b)
+        .err()
+        .expect("mismatch error");
+    assert!(matches!(
+        err,
+        LoamError::NodeIdMismatch { expected, provided }
+            if expected == node_a && provided == node_b
+    ));
+
+    // 3. Pre-WAL fail-fast: non-WAL DB with pinned local_node_id rejects mismatch without `-wal`.
+    let prewal_path = dir.path().join("prewal_mismatch.db");
+    {
+        let raw = Connection::open(&prewal_path).expect("raw prewal");
+        raw.execute_batch(
+            "CREATE TABLE _loam_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);",
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO _loam_meta (key, value) VALUES ('storage_format_version', ?1), ('local_node_id', ?2)",
+            params![1u32.to_be_bytes().as_slice(), node_a.as_bytes().as_slice()],
+        )
+        .unwrap();
+    }
+    let prewal_err = LoamDb::open(&prewal_path, node_b)
+        .err()
+        .expect("prewal mismatch");
+    assert!(matches!(
+        prewal_err,
+        LoamError::NodeIdMismatch { expected, provided }
+            if expected == node_a && provided == node_b
+    ));
+    assert!(!prewal_path.with_extension("db-wal").exists());
+
+    // 4. Legacy DB missing `local_node_id` pins on open and rejects mismatch afterwards.
+    let legacy_path = dir.path().join("legacy.db");
+    {
+        let raw = Connection::open(&legacy_path).expect("raw legacy");
+        raw.execute_batch(
+            "CREATE TABLE _loam_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);",
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO _loam_meta (key, value) VALUES ('storage_format_version', ?1)",
+            params![1u32.to_be_bytes().as_slice()],
+        )
+        .unwrap();
+    }
+    drop(LoamDb::open(&legacy_path, node_a).expect("legacy upgrade open"));
+    let legacy_err = LoamDb::open(&legacy_path, node_b)
+        .err()
+        .expect("legacy mismatch");
+    assert!(matches!(
+        legacy_err,
+        LoamError::NodeIdMismatch { expected, provided }
+            if expected == node_a && provided == node_b
+    ));
+
+    // 5. Malformed `local_node_id` fails fast without creating a `-wal` file.
+    let malformed_path = dir.path().join("malformed_node.db");
+    {
+        let raw = Connection::open(&malformed_path).expect("raw malformed");
+        raw.execute_batch(
+            "CREATE TABLE _loam_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);",
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO _loam_meta (key, value) VALUES ('storage_format_version', ?1), ('local_node_id', X'AABB')",
+            params![1u32.to_be_bytes().as_slice()],
+        )
+        .unwrap();
+    }
+    let malformed_err = LoamDb::open(&malformed_path, node_a)
+        .err()
+        .expect("malformed error");
+    assert!(matches!(
+        malformed_err,
+        LoamError::Core(CoreError::InvalidEncoding(_))
+    ));
+    assert!(!malformed_path.with_extension("db-wal").exists());
 }
 
 #[test]
