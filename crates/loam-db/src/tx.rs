@@ -61,8 +61,13 @@ impl<'a> LoamTx<'a> {
         }
     }
 
-    /// Executes a SQL write statement under statement-level C-hook rollback protection.
-    fn run_statement<F, R>(&self, f: F) -> Result<R, LoamError>
+    /// Executes local user write statement(s) on **Present Table**s under `sqlite3_preupdate_hook`
+    /// staging (`begin_stmt` / `commit_stmt` / `discard_stmt`) so hook-captured mutations roll back
+    /// cleanly if a statement fails.
+    ///
+    /// Reads, transaction/savepoint control, DDL, and internal engine SQL (executed while
+    /// `capture_enabled` is `false`) run directly on `rusqlite::Connection`.
+    fn run_captured_stmts<F, R>(&self, f: F) -> Result<R, LoamError>
     where
         F: FnOnce(&Connection) -> rusqlite::Result<R>,
     {
@@ -153,7 +158,7 @@ impl<'a> LoamTx<'a> {
                         .to_string(),
                 ))
             } else {
-                self.run_statement(|_| stmt.execute(params))
+                self.run_captured_stmts(|_| stmt.execute(params))
                     .map_err(|err| match err {
                         LoamError::Sqlite(sql_err) => map_sql_exec_err(sql_err),
                         other => other,
@@ -189,7 +194,7 @@ impl<'a> LoamTx<'a> {
         let target_id = generate_uuid_v7(self.clock.now_ms());
         let (schema, param_refs) = self.prepare_doc_params(collection, &target_id, fields)?;
         let sql = build_insert_sql(schema, false);
-        self.run_statement(|conn| {
+        self.run_captured_stmts(|conn| {
             let mut stmt = conn.prepare_cached(&sql)?;
             stmt.execute(rusqlite::params_from_iter(param_refs))
         })?;
@@ -209,7 +214,7 @@ impl<'a> LoamTx<'a> {
         }
         let (schema, param_refs) = self.prepare_doc_params(collection, doc_id, fields)?;
         let sql = build_insert_sql(schema, true);
-        self.run_statement(|conn| {
+        self.run_captured_stmts(|conn| {
             let mut stmt = conn.prepare_cached(&sql)?;
             stmt.execute(rusqlite::params_from_iter(param_refs))
         })?;
@@ -262,7 +267,7 @@ impl<'a> LoamTx<'a> {
         }
 
         let sql = build_insert_sql_for_fields(&reg_schema.name, &doc_schema.fields, true);
-        self.run_statement(|conn| {
+        self.run_captured_stmts(|conn| {
             let mut stmt = conn.prepare_cached(&sql)?;
             stmt.execute(rusqlite::params_from_iter(param_refs))
         })?;
@@ -333,7 +338,7 @@ impl<'a> LoamTx<'a> {
             param_refs.push(value_to_sql(val)?);
         }
         let _ = write!(sql, " WHERE \"{DOC_ID_COLUMN}\" = ?1");
-        let updated = self.run_statement(|conn| {
+        let updated = self.run_captured_stmts(|conn| {
             let mut stmt = conn.prepare_cached(&sql)?;
             stmt.execute(rusqlite::params_from_iter(param_refs))
         })?;
@@ -350,7 +355,7 @@ impl<'a> LoamTx<'a> {
             "DELETE FROM \"main\".\"{}\" WHERE \"{DOC_ID_COLUMN}\" = ?1",
             schema.name
         );
-        let deleted = self.run_statement(|conn| {
+        let deleted = self.run_captured_stmts(|conn| {
             let mut stmt = conn.prepare_cached(&sql)?;
             stmt.execute(params![doc_id])
         })?;
