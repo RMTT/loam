@@ -4,11 +4,12 @@ use loam_core::codec::decode_parents;
 use loam_core::{Cid, EventBlock, Hlc, MstKey};
 use rusqlite::Connection;
 
-use super::ReactorStatus;
+use super::{ProjectedEventBlock, ReactorStatus};
 use crate::error::LoamError;
 use crate::storage::{
-    META_COMPACTED_ANCHORS, META_COMPACTED_FRONTIER, load_compacted_cids, load_last_compacted_hlc,
-    load_latest_snapshot_anchors_if_at_least, load_rejected_cids, load_unanchored_rejected_blocks,
+    META_COMPACTED_ANCHORS, META_COMPACTED_FRONTIER, canonicalize_cids, load_compacted_cids,
+    load_last_compacted_hlc, load_latest_snapshot_anchors_if_at_least, load_rejected_cids,
+    load_unanchored_rejected_blocks,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,29 @@ impl QuarantineReason {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct AdmittedBlock {
+    pub(crate) block: EventBlock,
+    pub(crate) projected_parents: Option<Vec<Cid>>,
+    pub(crate) certified_anchors: Vec<Cid>,
+}
+
+impl AdmittedBlock {
+    pub(crate) fn effective_parents(&self) -> &[Cid] {
+        self.projected_parents
+            .as_deref()
+            .unwrap_or(&self.block.parents)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ValidatedProjectedBatch {
+    pub(crate) admitted: Vec<AdmittedBlock>,
+    pub(crate) quarantined: Vec<(EventBlock, QuarantineReason)>,
+    pub(crate) duplicates: usize,
+}
+
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct ValidatedBatch {
     pub(crate) admitted: Vec<EventBlock>,
@@ -109,7 +133,7 @@ impl ReactorState {
 
         {
             let mut stmt = conn.prepare(
-                "SELECT cid, parents_blob, hlc_ts
+                "SELECT cid, COALESCE(projected_parents_blob, parents_blob), hlc_ts
                  FROM _loam_history_log
                  WHERE is_materialized = 0
                  ORDER BY hlc_ts ASC, cid ASC",
@@ -146,6 +170,10 @@ impl ReactorState {
             ready: self.ready_queue.len(),
             pending: self.pending_pool.len(),
         }
+    }
+
+    pub(crate) fn known_hlcs(&self) -> &HashMap<Cid, Hlc> {
+        &self.known_hlcs
     }
 
     pub(crate) fn is_pending(&self, cid: &Cid) -> bool {
@@ -290,23 +318,26 @@ impl ReactorState {
 
     /// Returns the quarantine reason if an incoming block must be diverted into
     /// `_loam_rejected_log` rather than entering `_loam_history_log` / `PendingPool`.
-    pub(crate) fn quarantine_reason(
+    pub(crate) fn quarantine_reason_for_parents(
         &self,
-        block: &EventBlock,
+        block_hlc: Hlc,
+        dep_parents: &[Cid],
         is_stable: bool,
         admitted_in_batch: &HashSet<Cid>,
+        certified_anchors: &HashSet<Cid>,
     ) -> Option<QuarantineReason> {
         if is_stable {
             return None;
         }
         let t_horizon = self.compacted_horizon?;
-        if block.hlc_ts <= t_horizon {
+        if block_hlc <= t_horizon {
             return Some(QuarantineReason::AtOrBelowHorizon);
         }
-        for &parent_cid in &block.parents {
+        for &parent_cid in dep_parents {
             if !self.materialized.contains(&parent_cid)
                 && !self.known_hlcs.contains_key(&parent_cid)
                 && !admitted_in_batch.contains(&parent_cid)
+                && !certified_anchors.contains(&parent_cid)
             {
                 return Some(QuarantineReason::UnanchoredParent);
             }
@@ -314,65 +345,126 @@ impl ReactorState {
         None
     }
 
-    /// Verifies CID and strict causal clock monotonicity (`parent.hlc_ts < child.hlc_ts`) for an
-    /// incoming batch, returning deduplicated admitted blocks, quarantined stale tentative blocks,
-    /// and the duplicate count without mutating reactor state.
-    pub(crate) fn validate_and_filter_batch(
+    #[cfg(test)]
+    pub(crate) fn quarantine_reason(
         &self,
-        blocks: Vec<EventBlock>,
-    ) -> Result<ValidatedBatch, LoamError> {
-        let mut unique_new: Vec<EventBlock> = Vec::with_capacity(blocks.len());
+        block: &EventBlock,
+        is_stable: bool,
+        admitted_in_batch: &HashSet<Cid>,
+    ) -> Option<QuarantineReason> {
+        let empty = HashSet::new();
+        self.quarantine_reason_for_parents(
+            block.hlc_ts,
+            &block.parents,
+            is_stable,
+            admitted_in_batch,
+            &empty,
+        )
+    }
+
+    /// Verifies CID, projection integrity, and strict causal clock monotonicity
+    /// (`parent.hlc_ts < child.hlc_ts`) for an incoming batch of [`ProjectedEventBlock`]s,
+    /// returning deduplicated admitted blocks, quarantined stale tentative blocks, and duplicate
+    /// count without mutating reactor state.
+    pub(crate) fn validate_and_filter_projected_batch(
+        &self,
+        blocks: Vec<ProjectedEventBlock>,
+    ) -> Result<ValidatedProjectedBatch, LoamError> {
+        struct PreparedBlock {
+            block: EventBlock,
+            projected_parents: Option<Vec<Cid>>,
+            compacted_anchors: Vec<Cid>,
+        }
+
+        let mut unique_new: Vec<PreparedBlock> = Vec::with_capacity(blocks.len());
         let mut batch_hlcs: HashMap<Cid, Hlc> = HashMap::new();
         let mut duplicates = 0usize;
 
-        for block in blocks {
-            block.verify()?;
-            if self.known_hlcs.contains_key(&block.cid)
-                || self.anchored.contains(&block.cid)
-                || batch_hlcs.contains_key(&block.cid)
+        for item in blocks {
+            item.block.verify()?;
+            if self.known_hlcs.contains_key(&item.block.cid)
+                || self.anchored.contains(&item.block.cid)
+                || batch_hlcs.contains_key(&item.block.cid)
             {
                 duplicates += 1;
                 continue;
             }
-            batch_hlcs.insert(block.cid, block.hlc_ts);
-            unique_new.push(block);
-        }
-
-        for block in &unique_new {
-            if !block.parents.is_empty() && block.hlc_ts == Hlc::ZERO {
+            let projected_parents = item.projected_parents.map(|raw| {
+                let canon = canonicalize_cids(&raw);
+                if canon == item.block.parents {
+                    None
+                } else {
+                    Some(canon)
+                }
+            });
+            let projected_parents = projected_parents.flatten();
+            let compacted_anchors = canonicalize_cids(&item.compacted_anchors);
+            {
+                let dep_parents = projected_parents.as_deref().unwrap_or(&item.block.parents);
+                for &anchor_cid in &compacted_anchors {
+                    if !dep_parents.contains(&anchor_cid) {
+                        return Err(LoamError::CausalViolation(format!(
+                            "EventBlock {} compacted_anchor {} is not present in effective parents",
+                            item.block.cid, anchor_cid
+                        )));
+                    }
+                }
+            }
+            if !compacted_anchors.is_empty() && self.compacted_horizon.is_none() {
                 return Err(LoamError::CausalViolation(format!(
-                    "non-root EventBlock {} cannot have Hlc::ZERO",
-                    block.cid
+                    "EventBlock {} supplied compacted_anchors on an uncompacted replica",
+                    item.block.cid
                 )));
             }
-            for &parent_cid in &block.parents {
-                if parent_cid == block.cid {
+            batch_hlcs.insert(item.block.cid, item.block.hlc_ts);
+            unique_new.push(PreparedBlock {
+                block: item.block,
+                projected_parents,
+                compacted_anchors,
+            });
+        }
+
+        for item in &unique_new {
+            let dep_parents = item
+                .projected_parents
+                .as_deref()
+                .unwrap_or(&item.block.parents);
+            if (!item.block.parents.is_empty() || !dep_parents.is_empty())
+                && item.block.hlc_ts == Hlc::ZERO
+            {
+                return Err(LoamError::CausalViolation(format!(
+                    "non-root EventBlock {} cannot have Hlc::ZERO",
+                    item.block.cid
+                )));
+            }
+            for &parent_cid in dep_parents.iter().chain(item.block.parents.iter()) {
+                if parent_cid == item.block.cid {
                     return Err(LoamError::CausalViolation(format!(
                         "EventBlock {} references itself as a parent",
-                        block.cid
+                        item.block.cid
                     )));
                 }
                 if let Some(&parent_hlc) = self
                     .known_hlcs
                     .get(&parent_cid)
                     .or_else(|| batch_hlcs.get(&parent_cid))
-                    && parent_hlc >= block.hlc_ts
+                    && parent_hlc >= item.block.hlc_ts
                 {
                     return Err(LoamError::CausalViolation(format!(
                         "EventBlock {} (hlc {:?}) must be strictly greater than parent {} (hlc {:?})",
-                        block.cid, block.hlc_ts, parent_cid, parent_hlc
+                        item.block.cid, item.block.hlc_ts, parent_cid, parent_hlc
                     )));
                 }
             }
 
-            if let Some(waiting_children) = self.reverse_listeners.get(&block.cid) {
+            if let Some(waiting_children) = self.reverse_listeners.get(&item.block.cid) {
                 for &child_cid in waiting_children {
                     if let Some(child_entry) = self.pending_pool.get(&child_cid)
-                        && block.hlc_ts >= child_entry.hlc_ts
+                        && item.block.hlc_ts >= child_entry.hlc_ts
                     {
                         return Err(LoamError::CausalViolation(format!(
                             "parent EventBlock {} (hlc {:?}) must be strictly less than pending child {} (hlc {:?})",
-                            block.cid, block.hlc_ts, child_cid, child_entry.hlc_ts
+                            item.block.cid, item.block.hlc_ts, child_cid, child_entry.hlc_ts
                         )));
                     }
                 }
@@ -380,48 +472,118 @@ impl ReactorState {
         }
 
         if self.compacted_horizon.is_none() {
-            return Ok(ValidatedBatch {
-                admitted: unique_new,
+            let admitted = unique_new
+                .into_iter()
+                .map(|item| AdmittedBlock {
+                    block: item.block,
+                    projected_parents: item.projected_parents,
+                    certified_anchors: Vec::new(),
+                })
+                .collect();
+            return Ok(ValidatedProjectedBatch {
+                admitted,
                 quarantined: Vec::new(),
                 duplicates,
             });
         }
 
-        unique_new.sort_unstable_by_key(|b| (b.hlc_ts, b.cid));
+        let horizon = self.compacted_horizon.expect("checked Some above");
+        unique_new.sort_unstable_by_key(|b| (b.block.hlc_ts, b.block.cid));
         let mut admitted = Vec::with_capacity(unique_new.len());
         let mut quarantined = Vec::new();
         let mut admitted_in_batch = HashSet::with_capacity(unique_new.len());
-        for block in unique_new {
-            if let Some(reason) = self.quarantine_reason(&block, false, &admitted_in_batch) {
-                if self.rejected_cids.contains(&block.cid) {
+        for item in unique_new {
+            let dep_parents = item
+                .projected_parents
+                .as_deref()
+                .unwrap_or(&item.block.parents);
+            let mut certified_anchors: Vec<Cid> = Vec::new();
+            if item.block.hlc_ts > horizon {
+                for anchor_cid in item.compacted_anchors {
+                    if let Some(&anchor_hlc) = self
+                        .known_hlcs
+                        .get(&anchor_cid)
+                        .or_else(|| batch_hlcs.get(&anchor_cid))
+                        && anchor_hlc > horizon
+                    {
+                        return Err(LoamError::CausalViolation(format!(
+                            "EventBlock {} compacted_anchor {} (hlc {:?}) exceeds local horizon {:?}",
+                            item.block.cid, anchor_cid, anchor_hlc, horizon
+                        )));
+                    }
+                    let is_in_batch = batch_hlcs.contains_key(&anchor_cid);
+                    let is_local_pending = self.known_hlcs.contains_key(&anchor_cid)
+                        && !self.materialized.contains(&anchor_cid);
+                    if !is_in_batch && !is_local_pending {
+                        certified_anchors.push(anchor_cid);
+                    }
+                }
+            }
+            let certified_set: HashSet<Cid> = certified_anchors.iter().copied().collect();
+            if let Some(reason) = self.quarantine_reason_for_parents(
+                item.block.hlc_ts,
+                dep_parents,
+                false,
+                &admitted_in_batch,
+                &certified_set,
+            ) {
+                if self.rejected_cids.contains(&item.block.cid) {
                     duplicates += 1;
                 } else {
-                    quarantined.push((block, reason));
+                    quarantined.push((item.block, reason));
                 }
             } else {
-                admitted_in_batch.insert(block.cid);
-                admitted.push(block);
+                admitted_in_batch.insert(item.block.cid);
+                admitted.push(AdmittedBlock {
+                    block: item.block,
+                    projected_parents: item.projected_parents,
+                    certified_anchors,
+                });
             }
         }
 
-        Ok(ValidatedBatch {
+        Ok(ValidatedProjectedBatch {
             admitted,
             quarantined,
             duplicates,
         })
     }
 
-    /// Registers newly persisted (`is_materialized = 0`) blocks into `ReadyQueue` or `PendingPool`
-    /// and records newly quarantined blocks after SQLite `COMMIT` succeeds.
-    pub(crate) fn register_ingested_batch(
+    #[cfg(test)]
+    pub(crate) fn validate_and_filter_batch(
+        &self,
+        blocks: Vec<EventBlock>,
+    ) -> Result<ValidatedBatch, LoamError> {
+        let validated = self.validate_and_filter_projected_batch(
+            blocks
+                .into_iter()
+                .map(ProjectedEventBlock::from_block)
+                .collect(),
+        )?;
+        Ok(ValidatedBatch {
+            admitted: validated.admitted.into_iter().map(|a| a.block).collect(),
+            quarantined: validated.quarantined,
+            duplicates: validated.duplicates,
+        })
+    }
+
+    /// Registers newly persisted (`is_materialized = 0`) projected blocks into `ReadyQueue` or
+    /// `PendingPool`, records certified compacted anchors, and records newly quarantined blocks
+    /// after SQLite `COMMIT` succeeds.
+    pub(crate) fn register_ingested_projected_batch(
         &mut self,
-        admitted: &[EventBlock],
+        admitted: &[AdmittedBlock],
         quarantined: &[(EventBlock, QuarantineReason)],
     ) -> (usize, usize) {
-        for block in admitted {
-            self.rejected_cids.remove(&block.cid);
-            self.remove_rejected_child(block.cid);
-            self.clear_parent_from_waiters(block.cid);
+        for item in admitted {
+            for &anchor_cid in &item.certified_anchors {
+                self.anchored.insert(anchor_cid);
+                self.clear_parent_from_waiters(anchor_cid);
+                self.mark_materialized(anchor_cid);
+            }
+            self.rejected_cids.remove(&item.block.cid);
+            self.remove_rejected_child(item.block.cid);
+            self.clear_parent_from_waiters(item.block.cid);
         }
         for (block, reason) in quarantined {
             self.rejected_cids.insert(block.cid);
@@ -433,15 +595,37 @@ impl ReactorState {
         }
         let mut ready = 0usize;
         let mut pending = 0usize;
-        for block in admitted {
-            self.known_hlcs.insert(block.cid, block.hlc_ts);
-            if self.enqueue_unmaterialized(block.cid, block.hlc_ts, &block.parents) {
+        for item in admitted {
+            self.known_hlcs.insert(item.block.cid, item.block.hlc_ts);
+            if self.enqueue_unmaterialized(
+                item.block.cid,
+                item.block.hlc_ts,
+                item.effective_parents(),
+            ) {
                 ready += 1;
             } else {
                 pending += 1;
             }
         }
         (ready, pending)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_ingested_batch(
+        &mut self,
+        admitted: &[EventBlock],
+        quarantined: &[(EventBlock, QuarantineReason)],
+    ) -> (usize, usize) {
+        let wrapped: Vec<AdmittedBlock> = admitted
+            .iter()
+            .cloned()
+            .map(|block| AdmittedBlock {
+                block,
+                projected_parents: None,
+                certified_anchors: Vec::new(),
+            })
+            .collect();
+        self.register_ingested_projected_batch(&wrapped, quarantined)
     }
 
     /// Registers a freshly committed local (`is_materialized = 1`) block into `MaterializedSet`.
@@ -692,13 +876,67 @@ impl ReactorState {
     }
 }
 
+/// Computes the updated **MaterializedFrontier** after advancing the compacted horizon to
+/// `horizon_hlc` with Authority `horizon_frontier`.
+///
+/// Retires pre-horizon tips (`hlc <= horizon_hlc` or unknown to `known_hlcs`), preserves surviving
+/// post-horizon tips (`hlc > horizon_hlc`), and inserts any `horizon_frontier` [`Cid`] that is not
+/// already an ancestor of a surviving post-horizon tip.
+pub(crate) fn compute_retired_frontier<'a, F>(
+    current_frontier: &BTreeSet<Cid>,
+    horizon_hlc: Hlc,
+    horizon_frontier: &[Cid],
+    known_hlcs: &HashMap<Cid, Hlc>,
+    parents_of: F,
+) -> BTreeSet<Cid>
+where
+    F: Fn(Cid) -> &'a [Cid],
+{
+    if horizon_hlc == Hlc::ZERO && horizon_frontier.is_empty() {
+        return current_frontier.clone();
+    }
+
+    let mut next_frontier: BTreeSet<Cid> = current_frontier
+        .iter()
+        .copied()
+        .filter(|cid| known_hlcs.get(cid).is_some_and(|&hlc| hlc > horizon_hlc))
+        .collect();
+
+    let mut ancestors: HashSet<Cid> = HashSet::new();
+    let mut stack: Vec<Cid> = next_frontier.iter().copied().collect();
+    while let Some(tip) = stack.pop() {
+        if !ancestors.insert(tip) {
+            continue;
+        }
+        for &parent in parents_of(tip) {
+            if !ancestors.contains(&parent) {
+                stack.push(parent);
+            }
+        }
+    }
+
+    for &cid in horizon_frontier {
+        if !ancestors.contains(&cid) {
+            next_frontier.insert(cid);
+        }
+    }
+
+    next_frontier
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-    use loam_core::{Cid, DocOp, EventBlock, Hlc, Id, NodeId, Value};
+    use loam_core::{Cid, DocOp, EventBlock, Hlc, Id, NodeId, SyncMode, Value};
+    use rusqlite::Connection;
 
-    use super::{QuarantineReason, ReactorState};
+    use super::{QuarantineReason, ReactorState, compute_retired_frontier};
+    use crate::doc_state::PeerId;
+    use crate::storage::{
+        init_internal_tables, insert_history_block_with_projected_parents, merge_compacted_anchors,
+        save_last_compacted_hlc,
+    };
 
     fn make_block(parents: Vec<Cid>, hlc_ms: u64, key_suffix: &str) -> EventBlock {
         EventBlock::new(
@@ -811,5 +1049,145 @@ mod tests {
         compacted.register_ingested_batch(&resubmit.admitted, &[]);
         assert!(!compacted.rejected_cids.contains(&b_anchored.cid));
         assert!(compacted.rejected_cids.contains(&b_exact.cid));
+    }
+
+    #[test]
+    fn reactor_load_rehydrates_projected_parents_blob_and_compacted_anchors_across_reopen() {
+        let conn = Connection::open_in_memory().expect("open");
+        let node = NodeId([0x22; 32]);
+        init_internal_tables(&conn, node, &SyncMode::Full).expect("init");
+        conn.execute(
+            "INSERT INTO _loam_peers (peer_id, node_id) VALUES (1, ?1)",
+            [node.as_bytes()],
+        )
+        .expect("peer");
+        let mut comp = zstd::bulk::Compressor::new(3).expect("zstd");
+
+        let e1 = make_block(vec![], 100, "e1");
+        let e2 = make_block(vec![e1.cid], 200, "e2");
+        let e3 = make_block(vec![e2.cid], 300, "e3");
+        let anchor_cid = e1.cid;
+
+        // Persist e3 unmaterialized with projected_parents = [e1.cid] (skipping e2.cid).
+        insert_history_block_with_projected_parents(
+            &conn,
+            &mut comp,
+            &e3,
+            PeerId(1),
+            false,
+            Some(&[e1.cid]),
+        )
+        .expect("insert e3");
+
+        // Before anchor is registered, e3 must rehydrate as pending (waiting on projected parent e1).
+        let state_before = ReactorState::load(&conn).expect("load before anchor");
+        assert!(state_before.is_pending(&e3.cid));
+        assert_eq!(state_before.status().ready, 0);
+        assert_eq!(state_before.status().pending, 1);
+
+        // Register anchor_cid and horizon, then reload: e3 must rehydrate as ready immediately
+        // even though original parent e2.cid is absent.
+        save_last_compacted_hlc(&conn, Hlc::new(150, 0)).expect("save horizon");
+        merge_compacted_anchors(&conn, &[anchor_cid]).expect("merge anchors");
+
+        let state_after = ReactorState::load(&conn).expect("load after anchor");
+        assert!(!state_after.is_pending(&e3.cid));
+        assert_eq!(state_after.status().ready, 1);
+        assert_eq!(state_after.status().pending, 0);
+        assert_eq!(state_after.plan_batch(10), vec![e3.cid]);
+    }
+
+    #[test]
+    fn compute_retired_frontier_handles_empty_all_pre_mixed_and_ancestor_horizon_tips() {
+        let c1 = Cid([0x01; 32]);
+        let c2 = Cid([0x02; 32]);
+        let c3 = Cid([0x03; 32]);
+        let c4 = Cid([0x04; 32]);
+        let horizon = Hlc::new(200, 0);
+        let hlcs = HashMap::from([
+            (c1, Hlc::new(100, 0)),
+            (c2, Hlc::new(200, 0)),
+            (c3, Hlc::new(300, 0)),
+            (c4, Hlc::new(400, 0)),
+        ]);
+        let edges: HashMap<Cid, Vec<Cid>> =
+            HashMap::from([(c2, vec![c1]), (c3, vec![c2]), (c4, vec![])]);
+        let parents_of = |cid: Cid| edges.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+
+        // 1. Empty frontier with empty horizon_frontier.
+        assert!(
+            compute_retired_frontier(&BTreeSet::new(), Hlc::ZERO, &[], &hlcs, parents_of)
+                .is_empty()
+        );
+
+        // 2. All pre-horizon tips (c1, c2 <= horizon) retire c1 and install horizon tip c2.
+        let all_pre =
+            compute_retired_frontier(&BTreeSet::from([c1, c2]), horizon, &[c2], &hlcs, parents_of);
+        assert_eq!(all_pre, BTreeSet::from([c2]));
+
+        // 3. Mixed pre-horizon (c1) + surviving unrelated post-horizon tip (c4).
+        let mixed =
+            compute_retired_frontier(&BTreeSet::from([c1, c4]), horizon, &[c2], &hlcs, parents_of);
+        assert_eq!(mixed, BTreeSet::from([c2, c4]));
+
+        // 4. horizon_frontier tip (c2) already an ancestor of surviving post-horizon tip (c3 -> c2).
+        let ancestor =
+            compute_retired_frontier(&BTreeSet::from([c1, c3]), horizon, &[c2], &hlcs, parents_of);
+        assert_eq!(ancestor, BTreeSet::from([c3]));
+    }
+
+    #[test]
+    fn compacted_anchors_rejects_in_batch_post_horizon_and_skips_local_pending_parent() {
+        use super::ProjectedEventBlock;
+        use crate::LoamError;
+
+        let horizon = Hlc::new(200, 0);
+        let missing_root = Cid([0xFE; 32]);
+
+        // 1. In-batch post-horizon block tagged in compacted_anchors must be rejected.
+        let mut compacted = ReactorState::default();
+        compacted.seed_anchors(horizon, []);
+        let p_post = make_block(vec![], 250, "p-post");
+        let child_post = make_block(vec![p_post.cid], 300, "c-post");
+        let err = compacted
+            .validate_and_filter_projected_batch(vec![
+                ProjectedEventBlock::from_block(p_post.clone()),
+                ProjectedEventBlock::with_projection(
+                    child_post.clone(),
+                    vec![p_post.cid],
+                    vec![p_post.cid],
+                ),
+            ])
+            .expect_err("in-batch post-horizon block must not be certified as compacted anchor");
+        assert!(matches!(err, LoamError::CausalViolation(_)));
+
+        // 2. Locally pending unmaterialized pre-horizon block tagged in compacted_anchors must
+        //    NOT be prematurely marked materialized; child remains pending until parent finishes.
+        let mut pending_reactor = ReactorState::default();
+        let p_pre = make_block(vec![missing_root], 150, "p-pre");
+        pending_reactor.known_hlcs.insert(p_pre.cid, p_pre.hlc_ts);
+        pending_reactor.enqueue_unmaterialized(p_pre.cid, p_pre.hlc_ts, &p_pre.parents);
+        pending_reactor.seed_anchors(horizon, []);
+        assert!(pending_reactor.is_pending(&p_pre.cid));
+
+        let child_pre = make_block(vec![p_pre.cid], 300, "c-pre");
+        let validated = pending_reactor
+            .validate_and_filter_projected_batch(vec![ProjectedEventBlock::with_projection(
+                child_pre.clone(),
+                vec![p_pre.cid],
+                vec![p_pre.cid],
+            )])
+            .expect("validate child referencing local pending pre-horizon block");
+        assert_eq!(validated.admitted.len(), 1);
+        assert!(
+            validated.admitted[0].certified_anchors.is_empty(),
+            "local unmaterialized parent must not be certified as materialized"
+        );
+        let (ready, pending) = pending_reactor
+            .register_ingested_projected_batch(&validated.admitted, &validated.quarantined);
+        assert_eq!((ready, pending), (0, 1));
+        assert!(pending_reactor.is_pending(&p_pre.cid));
+        assert!(pending_reactor.is_pending(&child_pre.cid));
+        assert!(!pending_reactor.materialized.contains(&p_pre.cid));
     }
 }

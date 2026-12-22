@@ -49,7 +49,9 @@ pub use engine::{
 pub use error::LoamError;
 pub use ops::{DocTarget, Reader, Writer};
 pub use query::{Query, QueryParams};
-pub use reactor::{DEFAULT_REACTOR_BATCH_BLOCKS, ReactorIngestReport, ReactorStatus};
+pub use reactor::{
+    DEFAULT_REACTOR_BATCH_BLOCKS, ProjectedEventBlock, ReactorIngestReport, ReactorStatus,
+};
 pub use reader::LoamReader;
 pub use schema::{CollectionSchema, DOC_ID_COLUMN, FieldDef, IndexDef};
 pub use sync::{IngestReport, LoamSync, SyncConfig, SyncSession, SyncStats};

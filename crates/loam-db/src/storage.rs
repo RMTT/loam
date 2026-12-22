@@ -701,6 +701,7 @@ pub(crate) fn init_internal_tables(
             CREATE TABLE IF NOT EXISTS _loam_history_log (
                 cid BLOB PRIMARY KEY NOT NULL,
                 parents_blob BLOB NOT NULL,
+                projected_parents_blob BLOB,
                 ops_blob BLOB NOT NULL,
                 hlc_ts BLOB NOT NULL,
                 peer_id INTEGER NOT NULL,
@@ -1092,17 +1093,54 @@ pub(crate) fn insert_history_block(
     peer_id: PeerId,
     is_materialized: bool,
 ) -> Result<(), LoamError> {
+    insert_history_block_with_projected_parents(
+        conn,
+        compressor,
+        block,
+        peer_id,
+        is_materialized,
+        None,
+    )
+}
+
+pub(crate) fn canonicalize_cids(cids: &[Cid]) -> Vec<Cid> {
+    let mut out = cids.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub(crate) fn insert_history_block_with_projected_parents(
+    conn: &Connection,
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    block: &EventBlock,
+    peer_id: PeerId,
+    is_materialized: bool,
+    projected_parents: Option<&[Cid]>,
+) -> Result<(), LoamError> {
     let parents_blob = block.encode_parents_blob()?;
+    let projected_parents_blob = match projected_parents {
+        Some(raw) => {
+            let canon = canonicalize_cids(raw);
+            if canon == block.parents {
+                None
+            } else {
+                Some(encode_parents(&canon)?)
+            }
+        }
+        None => None,
+    };
     let raw_ops_blob = block.encode_ops_blob()?;
     let stored_ops_blob = encode_stored_ops_blob(compressor, &raw_ops_blob)?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO _loam_history_log
-         (cid, parents_blob, ops_blob, hlc_ts, peer_id, is_stable, is_materialized)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+         (cid, parents_blob, projected_parents_blob, ops_blob, hlc_ts, peer_id, is_stable, is_materialized)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
     )?;
     stmt.execute(params![
         block.cid.0.as_slice(),
         parents_blob,
+        projected_parents_blob.as_deref(),
         stored_ops_blob,
         block.hlc_ts.to_bytes().as_slice(),
         peer_id.0,
@@ -1151,32 +1189,59 @@ pub(crate) fn history_contains_cid(conn: &Connection, cid: Cid) -> Result<bool, 
     Ok(found.is_some())
 }
 
-pub(crate) fn load_history_block_by_cid_optional(
+pub(crate) fn load_history_block_and_projected_parents_by_cid(
     conn: &Connection,
     cid: Cid,
-) -> Result<Option<(EventBlock, bool)>, LoamError> {
+) -> Result<(EventBlock, bool, Option<Vec<Cid>>), LoamError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable, h.projected_parents_blob
          FROM _loam_history_log h
          JOIN _loam_peers p ON p.peer_id = h.peer_id
          WHERE h.cid = ?1",
     )?;
     let row = stmt
-        .query_row(params![cid.0.as_slice()], StoredHistoryRow::from_row)
+        .query_row(params![cid.0.as_slice()], |r| {
+            Ok((
+                StoredHistoryRow::from_row(r)?,
+                r.get::<_, Option<Vec<u8>>>(6)?,
+            ))
+        })
         .optional()?;
-    row.map(decode_history_row).transpose()
-}
-
-pub(crate) fn load_history_block_by_cid(
-    conn: &Connection,
-    cid: Cid,
-) -> Result<(EventBlock, bool), LoamError> {
-    let Some(found) = load_history_block_by_cid_optional(conn, cid)? else {
+    let Some((history_row, proj_blob)) = row else {
         return Err(LoamError::Internal(format!(
             "missing EventBlock {cid} in _loam_history_log"
         )));
     };
-    Ok(found)
+    let (block, is_stable) = decode_history_row(history_row)?;
+    let projected_parents = proj_blob.as_deref().map(decode_parents).transpose()?;
+    Ok((block, is_stable, projected_parents))
+}
+
+pub(crate) fn load_history_parent_edges(
+    conn: &Connection,
+) -> Result<HashMap<Cid, Vec<Cid>>, LoamError> {
+    let mut stmt =
+        conn.prepare("SELECT cid, parents_blob, projected_parents_blob FROM _loam_history_log")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Option<Vec<u8>>>(2)?,
+        ))
+    })?;
+    let mut edges = HashMap::new();
+    for row in rows {
+        let (cid_bytes, parents_blob, proj_blob) = row?;
+        let cid = Cid::from_slice(&cid_bytes)?;
+        let mut parents = decode_parents(&parents_blob)?;
+        if let Some(proj_bytes) = proj_blob {
+            parents.extend(decode_parents(&proj_bytes)?);
+            parents.sort_unstable();
+            parents.dedup();
+        }
+        edges.insert(cid, parents);
+    }
+    Ok(edges)
 }
 
 pub(crate) fn mark_history_block_materialized(
@@ -1409,7 +1474,9 @@ pub(crate) fn load_max_history_hlc(conn: &Connection) -> Result<Hlc, LoamError> 
 }
 
 pub(crate) fn load_max_persisted_hlc(conn: &Connection) -> Result<Hlc, LoamError> {
-    let mut max_hlc = load_max_history_hlc(conn)?.max(load_last_compacted_hlc(conn)?);
+    let mut max_hlc = load_max_history_hlc(conn)?
+        .max(load_last_compacted_hlc(conn)?)
+        .max(load_last_cut_hlc(conn)?);
 
     let max_snap_blob: Option<Vec<u8>> =
         conn.query_row("SELECT MAX(horizon_hlc) FROM _loam_snapshots", [], |r| {
@@ -1547,6 +1614,7 @@ pub(crate) const META_LOCAL_NODE_ID: &str = "local_node_id";
 pub(crate) const META_COMPACTED_FRONTIER: &str = "compacted_frontier";
 pub(crate) const META_COMPACTED_ANCHORS: &str = "compacted_anchors";
 pub(crate) const META_LAST_COMPACTED_HLC: &str = "last_compacted_hlc";
+pub(crate) const META_LAST_CUT_HLC: &str = "last_cut_hlc";
 pub(crate) const META_SYNC_MODE: &str = "sync_mode";
 pub(crate) const META_SYNC_FILTER: &str = "sync_filter";
 pub(crate) const META_PARTIAL_BOOTSTRAPPED: &str = "partial_bootstrapped";
@@ -1597,6 +1665,34 @@ pub(crate) fn load_last_compacted_hlc(conn: &Connection) -> Result<Hlc, LoamErro
 
 pub(crate) fn save_last_compacted_hlc(conn: &Connection, hlc: Hlc) -> Result<(), LoamError> {
     upsert_meta_bytes(conn, META_LAST_COMPACTED_HLC, &hlc.to_bytes())
+}
+
+pub(crate) fn load_last_cut_hlc(conn: &Connection) -> Result<Hlc, LoamError> {
+    let Some(bytes) = load_meta_bytes(conn, META_LAST_CUT_HLC)? else {
+        return Ok(Hlc::ZERO);
+    };
+    Ok(Hlc::from_slice(&bytes)?)
+}
+
+pub(crate) fn save_last_cut_hlc(conn: &Connection, hlc: Hlc) -> Result<(), LoamError> {
+    upsert_meta_bytes(conn, META_LAST_CUT_HLC, &hlc.to_bytes())
+}
+
+pub(crate) fn merge_compacted_anchors(
+    conn: &Connection,
+    new_anchors: &[Cid],
+) -> Result<Vec<Cid>, LoamError> {
+    let existing = load_compacted_cids(conn, META_COMPACTED_ANCHORS)?;
+    if new_anchors.is_empty() {
+        return Ok(existing);
+    }
+    let mut merged = existing.clone();
+    merged.extend_from_slice(new_anchors);
+    let canon = canonicalize_cids(&merged);
+    if canon != existing {
+        save_compacted_cids(conn, META_COMPACTED_ANCHORS, &canon)?;
+    }
+    Ok(canon)
 }
 
 pub(crate) fn load_compacted_cids(conn: &Connection, key: &str) -> Result<Vec<Cid>, LoamError> {

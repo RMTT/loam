@@ -20,18 +20,21 @@ use crate::mst_store::{
 };
 use crate::ops::{Reader, Writer, impl_inherent_read, impl_inherent_write, sealed};
 use crate::reactor::{
-    DEFAULT_REACTOR_BATCH_BLOCKS, ReactorIngestReport, ReactorState, ReactorStatus,
-    execute_materialization_batch,
+    AdmittedBlock, DEFAULT_REACTOR_BATCH_BLOCKS, ProjectedEventBlock, ReactorIngestReport,
+    ReactorState, ReactorStatus, compute_retired_frontier, execute_materialization_batch,
 };
 use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
-    CollectionCatalog, DocMetaStore, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY,
-    check_persisted_sync_mode, check_pinned_node_id, check_storage_format_version,
-    delete_rejected_block_in_tx, init_internal_tables, insert_history_block,
-    insert_rejected_block_in_tx, load_frontier, load_max_persisted_hlc, load_partial_bootstrapped,
-    load_registered_schemas, load_rejected_blocks_by_cids, promote_extra_fields_on_upgrade,
-    save_frontier, update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
+    CollectionCatalog, DocMetaStore, META_COMPACTED_FRONTIER, OPS_ZSTD_LEVEL, RollbackCache,
+    STMT_CACHE_CAPACITY, canonicalize_cids, check_persisted_sync_mode, check_pinned_node_id,
+    check_storage_format_version, delete_rejected_block_in_tx, init_internal_tables,
+    insert_history_block, insert_history_block_with_projected_parents, insert_rejected_block_in_tx,
+    load_frontier, load_history_parent_edges, load_last_compacted_hlc, load_last_cut_hlc,
+    load_max_persisted_hlc, load_partial_bootstrapped, load_registered_schemas,
+    load_rejected_blocks_by_cids, merge_compacted_anchors, promote_extra_fields_on_upgrade,
+    save_compacted_cids, save_frontier, save_last_compacted_hlc, save_last_cut_hlc,
+    update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
 };
 use crate::sync::{IngestReport, LoamSync};
 use crate::tx::LoamTx;
@@ -887,6 +890,142 @@ impl LoamDb {
         Ok(report)
     }
 
+    /// Verifies, deduplicates, and crash-safely persists incoming [`ProjectedEventBlock`]s into
+    /// `_loam_history_log` (`is_materialized = 0`, storing nullable `projected_parents_blob` only
+    /// when `projected_parents != block.parents`), enqueuing causally ready blocks on their
+    /// projected parents and certifying Authority-backed `compacted_anchors <= local_horizon`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::NodeId;
+    /// use loam_db::{LoamDb, ReactorIngestReport};
+    ///
+    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// let report = db.ingest_projected_blocks(Vec::new()).unwrap();
+    /// assert_eq!(report, ReactorIngestReport::default());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::Core`] if any block fails CID or structural verification,
+    /// [`LoamError::CausalViolation`] if projection anchors are invalid, `compacted_anchors` are
+    /// supplied to an uncompacted replica, or any parent-child edge violates
+    /// `parent.hlc_ts < child.hlc_ts`, or [`LoamError::Sqlite`] if persistence fails.
+    pub fn ingest_projected_blocks(
+        &mut self,
+        blocks: impl IntoIterator<Item = ProjectedEventBlock>,
+    ) -> Result<ReactorIngestReport, LoamError> {
+        let incoming: Vec<ProjectedEventBlock> = blocks.into_iter().collect();
+        if incoming.is_empty() {
+            return Ok(ReactorIngestReport::default());
+        }
+        let (_new_cids, report) = self.ingest_projected_blocks_inner(incoming)?;
+        Ok(report)
+    }
+
+    /// Registers Authority-reported **Compacted Boundary Anchor**s for `horizon_hlc`, retires
+    /// superseded pre-horizon tips from **MaterializedFrontier**, and advances the local [`Hlc`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{Hlc, NodeId};
+    /// use loam_db::LoamDb;
+    ///
+    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// db.apply_horizon_frontier(Hlc::ZERO, &[]).unwrap();
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::Sqlite`] if updating `_loam_meta` fails.
+    pub fn apply_horizon_frontier(
+        &mut self,
+        horizon_hlc: Hlc,
+        horizon_frontier: &[Cid],
+    ) -> Result<(), LoamError> {
+        self.apply_horizon_frontier_with_cut(horizon_hlc, Hlc::ZERO, horizon_frontier)
+    }
+
+    /// Like [`Self::apply_horizon_frontier`], also monotonically advancing persisted `last_cut_hlc`
+    /// and observing `horizon_hlc.max(cut_hlc)` on the local [`Hlc`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use loam_core::{Hlc, NodeId};
+    /// use loam_db::LoamDb;
+    ///
+    /// let mut db = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
+    /// db.apply_horizon_frontier_with_cut(Hlc::new(10, 0), Hlc::new(20, 0), &[]).unwrap();
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::Sqlite`] if updating `_loam_meta` fails.
+    pub fn apply_horizon_frontier_with_cut(
+        &mut self,
+        horizon_hlc: Hlc,
+        cut_hlc: Hlc,
+        horizon_frontier: &[Cid],
+    ) -> Result<(), LoamError> {
+        if horizon_hlc.physical_ms == u64::MAX || cut_hlc.physical_ms == u64::MAX {
+            return Err(LoamError::Core(CoreError::InvalidHlc(
+                "HLC physical_ms u64::MAX is reserved".to_string(),
+            )));
+        }
+        let canon_frontier = canonicalize_cids(horizon_frontier);
+        let (next_frontier, should_retire) = with_immediate_tx(&self.conn, |conn| {
+            let current_frontier = load_frontier(conn)?;
+            let prev_compacted = load_last_compacted_hlc(conn)?;
+            let should_retire = horizon_hlc > prev_compacted
+                || (horizon_hlc == prev_compacted && !canon_frontier.is_empty());
+            let next_frontier = if should_retire {
+                let has_surviving_post_horizon = current_frontier.iter().any(|cid| {
+                    self.reactor
+                        .known_hlcs()
+                        .get(cid)
+                        .is_some_and(|&hlc| hlc > horizon_hlc)
+                });
+                let parent_edges = if has_surviving_post_horizon {
+                    load_history_parent_edges(conn)?
+                } else {
+                    HashMap::new()
+                };
+                let next_frontier = compute_retired_frontier(
+                    &current_frontier,
+                    horizon_hlc,
+                    &canon_frontier,
+                    self.reactor.known_hlcs(),
+                    |cid| parent_edges.get(&cid).map(Vec::as_slice).unwrap_or(&[]),
+                );
+                save_frontier(conn, &next_frontier)?;
+                save_compacted_cids(conn, META_COMPACTED_FRONTIER, &canon_frontier)?;
+                merge_compacted_anchors(conn, &canon_frontier)?;
+                if horizon_hlc > prev_compacted {
+                    save_last_compacted_hlc(conn, horizon_hlc)?;
+                }
+                next_frontier
+            } else {
+                current_frontier
+            };
+            let prev_cut = load_last_cut_hlc(conn)?;
+            let effective_cut = prev_cut.max(cut_hlc);
+            if effective_cut > prev_cut {
+                save_last_cut_hlc(conn, effective_cut)?;
+            }
+            Ok((next_frontier, should_retire))
+        })?;
+
+        self.cache.frontier = next_frontier;
+        if should_retire {
+            self.reactor.seed_anchors(horizon_hlc, canon_frontier);
+        }
+        self.cache.hlc.observe(horizon_hlc.max(cut_hlc));
+        Ok(())
+    }
+
     /// Atomically ingests `blocks` and drains all causally ready blocks.
     pub(crate) fn load_blocks_atomic(
         &mut self,
@@ -963,7 +1102,18 @@ impl LoamDb {
         &mut self,
         incoming: Vec<EventBlock>,
     ) -> Result<(Vec<Cid>, ReactorIngestReport), LoamError> {
-        let validated = self.reactor.validate_and_filter_batch(incoming)?;
+        let projected: Vec<ProjectedEventBlock> = incoming
+            .into_iter()
+            .map(ProjectedEventBlock::from_block)
+            .collect();
+        self.ingest_projected_blocks_inner(projected)
+    }
+
+    fn ingest_projected_blocks_inner(
+        &mut self,
+        incoming: Vec<ProjectedEventBlock>,
+    ) -> Result<(Vec<Cid>, ReactorIngestReport), LoamError> {
+        let validated = self.reactor.validate_and_filter_projected_batch(incoming)?;
         let duplicates = validated.duplicates;
         let mut all_admitted = validated.admitted;
         let quarantined = validated.quarantined;
@@ -979,14 +1129,18 @@ impl LoamDb {
         }
 
         let mut checked_hlc = self.cache.hlc;
-        for block in &all_admitted {
-            self.validate_remote_block_hlc(block.hlc_ts, &mut checked_hlc)?;
+        for item in &all_admitted {
+            self.validate_remote_block_hlc(item.block.hlc_ts, &mut checked_hlc)?;
         }
         for (q_block, _) in &quarantined {
             self.validate_remote_block_hlc(q_block.hlc_ts, &mut checked_hlc)?;
         }
 
-        let unblocked_candidates = self.reactor.collect_unblocked_rejected_cids(&all_admitted);
+        let admitted_blocks_snapshot: Vec<EventBlock> =
+            all_admitted.iter().map(|a| a.block.clone()).collect();
+        let unblocked_candidates = self
+            .reactor
+            .collect_unblocked_rejected_cids(&admitted_blocks_snapshot);
 
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
         let persist_res = (|| -> Result<Hlc, LoamError> {
@@ -998,13 +1152,17 @@ impl LoamDb {
                 let candidates = load_rejected_blocks_by_cids(conn, &unblocked_candidates)?;
                 let readmitted = self
                     .reactor
-                    .filter_valid_readmitted(candidates, &all_admitted);
+                    .filter_valid_readmitted(candidates, &admitted_blocks_snapshot);
                 for block in readmitted {
                     if self
                         .validate_remote_block_hlc(block.hlc_ts, &mut checked_hlc)
                         .is_ok()
                     {
-                        all_admitted.push(block);
+                        all_admitted.push(AdmittedBlock {
+                            block,
+                            projected_parents: None,
+                            certified_anchors: Vec::new(),
+                        });
                     }
                 }
             }
@@ -1014,17 +1172,31 @@ impl LoamDb {
                     .doc_meta
                     .ensure_loaded(|| DocMetaStore::load(conn))?;
 
-                for block in &all_admitted {
-                    delete_rejected_block_in_tx(conn, block.cid)?;
-                    let peer_id = doc_meta.intern_peer(conn, block.node_id)?;
-                    insert_history_block(conn, &mut self.zstd_compressor, block, peer_id, false)?;
+                let mut all_certified: Vec<Cid> = Vec::new();
+                for item in &all_admitted {
+                    all_certified.extend_from_slice(&item.certified_anchors);
+                    delete_rejected_block_in_tx(conn, item.block.cid)?;
+                    let peer_id = doc_meta.intern_peer(conn, item.block.node_id)?;
+                    insert_history_block_with_projected_parents(
+                        conn,
+                        &mut self.zstd_compressor,
+                        &item.block,
+                        peer_id,
+                        false,
+                        item.projected_parents.as_deref(),
+                    )?;
+                }
+                if !all_certified.is_empty() {
+                    merge_compacted_anchors(conn, &all_certified)?;
                 }
                 if self.config.sync_mode.is_full() {
                     let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
                     insert_mst_keys_in_tx(
                         conn,
                         mst,
-                        all_admitted.iter().map(|b| MstKey::new(b.hlc_ts, b.cid)),
+                        all_admitted
+                            .iter()
+                            .map(|a| MstKey::new(a.block.hlc_ts, a.block.cid)),
                     )?;
                 }
             }
@@ -1040,10 +1212,10 @@ impl LoamDb {
         }
 
         self.cache.hlc = final_hlc;
-        let new_cids: Vec<Cid> = all_admitted.iter().map(|b| b.cid).collect();
+        let new_cids: Vec<Cid> = all_admitted.iter().map(|a| a.block.cid).collect();
         let (ready, pending) = self
             .reactor
-            .register_ingested_batch(&all_admitted, &quarantined);
+            .register_ingested_projected_batch(&all_admitted, &quarantined);
 
         Ok((
             new_cids,
