@@ -69,10 +69,10 @@ impl MstStore for SqliteMstStore<'_> {
     }
 }
 
-/// Initializes `_mst_nodes` and ensures the packed `'mst_meta'` entry exists in `_loam_meta`
-/// (idempotent; assumes `_loam_meta` has already been created by
+/// Initializes `_mst_nodes` and, when `init_meta` is `true`, ensures the packed `'mst_meta'`
+/// entry exists in `_loam_meta` (idempotent; assumes `_loam_meta` has already been created by
 /// [`crate::storage::init_internal_tables`]).
-pub(crate) fn init_mst_tables(conn: &Connection) -> Result<(), LoamError> {
+pub(crate) fn init_mst_tables(conn: &Connection, init_meta: bool) -> Result<(), LoamError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _mst_nodes (
             id INTEGER PRIMARY KEY,
@@ -81,10 +81,12 @@ pub(crate) fn init_mst_tables(conn: &Connection) -> Result<(), LoamError> {
             data BLOB NOT NULL
         ) STRICT;",
     )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO _loam_meta (key, value) VALUES (?1, ?2)",
-        params![MST_META_KEY, MstMeta::default().to_bytes()],
-    )?;
+    if init_meta {
+        conn.execute(
+            "INSERT OR IGNORE INTO _loam_meta (key, value) VALUES (?1, ?2)",
+            params![MST_META_KEY, MstMeta::default().to_bytes()],
+        )?;
+    }
     Ok(())
 }
 
@@ -342,8 +344,12 @@ mod tests {
 
     fn setup_conn() -> Connection {
         let conn = Connection::open_in_memory().expect("open memory");
-        crate::storage::init_internal_tables(&conn, loam_core::NodeId([1u8; 32]))
-            .expect("init internal tables");
+        crate::storage::init_internal_tables(
+            &conn,
+            loam_core::NodeId([1u8; 32]),
+            &loam_core::SyncMode::Full,
+        )
+        .expect("init internal tables");
         conn
     }
 

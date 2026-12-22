@@ -399,7 +399,7 @@ fn export_snapshot_and_cold_start_materialize_post_horizon_deltas_across_reopen(
 
 fn drive_rbsr_sync(initiator: &mut LoamDb, responder: &mut LoamDb) {
     let (mut init_sess, first_msg) = initiator.sync().initiate().expect("init hello");
-    let mut resp_sess = responder.sync().responder();
+    let mut resp_sess = responder.sync().responder().expect("responder");
     let mut outbound = Some(first_msg);
     while let Some(msg) = outbound {
         let reply = responder

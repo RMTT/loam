@@ -965,6 +965,7 @@ fn doc_state_from_snapshot_doc(doc: &SnapshotDocument) -> DocState {
         fields,
         map_fields,
         tombstone,
+        scope: None,
     }
 }
 

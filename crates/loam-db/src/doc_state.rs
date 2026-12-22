@@ -5,6 +5,7 @@ use loam_core::{CoreError, DocOp, Hlc, LoamMap, LwwStamp, MapDelta, NodeId, Valu
 use serde::{Deserialize, Serialize};
 
 use crate::bitpack::{decode_bitset, encode_bitset, put_varint, read_bool_byte, read_varint};
+use crate::error::LoamError;
 pub use crate::map_state::{MapEntryState, MapStampNode, MapState};
 use crate::map_state::{
     decode_map_entry_state, decode_map_stamp_node, encode_map_entry_state, encode_map_stamp_node,
@@ -764,6 +765,9 @@ pub struct DocState {
     pub map_fields: BTreeMap<String, MapEntryState>,
     /// Optional **Document** deletion watermark.
     pub tombstone: Option<TombstoneWinner>,
+    /// Immutable plaintext routing **Scope** retained in `_loam_dormant_state` for revival guards.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 impl DocState {
@@ -843,6 +847,7 @@ impl DocState {
             fields,
             map_fields,
             tombstone: stamps.tombstone,
+            scope: None,
         }
     }
 
@@ -1123,12 +1128,43 @@ impl DocState {
         )
     }
 
+    /// Validates that reviving this dormant **Document** does not alter its immutable **Scope**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::ImmutableScope`] if `schema` declares a `scope_field` and this dormant
+    /// state records a prior scope that differs from `incoming_scope`.
+    pub fn check_revival_scope(
+        &self,
+        schema: &CollectionSchema,
+        incoming_scope: Option<&str>,
+    ) -> Result<(), LoamError> {
+        let Some(scope_col) = schema.scope_field.as_deref() else {
+            return Ok(());
+        };
+        let prior = self.scope.as_deref().or_else(|| {
+            self.fields.get(scope_col).and_then(|fw| match &fw.value {
+                Value::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+        });
+        if let Some(prev) = prior
+            && incoming_scope != Some(prev)
+        {
+            return Err(LoamError::ImmutableScope(format!(
+                "cannot revive dormant document in Collection '{}' with scope {incoming_scope:?}; prior immutable scope is '{prev}'",
+                schema.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Encodes `DocState` into compact binary bytes for `_loam_dormant_state.state_blob`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::InvalidEncoding`] if any field count, nesting depth, or value exceeds
-    /// binary limits.
+    /// binary limits, or if `scope` is `Some("")`.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CoreError> {
         let mut buf = Vec::new();
         put_len(&mut buf, self.fields.len())?;
@@ -1144,11 +1180,23 @@ impl DocState {
                 encode_stamp_and_stability(&mut buf, t.stamp, t.is_stable);
             }
         }
-        if !self.map_fields.is_empty() {
+        if !self.map_fields.is_empty() || self.scope.is_some() {
             put_len(&mut buf, self.map_fields.len())?;
             for (name, entry) in &self.map_fields {
                 put_str(&mut buf, name)?;
                 encode_map_entry_state(&mut buf, entry, 0)?;
+            }
+            match &self.scope {
+                None => buf.push(0),
+                Some(scope) => {
+                    if scope.is_empty() {
+                        return Err(CoreError::InvalidEncoding(
+                            "DocState scope cannot be empty".to_string(),
+                        ));
+                    }
+                    buf.push(1);
+                    put_str(&mut buf, scope)?;
+                }
             }
         }
         Ok(buf)
@@ -1228,6 +1276,27 @@ impl DocState {
                 map_fields.insert(name, entry);
             }
         }
+        let scope = if !reader.is_empty() {
+            match reader.read_u8()? {
+                0 => None,
+                1 => {
+                    let s = reader.read_str()?;
+                    if s.is_empty() {
+                        return Err(CoreError::InvalidEncoding(
+                            "DocState scope cannot be empty".to_string(),
+                        ));
+                    }
+                    Some(s)
+                }
+                other => {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "invalid DocState scope flag {other}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
         if !reader.is_empty() {
             return Err(CoreError::InvalidEncoding(
                 "trailing bytes in state_blob".to_string(),
@@ -1237,6 +1306,7 @@ impl DocState {
             fields,
             map_fields,
             tombstone,
+            scope,
         })
     }
 }
@@ -2240,5 +2310,84 @@ mod tests {
         assert!(!uniform_after_flatten.map_fields.contains_key("prefs"));
         assert_eq!(uniform_after_flatten.fields["prefs"].stamp, s100);
         let _ = schema;
+    }
+
+    #[test]
+    fn doc_state_dormant_scope_round_trip_and_revival_mismatch_rejection() {
+        let scoped_schema = CollectionSchema::new("tasks")
+            .field(FieldDef::new("project_id", FieldType::Text, false))
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .scope_field("project_id");
+        let peer = NodeId([0x71; 32]);
+        let stamp = LwwStamp::new(Hlc::new(100, 0), peer);
+
+        // Round-trip scalar-only with scope: Some("proj:A").
+        let mut with_scope = DocState::default();
+        with_scope.apply_upsert(
+            &BTreeMap::from([("title".to_owned(), Value::Text("t".to_owned()))]),
+            stamp,
+            false,
+        );
+        with_scope.scope = Some("proj:A".to_owned());
+        let encoded = with_scope.to_bytes().expect("encode with scope");
+        assert_eq!(DocState::from_bytes(&encoded).expect("decode"), with_scope);
+
+        // Round-trip with map_fields AND scope: None.
+        let mut with_map_no_scope = DocState::default();
+        with_map_no_scope.apply_map_delta("meta", &MapDelta::new().set("k", "v"), stamp, false);
+        let encoded_map = with_map_no_scope.to_bytes().expect("encode map");
+        assert_eq!(
+            DocState::from_bytes(&encoded_map).expect("decode map"),
+            with_map_no_scope
+        );
+
+        // Empty scope rejected on encode.
+        let mut empty_scope = with_scope.clone();
+        empty_scope.scope = Some(String::new());
+        assert!(matches!(
+            empty_scope.to_bytes(),
+            Err(CoreError::InvalidEncoding(_))
+        ));
+
+        // Invalid scope tag byte rejected on decode.
+        let mut bad_tag = with_scope.to_bytes().expect("encode");
+        let scope_tag_idx = bad_tag.len() - (1 + 4 + "proj:A".len());
+        bad_tag[scope_tag_idx] = 2;
+        assert!(matches!(
+            DocState::from_bytes(&bad_tag),
+            Err(CoreError::InvalidEncoding(_))
+        ));
+
+        // Revival scope checks: matching passes, mismatched or missing fails with ImmutableScope.
+        assert!(
+            with_scope
+                .check_revival_scope(&scoped_schema, Some("proj:A"))
+                .is_ok()
+        );
+        assert!(matches!(
+            with_scope.check_revival_scope(&scoped_schema, Some("proj:B")),
+            Err(crate::LoamError::ImmutableScope(_))
+        ));
+        assert!(matches!(
+            with_scope.check_revival_scope(&scoped_schema, None),
+            Err(crate::LoamError::ImmutableScope(_))
+        ));
+
+        // Fallback to `fields[scope_col]` when `scope` is None.
+        let mut field_only = DocState::default();
+        field_only.apply_upsert(
+            &BTreeMap::from([("project_id".to_owned(), Value::Text("proj:X".to_owned()))]),
+            stamp,
+            false,
+        );
+        assert!(
+            field_only
+                .check_revival_scope(&scoped_schema, Some("proj:X"))
+                .is_ok()
+        );
+        assert!(matches!(
+            field_only.check_revival_scope(&scoped_schema, Some("proj:Y")),
+            Err(crate::LoamError::ImmutableScope(_))
+        ));
     }
 }

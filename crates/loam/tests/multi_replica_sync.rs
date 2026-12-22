@@ -515,7 +515,7 @@ fn rbsr_sync_session_over_wire_bytes_achieves_bounded_rtts_and_incremental_strea
         mut on_chunk: impl FnMut(&LoamDb, &LoamDb, &SyncStats, &SyncStats),
     ) -> (SyncStats, SyncStats) {
         let (mut init_sess, first_msg) = init_db.sync().initiate_with_config(config).unwrap();
-        let mut resp_sess = resp_db.sync().responder_with_config(config);
+        let mut resp_sess = resp_db.sync().responder_with_config(config).unwrap();
 
         let mut wire = Some(encode_sync_message(&first_msg).unwrap());
         while let Some(bytes) = wire {

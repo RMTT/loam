@@ -256,7 +256,10 @@ fn drive_sync(
         .sync()
         .initiate_with_config(config)
         .expect("initiate");
-    let mut resp_sess = responder_db.sync().responder_with_config(config);
+    let mut resp_sess = responder_db
+        .sync()
+        .responder_with_config(config)
+        .expect("responder");
 
     let mut last_to_resp: Option<(Hlc, Cid)> = None;
     let mut last_to_init: Option<(Hlc, Cid)> = None;
@@ -483,7 +486,7 @@ fn rbsr_sync_large_divergence_recurses_and_converges_both_directions() {
         root,
         root_split: None,
     };
-    let mut resp_sess = a.sync().responder();
+    let mut resp_sess = a.sync().responder().unwrap();
     let mut to_resp = Some(no_prefetch_hello);
     while let Some(msg) = to_resp {
         let reply = a.sync().step(&mut resp_sess, msg).unwrap();
@@ -541,7 +544,7 @@ fn rbsr_sync_streams_chunks_in_topological_order_with_incremental_materializatio
 
     let cfg = loam_db::SyncConfig::default().with_chunk_size(10);
     let (mut sess_a, first_msg) = a.sync().initiate_with_config(cfg).unwrap();
-    let mut sess_b = b.sync().responder_with_config(cfg);
+    let mut sess_b = b.sync().responder_with_config(cfg).unwrap();
 
     let mut chunk_deliveries = 0usize;
     let mut observed_intermediate_materialization = false;
@@ -592,7 +595,7 @@ fn sync_session_enforces_phase_transitions_and_resource_caps() {
     .unwrap();
 
     // 1. Responder rejects Step or Done before Hello.
-    let mut resp_early = b.sync().responder();
+    let mut resp_early = b.sync().responder().unwrap();
     assert!(matches!(
         b.sync().step(
             &mut resp_early,
@@ -612,8 +615,8 @@ fn sync_session_enforces_phase_transitions_and_resource_caps() {
 
     // 2. Responder rejects duplicate Hello, and completed session rejects further messages.
     let (mut init_idle, hello_idle) = b.sync().initiate().unwrap();
-    let mut resp_idle = a.sync().responder();
-    let mut resp_active = b.sync().responder();
+    let mut resp_idle = a.sync().responder().unwrap();
+    let mut resp_active = b.sync().responder().unwrap();
     let (_, hello_a) = a.sync().initiate().unwrap();
     let _ = b.sync().step(&mut resp_active, hello_a.clone()).unwrap();
     assert!(matches!(

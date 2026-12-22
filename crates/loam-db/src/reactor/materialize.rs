@@ -56,6 +56,14 @@ pub(crate) fn materialize_batch_in_tx(
                     v.insert(loaded)
                 }
             };
+            if let Some(scope) = block.scopes.get(doc_key) {
+                cached.state.scope = Some(scope.clone());
+            } else if cached.state.scope.is_none()
+                && let Some(scope_col) = schema.scope_field.as_deref()
+                && let Some(loam_core::Value::Text(scope)) = cached.state.resolved_field(scope_col)
+            {
+                cached.state.scope = Some(scope);
+            }
             cached.state.apply_doc_op(op, stamp, is_stable);
         }
 

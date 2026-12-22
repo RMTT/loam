@@ -6,7 +6,8 @@ use std::sync::Arc;
 use loam_core::codec::{decode_parents, encode_parents};
 use loam_core::{
     AUTHORITY_HORIZON_KEY, Cid, CoreError, DocOp, EventBlock, Hlc, HorizonState, LwwStamp, NodeId,
-    SnapshotBlock, Value, decode_event_block, decode_snapshot_block, encode_event_block,
+    SnapshotBlock, SyncFilter, SyncMode, Value, decode_event_block, decode_snapshot_block,
+    encode_event_block,
 };
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -624,11 +625,71 @@ pub(crate) fn check_pinned_node_id(conn: &Connection, node_id: NodeId) -> Result
     Ok(())
 }
 
-/// Atomically initializes Loam's internal tables, `storage_format_version`, `local_node_id`, and
-/// MST tables.
+/// Validates that an existing database's persisted `sync_mode` matches `requested` without
+/// mutating it, returning the persisted [`SyncMode`] (including authoritative `sync_filter`) when
+/// present.
+pub(crate) fn check_persisted_sync_mode(
+    conn: &Connection,
+    requested: &SyncMode,
+) -> Result<Option<SyncMode>, LoamError> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_loam_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(None);
+    }
+    let Some(mode_bytes) = load_meta_bytes(conn, META_SYNC_MODE)? else {
+        return Ok(None);
+    };
+    let persisted = match mode_bytes.as_slice() {
+        b"full" => SyncMode::Full,
+        b"partial" => {
+            let filter_bytes = load_meta_bytes(conn, META_SYNC_FILTER)?.ok_or_else(|| {
+                LoamError::Core(CoreError::InvalidEncoding(
+                    "missing _loam_meta['sync_filter'] for partial sync_mode".to_string(),
+                ))
+            })?;
+            let filter: SyncFilter = serde_json::from_slice(&filter_bytes).map_err(|e| {
+                LoamError::Core(CoreError::InvalidEncoding(format!(
+                    "malformed _loam_meta['sync_filter']: {e}"
+                )))
+            })?;
+            SyncMode::partial(filter)?
+        }
+        other => {
+            return Err(LoamError::Core(CoreError::InvalidEncoding(format!(
+                "invalid _loam_meta['sync_mode']: {:?}",
+                String::from_utf8_lossy(other)
+            ))));
+        }
+    };
+    if persisted.is_partial() != requested.is_partial() {
+        return Err(LoamError::Authority(format!(
+            "sync_mode mismatch: database is persisted as {}, cannot open as {}",
+            if persisted.is_partial() {
+                "partial"
+            } else {
+                "full"
+            },
+            if requested.is_partial() {
+                "partial"
+            } else {
+                "full"
+            }
+        )));
+    }
+    Ok(Some(persisted))
+}
+
+/// Atomically initializes Loam's internal tables, `storage_format_version`, `local_node_id`,
+/// `sync_mode`/`sync_filter`, and MST tables (leaving `_loam_meta['mst_meta']` absent in
+/// `SyncMode::Partial`).
 pub(crate) fn init_internal_tables(
     conn: &Connection,
     local_node_id: NodeId,
+    sync_mode: &SyncMode,
 ) -> Result<(), LoamError> {
     with_immediate_tx(conn, |conn| {
         conn.execute_batch(
@@ -710,7 +771,13 @@ pub(crate) fn init_internal_tables(
                 upsert_meta_bytes(conn, META_LOCAL_NODE_ID, local_node_id.as_bytes())?;
             }
         }
-        init_mst_tables(conn)?;
+        if load_meta_bytes(conn, META_SYNC_MODE)?.is_none() {
+            save_sync_mode(conn, sync_mode)?;
+        }
+        if sync_mode.is_partial() && load_meta_bytes(conn, META_PARTIAL_BOOTSTRAPPED)?.is_none() {
+            save_partial_bootstrapped(conn, false)?;
+        }
+        init_mst_tables(conn, sync_mode.is_full())?;
         Ok(())
     })
 }
@@ -1480,6 +1547,46 @@ pub(crate) const META_LOCAL_NODE_ID: &str = "local_node_id";
 pub(crate) const META_COMPACTED_FRONTIER: &str = "compacted_frontier";
 pub(crate) const META_COMPACTED_ANCHORS: &str = "compacted_anchors";
 pub(crate) const META_LAST_COMPACTED_HLC: &str = "last_compacted_hlc";
+pub(crate) const META_SYNC_MODE: &str = "sync_mode";
+pub(crate) const META_SYNC_FILTER: &str = "sync_filter";
+pub(crate) const META_PARTIAL_BOOTSTRAPPED: &str = "partial_bootstrapped";
+
+pub(crate) fn save_sync_mode(conn: &Connection, mode: &SyncMode) -> Result<(), LoamError> {
+    mode.validate()?;
+    let mode_tag = if mode.is_partial() {
+        b"partial".as_slice()
+    } else {
+        b"full".as_slice()
+    };
+    let filter_json = serde_json::to_vec(mode.filter()).map_err(|e| {
+        LoamError::Core(CoreError::InvalidEncoding(format!(
+            "failed to serialize sync_filter: {e}"
+        )))
+    })?;
+    upsert_meta_bytes(conn, META_SYNC_MODE, mode_tag)?;
+    upsert_meta_bytes(conn, META_SYNC_FILTER, &filter_json)?;
+    Ok(())
+}
+
+pub(crate) fn load_partial_bootstrapped(conn: &Connection) -> Result<bool, LoamError> {
+    match load_meta_bytes(conn, META_PARTIAL_BOOTSTRAPPED)? {
+        None => Ok(false),
+        Some(bytes) if bytes.as_slice() == [0] => Ok(false),
+        Some(bytes) if bytes.as_slice() == [1] => Ok(true),
+        Some(other) => Err(LoamError::Core(CoreError::InvalidEncoding(format!(
+            "malformed _loam_meta['partial_bootstrapped'] ({} bytes)",
+            other.len()
+        )))),
+    }
+}
+
+pub(crate) fn save_partial_bootstrapped(
+    conn: &Connection,
+    bootstrapped: bool,
+) -> Result<(), LoamError> {
+    let flag = [u8::from(bootstrapped)];
+    upsert_meta_bytes(conn, META_PARTIAL_BOOTSTRAPPED, &flag)
+}
 
 pub(crate) fn load_last_compacted_hlc(conn: &Connection) -> Result<Hlc, LoamError> {
     let Some(bytes) = load_meta_bytes(conn, META_LAST_COMPACTED_HLC)? else {

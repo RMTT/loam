@@ -358,6 +358,16 @@ impl LoamSync<'_> {
         self.db.load_blocks_atomic(blocks)
     }
 
+    fn ensure_full_sync_mode(&self) -> Result<(), LoamError> {
+        if self.db.config().sync_mode.is_partial() {
+            return Err(LoamError::PartialSyncRequiresAuthority(
+                "P2P RBSR sync requires SyncMode::Full; partial nodes sync only via an Authority"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Starts a Sans-I/O RBSR synchronization session as the initiator with default [`SyncConfig`],
     /// returning the session state and the initial [`SyncMessage::Hello`] handshake message.
     ///
@@ -370,7 +380,7 @@ impl LoamSync<'_> {
     /// let mut a = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
     /// let mut b = LoamDb::open_in_memory(NodeId([2u8; 32])).unwrap();
     /// let (mut sess_a, hello) = a.sync().initiate().unwrap();
-    /// let mut sess_b = b.sync().responder();
+    /// let mut sess_b = b.sync().responder().unwrap();
     /// let reply = b.sync().step(&mut sess_b, hello).unwrap().unwrap();
     /// assert_eq!(reply, SyncMessage::Done);
     /// assert!(a.sync().step(&mut sess_a, reply).unwrap().is_none());
@@ -379,7 +389,8 @@ impl LoamSync<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if reading the cached root summary or pinned **MST** root fails.
+    /// Returns [`LoamError::PartialSyncRequiresAuthority`] in `SyncMode::Partial`, or [`LoamError`]
+    /// if reading the cached root summary or pinned **MST** root fails.
     pub fn initiate(&mut self) -> Result<(SyncSession, SyncMessage), LoamError> {
         self.initiate_with_config(SyncConfig::default())
     }
@@ -399,11 +410,13 @@ impl LoamSync<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if reading the cached root summary or pinned **MST** root fails.
+    /// Returns [`LoamError::PartialSyncRequiresAuthority`] in `SyncMode::Partial`, or [`LoamError`]
+    /// if reading the cached root summary or pinned **MST** root fails.
     pub fn initiate_with_config(
         &mut self,
         config: SyncConfig,
     ) -> Result<(SyncSession, SyncMessage), LoamError> {
+        self.ensure_full_sync_mode()?;
         let root = self.db.mst_root_summary()?;
         let root_split = self.db.with_mst_store(|mst, store| mst.root_split(store))?;
         let mut session = SyncSession::new(SyncRole::Initiator, config);
@@ -412,15 +425,22 @@ impl LoamSync<'_> {
     }
 
     /// Creates a Sans-I/O RBSR responder [`SyncSession`] with default [`SyncConfig`].
-    #[must_use]
-    pub fn responder(&self) -> SyncSession {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::PartialSyncRequiresAuthority`] in `SyncMode::Partial`.
+    pub fn responder(&self) -> Result<SyncSession, LoamError> {
         self.responder_with_config(SyncConfig::default())
     }
 
     /// Creates a Sans-I/O RBSR responder [`SyncSession`] with custom [`SyncConfig`].
-    #[must_use]
-    pub fn responder_with_config(&self, config: SyncConfig) -> SyncSession {
-        SyncSession::new(SyncRole::Responder, config)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoamError::PartialSyncRequiresAuthority`] in `SyncMode::Partial`.
+    pub fn responder_with_config(&self, config: SyncConfig) -> Result<SyncSession, LoamError> {
+        self.ensure_full_sync_mode()?;
+        Ok(SyncSession::new(SyncRole::Responder, config))
     }
 
     /// Advances `session` by one incoming [`SyncMessage`], applying any received [`EventBlock`]
@@ -436,7 +456,7 @@ impl LoamSync<'_> {
     /// let mut a = LoamDb::open_in_memory(NodeId([1u8; 32])).unwrap();
     /// let mut b = LoamDb::open_in_memory(NodeId([2u8; 32])).unwrap();
     /// let (mut sess_a, hello) = a.sync().initiate().unwrap();
-    /// let mut sess_b = b.sync().responder();
+    /// let mut sess_b = b.sync().responder().unwrap();
     /// let done = b.sync().step(&mut sess_b, hello).unwrap().unwrap();
     /// assert_eq!(done, SyncMessage::Done);
     /// assert!(a.sync().step(&mut sess_a, done).unwrap().is_none());
@@ -444,13 +464,15 @@ impl LoamSync<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`LoamError`] if `incoming` is malformed, unexpected for `session`'s role, or fails
-    /// **MST** / storage / reactor verification.
+    /// Returns [`LoamError::PartialSyncRequiresAuthority`] in `SyncMode::Partial`, or [`LoamError`]
+    /// if `incoming` is malformed, unexpected for `session`'s role, or fails **MST** / storage /
+    /// reactor verification.
     pub fn step(
         &mut self,
         session: &mut SyncSession,
         incoming: SyncMessage,
     ) -> Result<Option<SyncMessage>, LoamError> {
+        self.ensure_full_sync_mode()?;
         incoming.validate()?;
         if matches!(session.phase, SyncPhase::Complete) {
             return Err(LoamError::InvalidQuery(
@@ -847,7 +869,7 @@ mod tests {
         let selects_b = install_mst_select_counter(&b);
 
         let (mut sess_a, hello) = a.sync().initiate().unwrap();
-        let mut sess_b = b.sync().responder();
+        let mut sess_b = b.sync().responder().unwrap();
 
         let reply = b.sync().step(&mut sess_b, hello).unwrap().unwrap();
         assert_eq!(reply, SyncMessage::Done);

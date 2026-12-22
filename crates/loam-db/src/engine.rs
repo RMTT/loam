@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use loam_core::{
     Cid, Clock, CoreError, DocOp, EventBlock, Hlc, Id, LwwStamp, Mst, MstKey, MstRangeEntry,
-    NodeId, SubtreeSummary, SystemClock,
+    NodeId, PayloadCipher, SubtreeSummary, SyncMode, SystemClock,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
@@ -27,11 +27,11 @@ use crate::reader::LoamReader;
 use crate::schema::CollectionSchema;
 use crate::storage::{
     CollectionCatalog, DocMetaStore, OPS_ZSTD_LEVEL, RollbackCache, STMT_CACHE_CAPACITY,
-    check_pinned_node_id, check_storage_format_version, delete_rejected_block_in_tx,
-    init_internal_tables, insert_history_block, insert_rejected_block_in_tx, load_frontier,
-    load_max_persisted_hlc, load_registered_schemas, load_rejected_blocks_by_cids,
-    promote_extra_fields_on_upgrade, save_frontier, update_inline_meta_row,
-    upsert_collection_schema, with_immediate_tx,
+    check_persisted_sync_mode, check_pinned_node_id, check_storage_format_version,
+    delete_rejected_block_in_tx, init_internal_tables, insert_history_block,
+    insert_rejected_block_in_tx, load_frontier, load_max_persisted_hlc, load_partial_bootstrapped,
+    load_registered_schemas, load_rejected_blocks_by_cids, promote_extra_fields_on_upgrade,
+    save_frontier, update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
 };
 use crate::sync::{IngestReport, LoamSync};
 use crate::tx::LoamTx;
@@ -142,6 +142,11 @@ pub struct LoamConfig {
     /// Optional maximum allowed physical clock drift ahead of `clock.now_ms()` (in milliseconds)
     /// when ingesting remote **EventBlock**s (`None` allows unbounded HLC forward drift).
     pub max_clock_drift_ms: Option<u64>,
+    /// Synchronization topology mode (defaults to [`SyncMode::Full`]).
+    pub sync_mode: SyncMode,
+    /// Optional application-supplied [`PayloadCipher`] required for **Authority** payload
+    /// encryption/decryption (`None` allowed for offline/P2P full sync).
+    pub cipher: Option<Arc<dyn PayloadCipher>>,
 }
 
 impl std::fmt::Debug for LoamConfig {
@@ -151,13 +156,16 @@ impl std::fmt::Debug for LoamConfig {
             .field("synchronous", &self.synchronous)
             .field("wal_autocheckpoint", &self.wal_autocheckpoint)
             .field("max_clock_drift_ms", &self.max_clock_drift_ms)
+            .field("sync_mode", &self.sync_mode)
+            .field("has_cipher", &self.cipher.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl LoamConfig {
     /// Creates a default configuration for `node_id` using [`SystemClock`],
-    /// [`WalSynchronous::Normal`], [`DEFAULT_WAL_AUTOCHECKPOINT`], and no max clock drift cap.
+    /// [`WalSynchronous::Normal`], [`DEFAULT_WAL_AUTOCHECKPOINT`], no max clock drift cap,
+    /// [`SyncMode::Full`], and no [`PayloadCipher`].
     #[must_use]
     pub fn new(node_id: NodeId) -> Self {
         Self {
@@ -166,7 +174,23 @@ impl LoamConfig {
             synchronous: WalSynchronous::Normal,
             wal_autocheckpoint: DEFAULT_WAL_AUTOCHECKPOINT,
             max_clock_drift_ms: None,
+            sync_mode: SyncMode::Full,
+            cipher: None,
         }
+    }
+
+    /// Sets the replica [`SyncMode`] (`SyncMode::Full` by default).
+    #[must_use]
+    pub fn with_sync_mode(mut self, sync_mode: SyncMode) -> Self {
+        self.sync_mode = sync_mode;
+        self
+    }
+
+    /// Configures the application-supplied [`PayloadCipher`] used for **Authority** transit.
+    #[must_use]
+    pub fn with_cipher(mut self, cipher: Arc<dyn PayloadCipher>) -> Self {
+        self.cipher = Some(cipher);
+        self
     }
 
     /// Replaces the physical wall-clock implementation (e.g. [`loam_core::ManualClock`]).
@@ -258,6 +282,7 @@ pub struct LoamDb {
     zstd_compressor: zstd::bulk::Compressor<'static>,
     pub(crate) mst: RollbackCache<Mst>,
     pub(crate) reactor: ReactorState,
+    pub(crate) partial_bootstrapped: bool,
     query_only_depth: Cell<usize>,
 }
 
@@ -317,19 +342,28 @@ impl LoamDb {
     fn init_connection(
         conn: Connection,
         db_path: Option<PathBuf>,
-        config: LoamConfig,
+        mut config: LoamConfig,
     ) -> Result<Self, LoamError> {
+        config.sync_mode.validate()?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         conn.pragma_update(None, "busy_timeout", 5000)?;
         check_storage_format_version(&conn)?;
         check_pinned_node_id(&conn, config.node_id)?;
+        if let Some(persisted_mode) = check_persisted_sync_mode(&conn, &config.sync_mode)? {
+            config.sync_mode = persisted_mode;
+        }
 
         if db_path.is_some() {
             configure_wal_pragmas(&conn, &config)?;
         }
 
-        init_internal_tables(&conn, config.node_id)?;
-        let mst = load_or_heal_mst(&conn)?;
+        init_internal_tables(&conn, config.node_id, &config.sync_mode)?;
+        let partial_bootstrapped = load_partial_bootstrapped(&conn)?;
+        let mst = if config.sync_mode.is_full() {
+            load_or_heal_mst(&conn)?
+        } else {
+            Mst::new()
+        };
 
         let hook_state = Arc::new(Mutex::new(HookState::default()));
         install_hooks(&conn, &hook_state);
@@ -340,6 +374,8 @@ impl LoamDb {
                 .lock()
                 .map_err(|_| LoamError::Internal("hook_state poisoned".to_string()))?;
             guard.schemas = Arc::clone(catalog.schemas());
+            guard.sync_mode = config.sync_mode.clone();
+            guard.partial_bootstrapped = partial_bootstrapped;
         }
 
         let doc_meta = DocMetaStore::load(&conn)?;
@@ -364,6 +400,7 @@ impl LoamDb {
             zstd_compressor,
             mst: RollbackCache::new(mst),
             reactor,
+            partial_bootstrapped,
             query_only_depth: Cell::new(0),
         })
     }
@@ -611,7 +648,9 @@ impl LoamDb {
 
     pub(crate) fn recover_after_rollback(&mut self) {
         let conn = &self.conn;
-        self.mst.reload_best_effort(|| reload_mst(conn));
+        if self.config.sync_mode.is_full() {
+            self.mst.reload_best_effort(|| reload_mst(conn));
+        }
         self.cache
             .doc_meta
             .reload_best_effort(|| DocMetaStore::load(conn));
@@ -626,21 +665,22 @@ impl LoamDb {
         coalesced: CoalescedTx,
     ) -> Result<(BTreeSet<Cid>, Cid, Hlc), LoamError> {
         let conn = &self.conn;
-        let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
         let doc_meta = self
             .cache
             .doc_meta
             .ensure_loaded(|| DocMetaStore::load(conn))?;
 
         let mut mutations = coalesced.mutations;
+        let scopes = coalesced.scopes;
         let mut revived_dormant: HashMap<Id, DocState> = HashMap::new();
         for (key, op) in &mut mutations {
             if coalesced.updated_meta.contains_key(key) || matches!(op, DocOp::DeleteDoc) {
                 continue;
             }
-            let (_, entry) = self.catalog.get_entry(key.collection())?;
+            let (schema, entry) = self.catalog.get_entry(key.collection())?;
             if let Some(blob) = doc_meta.load_dormant_blob(conn, entry.id, key.as_str())? {
                 let dormant = DocState::from_bytes(&blob)?;
+                dormant.check_revival_scope(schema, scopes.get(key).map(String::as_str))?;
                 dormant.rewrite_revival_op(op);
                 revived_dormant.insert(key.clone(), dormant);
             }
@@ -648,7 +688,7 @@ impl LoamDb {
 
         let hlc = self.cache.hlc.tick(self.config.clock.now_ms())?;
         let parents: Vec<Cid> = self.cache.frontier.iter().copied().collect();
-        let block = EventBlock::new(parents, mutations, hlc, self.config.node_id)?;
+        let block = EventBlock::new_scoped(parents, mutations, scopes, hlc, self.config.node_id)?;
         let stamp = LwwStamp::new(block.hlc_ts, block.node_id);
         let local_peer_id = doc_meta.intern_peer(conn, block.node_id)?;
 
@@ -692,6 +732,7 @@ impl LoamDb {
                     let old_stamps = doc_meta.decode_inline_stamps(conn, &deleted.meta, schema)?;
                     let mut dormant =
                         DocState::from_live_stamps_and_values(&old_stamps, &deleted.baseline);
+                    dormant.scope = block.scopes.get(key).cloned();
                     dormant.apply_delete(stamp, false);
                     let summary = dormant.evaluate(schema);
                     let state_bytes = dormant.to_bytes()?;
@@ -708,13 +749,28 @@ impl LoamDb {
 
         insert_history_block(conn, &mut self.zstd_compressor, &block, local_peer_id, true)?;
 
-        insert_mst_key_in_tx(conn, mst, MstKey::new(block.hlc_ts, block.cid))?;
+        if self.config.sync_mode.is_full() {
+            let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
+            insert_mst_key_in_tx(conn, mst, MstKey::new(block.hlc_ts, block.cid))?;
+        }
 
         let mut next_frontier = BTreeSet::new();
         next_frontier.insert(block.cid);
         save_frontier(conn, &next_frontier)?;
 
         Ok((next_frontier, block.cid, block.hlc_ts))
+    }
+
+    /// Returns the active [`SyncMode`] (including persisted `sync_filter` in partial mode).
+    #[must_use]
+    pub const fn sync_mode(&self) -> &SyncMode {
+        &self.config.sync_mode
+    }
+
+    /// Returns `true` once initial Causal-Cut Bootstrap has completed in `SyncMode::Partial`.
+    #[must_use]
+    pub const fn is_partial_bootstrapped(&self) -> bool {
+        self.partial_bootstrapped
     }
 
     /// Returns the configuration used to open this [`LoamDb`] replica.
@@ -953,7 +1009,6 @@ impl LoamDb {
                 }
             }
             if !all_admitted.is_empty() {
-                let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
                 let doc_meta = self
                     .cache
                     .doc_meta
@@ -964,11 +1019,14 @@ impl LoamDb {
                     let peer_id = doc_meta.intern_peer(conn, block.node_id)?;
                     insert_history_block(conn, &mut self.zstd_compressor, block, peer_id, false)?;
                 }
-                insert_mst_keys_in_tx(
-                    conn,
-                    mst,
-                    all_admitted.iter().map(|b| MstKey::new(b.hlc_ts, b.cid)),
-                )?;
+                if self.config.sync_mode.is_full() {
+                    let mst = self.mst.ensure_loaded(|| reload_mst(conn))?;
+                    insert_mst_keys_in_tx(
+                        conn,
+                        mst,
+                        all_admitted.iter().map(|b| MstKey::new(b.hlc_ts, b.cid)),
+                    )?;
+                }
             }
             Ok(checked_hlc)
         })();
@@ -1140,6 +1198,11 @@ impl LoamDb {
     /// Returns [`LoamError`] if `_loam_history_log` contains malformed keys or SQLite persistence
     /// fails.
     pub fn rebuild_mst(&mut self) -> Result<[u8; 32], LoamError> {
+        if self.config.sync_mode.is_partial() {
+            return Err(LoamError::PartialSyncRequiresAuthority(
+                "MST is disabled in SyncMode::Partial".to_string(),
+            ));
+        }
         let rebuilt = rebuild_mst_tx(&self.conn)?;
         let hash = rebuilt.root_hash();
         self.mst.replace(rebuilt);
@@ -1334,5 +1397,76 @@ mod tests {
             0,
             "live insert and live patch must execute zero SQL SELECT statements (including in seal_local_mutations)"
         );
+    }
+
+    #[test]
+    fn scoped_live_writes_execute_zero_selects_and_capture_scope_in_event_blocks() {
+        let mut db = LoamDb::open_in_memory(NodeId([0x55; 32])).expect("open");
+        db.register_collection(
+            &CollectionSchema::new("tasks")
+                .field(FieldDef::new("project_id", FieldType::Text, false))
+                .field(FieldDef::new("title", FieldType::Text, false))
+                .scope_field("project_id"),
+        )
+        .expect("register");
+
+        // Warmup interns the local peer once in `_loam_peers`.
+        let _warmup = db
+            .create_raw(
+                "tasks",
+                &Fields::new().set("project_id", "proj:A").set("title", "w"),
+            )
+            .expect("warmup");
+
+        db.conn.flush_prepared_statement_cache();
+        let select_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&select_count);
+        db.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(ctx.action, AuthAction::Select) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }));
+
+        let id = db
+            .create_raw(
+                "tasks",
+                &Fields::new()
+                    .set("project_id", "proj:A")
+                    .set("title", "first"),
+            )
+            .expect("scoped create");
+        assert!(
+            db.patch(&id, Fields::new().set("title", "second"))
+                .expect("scoped patch")
+        );
+        db.put(
+            &id,
+            &Fields::new()
+                .set("project_id", "proj:A")
+                .set("title", "third"),
+        )
+        .expect("scoped put");
+        assert!(db.delete(&id).expect("scoped delete"));
+
+        assert_eq!(
+            select_count.load(Ordering::SeqCst),
+            0,
+            "scoped create, read-free patch, put, and delete must execute zero SQL SELECTs"
+        );
+
+        let blocks = db.sync().export_since(&[]).expect("export blocks");
+        let matching: Vec<_> = blocks
+            .into_iter()
+            .filter(|b| b.mutations.contains_key(&id))
+            .collect();
+        assert_eq!(matching.len(), 4);
+        for block in &matching {
+            assert_eq!(
+                block.scopes.get(&id).map(String::as_str),
+                Some("proj:A"),
+                "every scoped EventBlock including DeleteDoc must carry scope 'proj:A'"
+            );
+        }
     }
 }
