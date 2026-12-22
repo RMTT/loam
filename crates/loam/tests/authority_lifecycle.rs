@@ -300,19 +300,37 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
     )
     .expect("put app kv");
 
-    // 1. Seed pre-horizon history on A (30 live tasks + 1 deleted task) so MST spans multiple nodes
-    //    and a pre-horizon dormant tombstone exists.
-    for i in 0..30u64 {
-        clock_a.set_ms(1_000 + i * 10);
+    // 1. Seed pre-horizon history on A (at least 30 live tasks until MST spans multiple nodes,
+    //    plus 1 deleted task) so MST compaction reclaims nodes and a dormant tombstone exists.
+    let mut pre_count = 0usize;
+    loop {
+        assert!(
+            pre_count < 300,
+            "MST failed to split past 1 node after {pre_count} inserts"
+        );
+        clock_a.set_ms(1_000 + pre_count as u64);
         db_a.put(
-            &Task::id(format!("t-{i:02}")),
+            &Task::id(format!("t-{pre_count:02}")),
             &Task {
-                title: format!("Task {i}"),
-                votes: i64::try_from(i).unwrap(),
+                title: format!("Task {pre_count}"),
+                votes: i64::try_from(pre_count).unwrap(),
             },
         )
         .expect("put pre task");
+        pre_count += 1;
+        if pre_count >= 30 {
+            let nodes: i64 = db_a
+                .sql_query_one("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))
+                .unwrap()
+                .unwrap();
+            if nodes > 1 {
+                break;
+            }
+        }
     }
+    let pushed_a1 = pre_count + 2;
+    let seq_post = (pushed_a1 + 1) as u64;
+    let seq_sealed = (pushed_a1 + 2) as u64;
     clock_a.set_ms(1_350);
     db_a.put(
         &Task::id("t-del"),
@@ -327,18 +345,18 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
 
     let push_a1 = db_a.authority().prepare_push().unwrap().expect("push a1");
     let push_a1_resp = auth.push_blocks(&push_a1).expect("push_blocks a1");
-    assert_eq!(push_a1_resp.accepted_count, 32);
+    assert_eq!(push_a1_resp.accepted_count, pushed_a1 as u64);
 
-    // B pulls all 32 pre-horizon blocks before writing its post-horizon task rooted in `t-del`.
+    // B pulls all pre-horizon blocks before writing its post-horizon task rooted in `t-del`.
     let pull_b1 = auth
-        .pull_blocks(db_b.authority().last_pulled_seq().unwrap(), 64)
+        .pull_blocks(db_b.authority().last_pulled_seq().unwrap(), 512)
         .expect("pull b1");
     db_b.authority()
         .apply_relay_blocks(&pull_b1)
         .expect("apply pull b1");
 
-    // 2. Out-of-order push: B pushes a POST-horizon task (hlc=1_600 -> relay_seq=33), then A pushes
-    //    a PRE-horizon task (hlc=1_450 -> relay_seq=34) so `33 < sealed_seq (34)`!
+    // 2. Out-of-order push: B pushes a POST-horizon task (hlc=1_600 -> seq_post), then A pushes
+    //    a PRE-horizon task (hlc=1_450 -> seq_sealed) so `seq_post < sealed_seq`!
     clock_b.set_ms(1_600);
     db_b.put(
         &Task::id("t-post-early"),
@@ -351,7 +369,7 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
     let push_b = db_b.authority().prepare_push().unwrap().expect("push b");
     let push_b_resp = auth.push_blocks(&push_b).expect("push_blocks b");
     assert_eq!(push_b_resp.accepted_count, 1);
-    assert_eq!(push_b_resp.latest_relay_seq, 33);
+    assert_eq!(push_b_resp.latest_relay_seq, seq_post);
 
     clock_a.set_ms(1_450);
     db_a.put(
@@ -365,23 +383,23 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
     let push_a2 = db_a.authority().prepare_push().unwrap().expect("push a2");
     let push_a2_resp = auth.push_blocks(&push_a2).expect("push_blocks a2");
     assert_eq!(push_a2_resp.accepted_count, 1);
-    assert_eq!(push_a2_resp.latest_relay_seq, 34);
+    assert_eq!(push_a2_resp.latest_relay_seq, seq_sealed);
 
-    // Both replicas pull up to seq=34 so sealed_seq = 34.
+    // Both replicas pull up to seq_sealed so sealed_seq = seq_sealed.
     let pull_a = auth
-        .pull_blocks(db_a.authority().last_pulled_seq().unwrap(), 64)
+        .pull_blocks(db_a.authority().last_pulled_seq().unwrap(), 512)
         .expect("pull a");
     db_a.authority()
         .apply_relay_blocks(&pull_a)
         .expect("apply pull a");
     let pull_b2 = auth
-        .pull_blocks(db_b.authority().last_pulled_seq().unwrap(), 64)
+        .pull_blocks(db_b.authority().last_pulled_seq().unwrap(), 512)
         .expect("pull b2");
     db_b.authority()
         .apply_relay_blocks(&pull_b2)
         .expect("apply pull b2");
-    assert_eq!(db_a.authority().last_pulled_seq().unwrap(), 34);
-    assert_eq!(db_b.authority().last_pulled_seq().unwrap(), 34);
+    assert_eq!(db_a.authority().last_pulled_seq().unwrap(), seq_sealed);
+    assert_eq!(db_b.authority().last_pulled_seq().unwrap(), seq_sealed);
 
     // 3. Advance two-stage Stability Horizon to 1_450 -> ack() reports `needs_snapshot_hlc`.
     let horizon_hlc = Hlc::new(1_450, 0);
@@ -389,14 +407,14 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
         .ack(&ConsensusAckRequest {
             node_id: node_a,
             pushed_hlc: horizon_hlc,
-            pulled_seq: 34,
+            pulled_seq: seq_sealed,
         })
         .expect("ack a");
     let ack_b = auth
         .ack(&db_b.authority().prepare_ack().unwrap())
         .expect("ack b");
     assert_eq!(ack_b.horizon.horizon_hlc, horizon_hlc);
-    assert_eq!(ack_b.horizon.sealed_seq, 34);
+    assert_eq!(ack_b.horizon.sealed_seq, seq_sealed);
     assert_eq!(ack_b.needs_snapshot_hlc, Some(horizon_hlc));
 
     db_a.authority()
@@ -404,7 +422,7 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
         .expect("apply horizon a");
 
     // 4. Synced replica A exports canonical SnapshotBlock and uploads it, triggering snapshot-gated
-    //    relay pruning (keeping seq=33 `hlc=1_600` even though 33 < sealed_seq=34).
+    //    relay pruning (keeping seq_post `hlc=1_600` even though seq_post < sealed_seq).
     let snap_block = db_a.authority().export_snapshot().expect("export snapshot");
     assert_eq!(snap_block.horizon_hlc, horizon_hlc);
     let snap_bytes = encode_snapshot_block(&snap_block).expect("encode snapshot");
@@ -420,13 +438,13 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
         .expect("upload snapshot");
     assert_eq!(uploaded_meta.horizon_hlc, horizon_hlc);
     assert_eq!(uploaded_meta.snapshot_sha256, expected_sha);
-    assert_eq!(auth.status().max_pruned_seq, 34);
+    assert_eq!(auth.status().max_pruned_seq, seq_sealed);
 
     let ack_after_upload = auth
         .ack(&ConsensusAckRequest {
             node_id: node_a,
             pushed_hlc: horizon_hlc,
-            pulled_seq: 34,
+            pulled_seq: seq_sealed,
         })
         .expect("ack after upload");
     assert_eq!(ack_after_upload.needs_snapshot_hlc, None);
@@ -438,7 +456,7 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
         .unwrap();
     let compaction = db_a.authority().compact_to_horizon().expect("compact a");
     assert_eq!(compaction.horizon_hlc, horizon_hlc);
-    assert_eq!(compaction.blocks_removed, 33);
+    assert_eq!(compaction.blocks_removed, pushed_a1 + 1);
     assert_eq!(compaction.dormant_rows_removed, 1);
     assert!(compaction.boundary_anchors_retained >= 1);
 
@@ -472,17 +490,17 @@ fn snapshot_export_relay_pruning_local_compaction_and_cold_start_onboarding() {
         "post-horizon mutation must not leak into SnapshotBlock"
     );
 
-    let pull_c = auth.pull_blocks(0, 64).expect("pull c from 0");
+    let pull_c = auth.pull_blocks(0, 512).expect("pull c from 0");
     assert_eq!(pull_c.blocks.len(), 1);
-    assert_eq!(pull_c.blocks[0].relay_seq, Some(33));
-    assert_eq!(pull_c.next_seq, 34);
+    assert_eq!(pull_c.blocks[0].relay_seq, Some(seq_post));
+    assert_eq!(pull_c.next_seq, seq_sealed);
     db_c.authority()
         .apply_relay_blocks(&pull_c)
         .expect("apply relay c");
     let status_c = db_c.reactor_status();
     assert_eq!(status_c.pending, 0);
     assert_eq!(status_c.ready, 0);
-    assert_eq!(db_c.authority().last_pulled_seq().unwrap(), 34);
+    assert_eq!(db_c.authority().last_pulled_seq().unwrap(), seq_sealed);
     assert_eq!(
         db_a.sync_root_hash().unwrap(),
         db_c.sync_root_hash().unwrap()

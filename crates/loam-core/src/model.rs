@@ -7,12 +7,20 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
 
+use crate::cipher::{
+    DOMAIN_TAG_DOC, EncryptionContext, PayloadCipher, build_map_key_op_metas, encode_doc_op_bytes,
+    generate_random_nonce, open_doc_payload, seal_doc_payload,
+};
 use crate::clock::{Hlc, NodeId};
-use crate::codec::{decode_mutations, decode_parents, encode_mutations, encode_parents};
+use crate::codec::{decode_block_ops_blob, decode_parents, encode_block_ops_blob, encode_parents};
 use crate::error::CoreError;
 use crate::map::{LoamMap, MapDelta, MapKey};
+use crate::merkle::{
+    DocOpKindMeta, DocOpMeta, DocsMerkleProof, EventBlockMeta, FieldOpMeta,
+    build_docs_merkle_proof, compute_docs_merkle_root, compute_payload_commitment,
+    verify_docs_merkle_proof,
+};
 
 /// 32-byte SHA-256 content identifier for an [`EventBlock`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -595,7 +603,7 @@ pub enum DocOp {
 }
 
 /// Immutable, content-addressed causal unit recording all coalesced **Document** mutations from
-/// one transaction.
+/// one transaction (or a verified sliced subset on a partial node).
 ///
 /// Per ADR 0001, mutable replica/authority lifecycle flags (`is_stable`, `is_materialized`)
 /// live outside `EventBlock` so block CIDs remain invariant across causal ratification.
@@ -617,12 +625,20 @@ pub enum DocOp {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventBlock {
-    /// SHA-256 content identifier over the canonical preimage of all other fields.
+    /// SHA-256 content identifier over key-independent metadata and `docs_merkle_root`.
     pub cid: Cid,
     /// Sorted, deduplicated **Materialized Frontier** CIDs observed at creation time.
     pub parents: Vec<Cid>,
-    /// Canonical map of **Document** and field mutations produced by the transaction.
+    /// Canonical map of **Document** and field mutations (full or sliced subset).
     pub mutations: BTreeMap<Id, DocOp>,
+    /// Optional immutable plaintext routing **Scope**s keyed by [`Id`] (present iff scoped).
+    pub scopes: BTreeMap<Id, String>,
+    /// Per-**Document** 16-byte random salts for non-`DeleteDoc` entries in `mutations`.
+    pub payload_salts: BTreeMap<Id, [u8; 16]>,
+    /// Total **Document** count in the original unsliced **EventBlock**.
+    pub doc_count: u32,
+    /// Compact Merkle multiproof present only when this block is a sliced subset.
+    pub merkle_proof: Option<DocsMerkleProof>,
     /// Hybrid Logical Clock timestamp.
     pub hlc_ts: Hlc,
     /// Originating replica identifier.
@@ -630,23 +646,71 @@ pub struct EventBlock {
 }
 
 impl EventBlock {
-    /// Constructs a canonical [`EventBlock`], sorting/deduplicating `parents` and computing `cid`.
+    /// Constructs a canonical unsliced [`EventBlock`] with CSPRNG 16-byte salts per non-`DeleteDoc`
+    /// mutation, sorting/deduplicating `parents` and computing the Merkle-rooted `cid`.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::InvalidEncoding`] if the block payload exceeds binary length limits.
     pub fn new(
+        parents: Vec<Cid>,
+        mutations: BTreeMap<Id, DocOp>,
+        hlc_ts: Hlc,
+        node_id: NodeId,
+    ) -> Result<Self, CoreError> {
+        Self::new_scoped(parents, mutations, BTreeMap::new(), hlc_ts, node_id)
+    }
+
+    /// Constructs a canonical unsliced [`EventBlock`] carrying optional immutable **Scope** values
+    /// and fresh CSPRNG 16-byte salts per non-`DeleteDoc` mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidEncoding`] if any scope is empty or unknown, or if the payload
+    /// exceeds binary length limits.
+    pub fn new_scoped(
+        parents: Vec<Cid>,
+        mutations: BTreeMap<Id, DocOp>,
+        scopes: BTreeMap<Id, String>,
+        hlc_ts: Hlc,
+        node_id: NodeId,
+    ) -> Result<Self, CoreError> {
+        let mut salts = BTreeMap::new();
+        for (id, op) in &mutations {
+            if !matches!(op, DocOp::DeleteDoc) {
+                salts.insert(id.clone(), generate_random_nonce());
+            }
+        }
+        Self::new_with_salts(parents, mutations, scopes, salts, hlc_ts, node_id)
+    }
+
+    /// Constructs a canonical unsliced [`EventBlock`] with caller-supplied `payload_salts`
+    /// (useful for deterministic tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidEncoding`] if salts, scopes, or encodings are invalid.
+    pub fn new_with_salts(
         mut parents: Vec<Cid>,
         mutations: BTreeMap<Id, DocOp>,
+        scopes: BTreeMap<Id, String>,
+        payload_salts: BTreeMap<Id, [u8; 16]>,
         hlc_ts: Hlc,
         node_id: NodeId,
     ) -> Result<Self, CoreError> {
         parents.sort_unstable();
         parents.dedup();
+        let doc_count = u32::try_from(mutations.len()).map_err(|_| {
+            CoreError::InvalidEncoding(format!("doc_count {} exceeds u32::MAX", mutations.len()))
+        })?;
         let mut block = Self {
             cid: Cid([0u8; 32]),
             parents,
             mutations,
+            scopes,
+            payload_salts,
+            doc_count,
+            merkle_proof: None,
             hlc_ts,
             node_id,
         };
@@ -654,40 +718,414 @@ impl EventBlock {
         Ok(block)
     }
 
-    pub(crate) fn compute_cid_from_parts(
-        canonical_parents: &[Cid],
-        ops_bytes: &[u8],
-        hlc_ts: Hlc,
-        node_id: NodeId,
-    ) -> Result<Cid, CoreError> {
-        let mut hasher = Sha256::new();
-        hasher.update(b"loam:event:v1:");
-        hasher.update(encode_parents(canonical_parents)?);
-        hasher.update(ops_bytes);
-        hasher.update(hlc_ts.to_bytes());
-        hasher.update(node_id.0);
-        let digest: [u8; 32] = hasher.finalize().into();
-        Ok(Cid(digest))
-    }
-
-    /// Computes the canonical SHA-256 [`Cid`] over `(parents, mutations, hlc_ts, node_id)`.
+    /// Constructs and verifies a sliced [`EventBlock`] from a subset of mutations, scopes, salts,
+    /// and a compact [`DocsMerkleProof`].
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidEncoding`] if the block payload exceeds binary length limits.
+    /// Returns [`CoreError`] if invariants or the Merkle-rooted `Cid` fail verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_sliced(
+        cid: Cid,
+        parents: Vec<Cid>,
+        mutations: BTreeMap<Id, DocOp>,
+        scopes: BTreeMap<Id, String>,
+        payload_salts: BTreeMap<Id, [u8; 16]>,
+        doc_count: u32,
+        merkle_proof: DocsMerkleProof,
+        hlc_ts: Hlc,
+        node_id: NodeId,
+    ) -> Result<Self, CoreError> {
+        let block = Self {
+            cid,
+            parents,
+            mutations,
+            scopes,
+            payload_salts,
+            doc_count,
+            merkle_proof: Some(merkle_proof),
+            hlc_ts,
+            node_id,
+        };
+        block.verify()?;
+        Ok(block)
+    }
+
+    /// Returns `true` if this block is a sliced subset of a larger multi-**Document** block.
+    #[must_use]
+    pub const fn is_sliced(&self) -> bool {
+        self.merkle_proof.is_some()
+    }
+
+    /// Builds a plaintext [`EventBlockMeta`] (optionally populating `MapKeyOpMeta` digests when
+    /// `cipher` is `Some`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if scopes, salts, `MapKeyOpMeta` hashes, or encodings are invalid.
+    pub fn to_meta(&self, cipher: Option<&dyn PayloadCipher>) -> Result<EventBlockMeta, CoreError> {
+        self.validate_aux_maps()?;
+        let mut docs = Vec::with_capacity(self.mutations.len());
+        for (id, op) in &self.mutations {
+            let scope = self.scopes.get(id).cloned();
+            let (commitment, map_ops) = if matches!(op, DocOp::DeleteDoc) {
+                ([0u8; 32], None)
+            } else {
+                let salt = *self.payload_salts.get(id).ok_or_else(|| {
+                    CoreError::InvalidEncoding(format!(
+                        "missing payload_salt for non-DeleteDoc '{}:{}'",
+                        id.collection(),
+                        id.as_str()
+                    ))
+                })?;
+                let doc_op_bytes = encode_doc_op_bytes(op)?;
+                let commitment = compute_payload_commitment(salt, &doc_op_bytes);
+                let map_ops = match (cipher, op) {
+                    (Some(c), DocOp::Patch { maps, .. }) => {
+                        let mut by_field = BTreeMap::new();
+                        for (field_name, delta) in maps {
+                            by_field.insert(
+                                field_name.clone(),
+                                build_map_key_op_metas(
+                                    c,
+                                    id.collection(),
+                                    scope.as_deref(),
+                                    id.as_str(),
+                                    field_name,
+                                    delta,
+                                )?,
+                            );
+                        }
+                        Some(by_field)
+                    }
+                    _ => None,
+                };
+                (commitment, map_ops)
+            };
+            let mut doc_meta = DocOpMeta::from_doc_op(id, scope, op, commitment)?;
+            if let (Some(mut by_field), DocOpKindMeta::Patch(fields)) =
+                (map_ops, &mut doc_meta.op_kind)
+            {
+                for field in fields.iter_mut() {
+                    if let FieldOpMeta::MapDelta { name, ops, .. } = field
+                        && let Some(key_ops) = by_field.remove(name)
+                    {
+                        *ops = key_ops;
+                    }
+                }
+            }
+            docs.push(doc_meta);
+        }
+        Ok(EventBlockMeta {
+            cid: self.cid,
+            hlc_ts: self.hlc_ts,
+            node_id: self.node_id,
+            parents: self.parents.clone(),
+            doc_count: self.doc_count,
+            docs,
+        })
+    }
+
+    /// Produces a sliced [`EventBlock`] retaining only mutations matching `predicate` and
+    /// attaching a compact [`DocsMerkleProof`] proving inclusion under the exact same global `Cid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if this block is already sliced, no documents match, or encoding
+    /// fails.
+    pub fn slice(&self, predicate: impl Fn(&Id, Option<&str>) -> bool) -> Result<Self, CoreError> {
+        if self.is_sliced() {
+            return Err(CoreError::InvalidEncoding(
+                "cannot re-slice an already sliced EventBlock".to_string(),
+            ));
+        }
+        let meta = self.to_meta(None)?;
+        let mut all_leaves = Vec::with_capacity(meta.docs.len());
+        let mut selected_indices = Vec::new();
+        let mut mutations = BTreeMap::new();
+        let mut scopes = BTreeMap::new();
+        let mut payload_salts = BTreeMap::new();
+
+        for (idx, ((id, op), doc_meta)) in self.mutations.iter().zip(&meta.docs).enumerate() {
+            all_leaves.push(doc_meta.compute_leaf_hash()?);
+            let scope = self.scopes.get(id).map(String::as_str);
+            if predicate(id, scope) {
+                let idx_u32 = u32::try_from(idx).map_err(|_| {
+                    CoreError::InvalidEncoding("doc index exceeds u32::MAX".to_string())
+                })?;
+                selected_indices.push(idx_u32);
+                mutations.insert(id.clone(), op.clone());
+                if let Some(s) = scope {
+                    scopes.insert(id.clone(), s.to_owned());
+                }
+                if let Some(&salt) = self.payload_salts.get(id) {
+                    payload_salts.insert(id.clone(), salt);
+                }
+            }
+        }
+
+        if selected_indices.len() == self.mutations.len() {
+            return Ok(self.clone());
+        }
+        let proof = build_docs_merkle_proof(&all_leaves, &selected_indices)?;
+        Self::from_sliced(
+            self.cid,
+            self.parents.clone(),
+            mutations,
+            scopes,
+            payload_salts,
+            self.doc_count,
+            proof,
+            self.hlc_ts,
+            self.node_id,
+        )
+    }
+
+    /// Splits this [`EventBlock`] into plaintext [`EventBlockMeta`] (with `MapKeyOpMeta` populated
+    /// by `cipher`), a single fresh 16-byte `block_nonce`, and per-document encrypted ciphertexts
+    /// (one entry per non-`DeleteDoc` item in `meta.docs`, in the same order).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if verification, encoding, or `cipher` operations fail.
+    pub fn to_encrypted_parts(
+        &self,
+        cipher: &dyn PayloadCipher,
+        block_nonce: [u8; 16],
+    ) -> Result<(EventBlockMeta, Vec<Vec<u8>>), CoreError> {
+        if self.is_sliced() {
+            return Err(CoreError::InvalidEncoding(
+                "cannot encrypt a sliced EventBlock".to_string(),
+            ));
+        }
+        self.verify()?;
+        let meta = self.to_meta(Some(cipher))?;
+        let mut ciphertexts = Vec::new();
+        for (pos, ((id, op), doc_meta)) in self.mutations.iter().zip(&meta.docs).enumerate() {
+            if matches!(op, DocOp::DeleteDoc) {
+                continue;
+            }
+            let doc_index = self.original_doc_index(pos)?;
+            let salt = *self.payload_salts.get(id).ok_or_else(|| {
+                CoreError::InvalidEncoding(format!(
+                    "missing payload_salt for non-DeleteDoc '{}:{}'",
+                    id.collection(),
+                    id.as_str()
+                ))
+            })?;
+            let doc_op_bytes = encode_doc_op_bytes(op)?;
+            let ctx = EncryptionContext {
+                cid: self.cid,
+                hlc_ts: self.hlc_ts,
+                node_id: self.node_id,
+                collection: &doc_meta.collection,
+                doc_id: &doc_meta.doc_id,
+                scope: doc_meta.scope.as_deref(),
+                block_nonce,
+                doc_index,
+                domain_tag: DOMAIN_TAG_DOC,
+            };
+            ciphertexts.push(seal_doc_payload(
+                cipher,
+                &ctx,
+                doc_meta,
+                salt,
+                &doc_op_bytes,
+            )?);
+        }
+        Ok((meta, ciphertexts))
+    }
+
+    /// Reconstructs and cryptographically verifies a full or sliced [`EventBlock`] from
+    /// plaintext metadata, optional [`DocsMerkleProof`], `block_nonce`, and per-document
+    /// ciphertexts using `cipher`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if Merkle/`Cid` verification, AAD authentication, decryption,
+    /// `payload_commitment`, or structural `DocOp` matching fails.
+    pub fn from_encrypted_parts(
+        meta: &EventBlockMeta,
+        merkle_proof: Option<DocsMerkleProof>,
+        block_nonce: [u8; 16],
+        ciphertexts: &[Vec<u8>],
+        cipher: &dyn PayloadCipher,
+    ) -> Result<Self, CoreError> {
+        match &merkle_proof {
+            None => meta.verify_full()?,
+            Some(proof) => meta.verify_sliced(proof)?,
+        }
+        let non_delete_count = meta
+            .docs
+            .iter()
+            .filter(|d| !matches!(d.op_kind, DocOpKindMeta::DeleteDoc))
+            .count();
+        if ciphertexts.len() != non_delete_count {
+            return Err(CoreError::InvalidEncoding(format!(
+                "expected {non_delete_count} ciphertexts for EventBlockMeta, got {}",
+                ciphertexts.len()
+            )));
+        }
+
+        let mut mutations = BTreeMap::new();
+        let mut scopes = BTreeMap::new();
+        let mut payload_salts = BTreeMap::new();
+        let mut ct_idx = 0usize;
+
+        for (pos, doc_meta) in meta.docs.iter().enumerate() {
+            let id = Id::raw(doc_meta.collection.clone(), doc_meta.doc_id.clone());
+            if let Some(scope) = &doc_meta.scope {
+                scopes.insert(id.clone(), scope.clone());
+            }
+            if matches!(doc_meta.op_kind, DocOpKindMeta::DeleteDoc) {
+                mutations.insert(id, DocOp::DeleteDoc);
+                continue;
+            }
+            let doc_index = match &merkle_proof {
+                Some(proof) => proof.leaf_indices[pos],
+                None => u32::try_from(pos).map_err(|_| {
+                    CoreError::InvalidEncoding("doc index exceeds u32::MAX".to_string())
+                })?,
+            };
+            let ctx = EncryptionContext {
+                cid: meta.cid,
+                hlc_ts: meta.hlc_ts,
+                node_id: meta.node_id,
+                collection: &doc_meta.collection,
+                doc_id: &doc_meta.doc_id,
+                scope: doc_meta.scope.as_deref(),
+                block_nonce,
+                doc_index,
+                domain_tag: DOMAIN_TAG_DOC,
+            };
+            let (salt, op) = open_doc_payload(cipher, &ctx, doc_meta, &ciphertexts[ct_idx])?;
+            ct_idx += 1;
+            payload_salts.insert(id.clone(), salt);
+            mutations.insert(id, op);
+        }
+
+        let block = Self {
+            cid: meta.cid,
+            parents: meta.parents.clone(),
+            mutations,
+            scopes,
+            payload_salts,
+            doc_count: meta.doc_count,
+            merkle_proof,
+            hlc_ts: meta.hlc_ts,
+            node_id: meta.node_id,
+        };
+        block.verify()?;
+        Ok(block)
+    }
+
+    fn original_doc_index(&self, pos: usize) -> Result<u32, CoreError> {
+        match &self.merkle_proof {
+            Some(proof) => proof.leaf_indices.get(pos).copied().ok_or_else(|| {
+                CoreError::InvalidEncoding(
+                    "merkle_proof leaf_indices shorter than docs".to_string(),
+                )
+            }),
+            None => u32::try_from(pos)
+                .map_err(|_| CoreError::InvalidEncoding("doc index exceeds u32::MAX".to_string())),
+        }
+    }
+
+    fn validate_aux_maps(&self) -> Result<(), CoreError> {
+        for (id, scope) in &self.scopes {
+            if scope.is_empty() {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "scope for '{}:{}' cannot be empty",
+                    id.collection(),
+                    id.as_str()
+                )));
+            }
+            if !self.mutations.contains_key(id) {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "scope entry '{}:{}' has no matching mutation",
+                    id.collection(),
+                    id.as_str()
+                )));
+            }
+        }
+        for id in self.payload_salts.keys() {
+            match self.mutations.get(id) {
+                Some(DocOp::DeleteDoc) => {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "DeleteDoc '{}:{}' must not have a payload_salt",
+                        id.collection(),
+                        id.as_str()
+                    )));
+                }
+                None => {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "payload_salt entry '{}:{}' has no matching mutation",
+                        id.collection(),
+                        id.as_str()
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the key-independent canonical SHA-256 [`Cid`] over `(parents, hlc_ts, node_id,
+    /// doc_count, docs_merkle_root)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidEncoding`] if metadata or proof verification fails.
     pub fn compute_cid(&self) -> Result<Cid, CoreError> {
         let mut canonical_parents = self.parents.clone();
         canonical_parents.sort_unstable();
         canonical_parents.dedup();
-        let ops_bytes = encode_mutations(&self.mutations)?;
-        Self::compute_cid_from_parts(&canonical_parents, &ops_bytes, self.hlc_ts, self.node_id)
+        let meta = self.to_meta(None)?;
+        let root = match &self.merkle_proof {
+            None => {
+                if meta.docs.len() != self.doc_count as usize {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "EventBlock doc_count {} disagrees with mutations.len() {}",
+                        self.doc_count,
+                        meta.docs.len()
+                    )));
+                }
+                let mut leaves = Vec::with_capacity(meta.docs.len());
+                for doc in &meta.docs {
+                    leaves.push(doc.compute_leaf_hash()?);
+                }
+                compute_docs_merkle_root(&leaves)
+            }
+            Some(proof) => {
+                if proof.leaf_indices.len() != meta.docs.len() {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "Merkle proof leaf_indices.len() {} disagrees with mutations.len() {}",
+                        proof.leaf_indices.len(),
+                        meta.docs.len()
+                    )));
+                }
+                let mut included = Vec::with_capacity(meta.docs.len());
+                for (&idx, doc) in proof.leaf_indices.iter().zip(&meta.docs) {
+                    included.push((idx, doc.compute_leaf_hash()?));
+                }
+                verify_docs_merkle_proof(self.doc_count, &included, &proof.sibling_hashes)?
+            }
+        };
+        EventBlockMeta::compute_cid_from_root(
+            &canonical_parents,
+            self.hlc_ts,
+            self.node_id,
+            self.doc_count,
+            root,
+        )
     }
 
-    /// Verifies structural invariants (canonical sorted `parents` and SHA-256 `cid`).
+    /// Verifies structural invariants (canonical sorted `parents`, valid scopes/salts, optional
+    /// Merkle multiproof, and key-independent SHA-256 `cid`).
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if `parents` ordering, encoding, or the SHA-256 CID is invalid.
+    /// Returns [`CoreError`] if any invariant or the SHA-256 CID is invalid.
     pub fn verify(&self) -> Result<(), CoreError> {
         if !self.parents.windows(2).all(|w| w[0] < w[1]) {
             return Err(CoreError::InvalidEncoding(
@@ -715,13 +1153,21 @@ impl EventBlock {
         encode_parents(&self.parents)
     }
 
-    /// Encodes `mutations` into canonical binary bytes for `_loam_history_log.ops_blob`.
+    /// Encodes the block's mutations, scopes, salts, `doc_count`, and optional Merkle proof into
+    /// canonical binary bytes for `_loam_history_log.ops_blob`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidEncoding`] if any mutation payload exceeds `u32::MAX`.
+    /// Returns [`CoreError::InvalidEncoding`] if any invariant fails or payload exceeds `u32::MAX`.
     pub fn encode_ops_blob(&self) -> Result<Vec<u8>, CoreError> {
-        encode_mutations(&self.mutations)
+        self.validate_aux_maps()?;
+        encode_block_ops_blob(
+            self.doc_count,
+            &self.mutations,
+            &self.scopes,
+            &self.payload_salts,
+            self.merkle_proof.as_ref(),
+        )
     }
 
     /// Reconstructs and verifies an [`EventBlock`] from stored binary columns.
@@ -737,11 +1183,16 @@ impl EventBlock {
         node_id: NodeId,
     ) -> Result<Self, CoreError> {
         let parents = decode_parents(parents_blob)?;
-        let mutations = decode_mutations(ops_blob)?;
+        let (doc_count, mutations, scopes, payload_salts, merkle_proof) =
+            decode_block_ops_blob(ops_blob)?;
         let block = Self {
             cid,
             parents,
             mutations,
+            scopes,
+            payload_salts,
+            doc_count,
+            merkle_proof,
             hlc_ts,
             node_id,
         };

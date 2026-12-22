@@ -4,13 +4,18 @@ use std::collections::BTreeMap;
 use crate::clock::{Hlc, NodeId};
 use crate::error::CoreError;
 use crate::map::{LoamMap, MapDelta, MapKey, MapOp, check_map_depth};
+use crate::merkle::{
+    DocOpKindMeta, DocOpMeta, DocsMerkleProof, EventBlockMeta, FieldOpMeta, MapKeyOpKind,
+    MapKeyOpMeta,
+};
 use crate::model::{Cid, DocOp, EventBlock, Id, Value};
 
 const MAP_BLOB_VERSION: u8 = 1;
 const FRONTIER_WIRE_VERSION: u8 = 1;
 const EVENT_BLOCK_WIRE_VERSION: u8 = 1;
 const EVENT_BLOCK_BATCH_WIRE_VERSION: u8 = 1;
-pub(crate) const MIN_EVENT_BLOCK_BODY_BYTES: usize = 32 + 10 + 32 + 4 + 4 + 4;
+const EVENT_BLOCK_META_WIRE_VERSION: u8 = 1;
+pub(crate) const MIN_EVENT_BLOCK_BODY_BYTES: usize = 32 + 10 + 32 + 4 + 4 + 4 + 4 + 1;
 
 const MAP_KEY_TAG_BOOL: u8 = 0;
 const MAP_KEY_TAG_INTEGER: u8 = 1;
@@ -658,17 +663,8 @@ pub(crate) fn encode_event_block_body(
     buf: &mut Vec<u8>,
     block: &EventBlock,
 ) -> Result<(), CoreError> {
-    if !block.parents.windows(2).all(|w| w[0] < w[1]) {
-        return Err(CoreError::InvalidEncoding(
-            "EventBlock parents must be strictly sorted and deduplicated".to_string(),
-        ));
-    }
-    let ops = encode_mutations(&block.mutations)?;
-    let computed_cid =
-        EventBlock::compute_cid_from_parts(&block.parents, &ops, block.hlc_ts, block.node_id)?;
-    if computed_cid != block.cid {
-        return Err(CoreError::CidMismatch);
-    }
+    block.verify()?;
+    let ops = block.encode_ops_blob()?;
     buf.extend_from_slice(&block.cid.0);
     buf.extend_from_slice(&block.hlc_ts.to_bytes());
     buf.extend_from_slice(&block.node_id.0);
@@ -690,18 +686,21 @@ pub(crate) fn decode_event_block_body(
     let parents = read_cid_vec(reader, parent_count, true)?;
     let ops_len = reader.read_u32()? as usize;
     let ops_slice = reader.read_exact(ops_len)?;
-    let mutations = decode_mutations(ops_slice)?;
-    let computed_cid = EventBlock::compute_cid_from_parts(&parents, ops_slice, hlc_ts, node_id)?;
-    if computed_cid != cid {
-        return Err(CoreError::CidMismatch);
-    }
-    Ok(EventBlock {
+    let (doc_count, mutations, scopes, payload_salts, merkle_proof) =
+        decode_block_ops_blob(ops_slice)?;
+    let block = EventBlock {
         cid,
         parents,
         mutations,
+        scopes,
+        payload_salts,
+        doc_count,
+        merkle_proof,
         hlc_ts,
         node_id,
-    })
+    };
+    block.verify()?;
+    Ok(block)
 }
 
 /// Encodes a single verified [`EventBlock`] into canonical, versioned wire bytes.
@@ -772,9 +771,8 @@ pub fn decode_event_block(bytes: &[u8]) -> Result<EventBlock, CoreError> {
     Ok(block)
 }
 
-/// Verifies the outer envelope framing, header `(cid, hlc_ts)`, strictly ordered `parents_blob`,
-/// and canonical SHA-256 `Cid` digest of a single encoded [`EventBlock`] frame without parsing
-/// the opaque `ops_bytes` payload.
+/// Verifies the outer envelope framing, header `(cid, hlc_ts)`, strictly ordered `parents`,
+/// and canonical SHA-256 `Cid` digest of a single encoded [`EventBlock`] frame.
 ///
 /// # Errors
 ///
@@ -798,19 +796,12 @@ pub fn verify_event_block_envelope_header(
     if cid != expected_cid || hlc_ts != expected_hlc {
         return Err(CoreError::CidMismatch);
     }
-    let node_id = NodeId(reader.read_array::<32>()?);
-    let parent_count = reader.read_u32()? as usize;
-    let parents = read_cid_vec(&mut reader, parent_count, true)?;
-    let ops_len = reader.read_u32()? as usize;
-    let ops_slice = reader.read_exact(ops_len)?;
-    if !reader.is_empty() {
+    let mut full_reader = BinaryReader::new(&bytes[1..]);
+    let _block = decode_event_block_body(&mut full_reader)?;
+    if !full_reader.is_empty() {
         return Err(CoreError::InvalidEncoding(
             "trailing bytes in EventBlock payload".to_string(),
         ));
-    }
-    let computed = EventBlock::compute_cid_from_parts(&parents, ops_slice, hlc_ts, node_id)?;
-    if computed != cid {
-        return Err(CoreError::CidMismatch);
     }
     Ok(())
 }
@@ -900,6 +891,12 @@ fn encode_fields(buf: &mut Vec<u8>, fields: &BTreeMap<String, Value>) -> Result<
 
 fn decode_fields(reader: &mut BinaryReader<'_>) -> Result<BTreeMap<String, Value>, CoreError> {
     let field_count = reader.read_u32()? as usize;
+    if field_count
+        .checked_mul(5)
+        .is_none_or(|needed| needed > reader.remaining())
+    {
+        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+    }
     let mut fields = BTreeMap::new();
     let mut prev_name: Option<String> = None;
     for _ in 0..field_count {
@@ -919,6 +916,585 @@ fn decode_fields(reader: &mut BinaryReader<'_>) -> Result<BTreeMap<String, Value
     Ok(fields)
 }
 
+/// Encodes a single [`DocOp`] into canonical deterministic bytes.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if any field/map payload exceeds `u32::MAX` or
+/// `DocOp::Patch` has overlapping keys in `fields` and `maps`.
+pub fn encode_doc_op(buf: &mut Vec<u8>, op: &DocOp) -> Result<(), CoreError> {
+    match op {
+        DocOp::DeleteDoc => buf.push(DOC_OP_TAG_DELETE_DOC),
+        DocOp::Upsert(fields) => {
+            buf.push(DOC_OP_TAG_UPSERT);
+            encode_fields(buf, fields)?;
+        }
+        DocOp::Patch { fields, maps } => {
+            buf.push(DOC_OP_TAG_PATCH);
+            encode_fields(buf, fields)?;
+            put_len(buf, maps.len())?;
+            for (field_name, delta) in maps {
+                if fields.contains_key(field_name) {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "DocOp::Patch field '{field_name}' cannot appear in both fields and maps"
+                    )));
+                }
+                put_str(buf, field_name)?;
+                encode_map_delta(buf, delta)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a single [`DocOp`] from canonical binary bytes (requiring no trailing bytes).
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if malformed, unsorted, or containing trailing bytes.
+pub fn decode_doc_op(bytes: &[u8]) -> Result<DocOp, CoreError> {
+    let mut reader = BinaryReader::new(bytes);
+    let op = decode_doc_op_from_reader(&mut reader)?;
+    if !reader.is_empty() {
+        return Err(CoreError::InvalidEncoding(
+            "trailing bytes in DocOp payload".to_string(),
+        ));
+    }
+    Ok(op)
+}
+
+fn decode_doc_op_from_reader(reader: &mut BinaryReader<'_>) -> Result<DocOp, CoreError> {
+    match reader.read_u8()? {
+        DOC_OP_TAG_DELETE_DOC => Ok(DocOp::DeleteDoc),
+        DOC_OP_TAG_UPSERT => Ok(DocOp::Upsert(decode_fields(reader)?)),
+        DOC_OP_TAG_PATCH => {
+            let fields = decode_fields(reader)?;
+            let map_count = reader.read_u32()? as usize;
+            let mut maps = BTreeMap::new();
+            let mut prev_map_field: Option<String> = None;
+            for _ in 0..map_count {
+                let field_name = reader.read_str()?;
+                if prev_map_field
+                    .as_deref()
+                    .is_some_and(|p| p >= field_name.as_str())
+                {
+                    return Err(CoreError::InvalidEncoding(
+                        "DocOp::Patch map field names must be strictly sorted and deduplicated"
+                            .to_string(),
+                    ));
+                }
+                prev_map_field = Some(field_name.clone());
+                if fields.contains_key(&field_name) {
+                    return Err(CoreError::InvalidEncoding(format!(
+                        "DocOp::Patch field '{field_name}' appears in both fields and maps"
+                    )));
+                }
+                let delta = decode_map_delta(reader)?;
+                maps.insert(field_name, delta);
+            }
+            Ok(DocOp::Patch { fields, maps })
+        }
+        tag => Err(CoreError::InvalidEncoding(format!(
+            "unknown DocOp tag {tag}"
+        ))),
+    }
+}
+
+/// Encodes a [`DocsMerkleProof`] into canonical binary bytes.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if `leaf_indices` or `sibling_hashes` exceeds `u32::MAX`
+/// or `leaf_indices` is not strictly ascending.
+pub fn encode_merkle_proof(buf: &mut Vec<u8>, proof: &DocsMerkleProof) -> Result<(), CoreError> {
+    if !proof.leaf_indices.windows(2).all(|w| w[0] < w[1]) {
+        return Err(CoreError::InvalidEncoding(
+            "Merkle proof leaf_indices must be strictly ascending and deduplicated".to_string(),
+        ));
+    }
+    put_len(buf, proof.leaf_indices.len())?;
+    for &idx in &proof.leaf_indices {
+        put_u32(buf, idx);
+    }
+    put_len(buf, proof.sibling_hashes.len())?;
+    for hash in &proof.sibling_hashes {
+        buf.extend_from_slice(hash);
+    }
+    Ok(())
+}
+
+/// Decodes a [`DocsMerkleProof`] from a [`BinaryReader`] with bounded length checks.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if counts overflow remaining bytes or indices are
+/// unsorted/duplicated.
+pub fn decode_merkle_proof(reader: &mut BinaryReader<'_>) -> Result<DocsMerkleProof, CoreError> {
+    let idx_count = reader.read_u32()? as usize;
+    if idx_count
+        .checked_mul(4)
+        .is_none_or(|needed| needed > reader.remaining())
+    {
+        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+    }
+    let mut leaf_indices = Vec::with_capacity(idx_count);
+    let mut prev: Option<u32> = None;
+    for _ in 0..idx_count {
+        let idx = reader.read_u32()?;
+        if prev.is_some_and(|p| p >= idx) {
+            return Err(CoreError::InvalidEncoding(
+                "Merkle proof leaf_indices must be strictly ascending and deduplicated".to_string(),
+            ));
+        }
+        prev = Some(idx);
+        leaf_indices.push(idx);
+    }
+    let sib_count = reader.read_u32()? as usize;
+    if sib_count
+        .checked_mul(32)
+        .is_none_or(|needed| needed > reader.remaining())
+    {
+        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+    }
+    let mut sibling_hashes = Vec::with_capacity(sib_count);
+    for _ in 0..sib_count {
+        sibling_hashes.push(reader.read_array::<32>()?);
+    }
+    Ok(DocsMerkleProof {
+        leaf_indices,
+        sibling_hashes,
+    })
+}
+
+/// Encodes a single [`DocOpMeta`] (including optional `MapKeyOpMeta` digests) into canonical
+/// binary bytes.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if metadata invariants fail or lengths exceed `u32::MAX`.
+pub fn encode_doc_op_meta(buf: &mut Vec<u8>, meta: &DocOpMeta) -> Result<(), CoreError> {
+    meta.validate()?;
+    let fields = meta.op_kind.fields();
+    put_str(buf, &meta.collection)?;
+    put_str(buf, &meta.doc_id)?;
+    match &meta.scope {
+        None => buf.push(0),
+        Some(scope) => {
+            buf.push(1);
+            put_str(buf, scope)?;
+        }
+    }
+    buf.push(meta.op_kind.tag());
+    if !matches!(meta.op_kind, DocOpKindMeta::DeleteDoc) {
+        put_len(buf, fields.len())?;
+        for field in fields {
+            put_str(buf, field.name())?;
+            buf.push(field.kind_tag());
+            if let FieldOpMeta::MapDelta {
+                ensure_map, ops, ..
+            } = field
+            {
+                buf.push(u8::from(*ensure_map));
+                put_len(buf, ops.len())?;
+                for op in ops {
+                    buf.extend_from_slice(&op.key_hash);
+                    put_len(buf, op.parent_hashes.len())?;
+                    for parent in &op.parent_hashes {
+                        buf.extend_from_slice(parent);
+                    }
+                    buf.push(op.kind.tag());
+                }
+            }
+        }
+    }
+    buf.extend_from_slice(&meta.payload_commitment);
+    Ok(())
+}
+
+/// Decodes a single [`DocOpMeta`] from a [`BinaryReader`] with bounded length checks.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if malformed, unsorted, or truncated.
+pub fn decode_doc_op_meta(reader: &mut BinaryReader<'_>) -> Result<DocOpMeta, CoreError> {
+    let collection = reader.read_str()?;
+    let doc_id = reader.read_str()?;
+    let scope = match reader.read_u8()? {
+        0 => None,
+        1 => {
+            let s = reader.read_str()?;
+            if s.is_empty() {
+                return Err(CoreError::InvalidEncoding(
+                    "DocOpMeta scope cannot be empty".to_string(),
+                ));
+            }
+            Some(s)
+        }
+        other => {
+            return Err(CoreError::InvalidEncoding(format!(
+                "invalid optional scope flag {other}"
+            )));
+        }
+    };
+    let op_tag = reader.read_u8()?;
+    let op_kind = match op_tag {
+        DOC_OP_TAG_DELETE_DOC => DocOpKindMeta::DeleteDoc,
+        DOC_OP_TAG_UPSERT | DOC_OP_TAG_PATCH => {
+            let field_count = reader.read_u32()? as usize;
+            if field_count
+                .checked_mul(5)
+                .is_none_or(|needed| needed > reader.remaining())
+            {
+                return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+            }
+            let mut fields = Vec::with_capacity(field_count);
+            let mut prev_name: Option<String> = None;
+            for _ in 0..field_count {
+                let name = reader.read_str()?;
+                if prev_name.as_deref().is_some_and(|p| p >= name.as_str()) {
+                    return Err(CoreError::InvalidEncoding(
+                        "DocOpMeta field names must be strictly sorted and deduplicated"
+                            .to_string(),
+                    ));
+                }
+                prev_name = Some(name.clone());
+                let kind_tag = reader.read_u8()?;
+                let field = match kind_tag {
+                    0 => FieldOpMeta::Scalar { name },
+                    1 => FieldOpMeta::MapFull { name },
+                    2 => {
+                        if op_tag != DOC_OP_TAG_PATCH {
+                            return Err(CoreError::InvalidEncoding(
+                                "MapDelta is only valid inside DocOpKindMeta::Patch".to_string(),
+                            ));
+                        }
+                        let ensure_map = match reader.read_u8()? {
+                            0 => false,
+                            1 => true,
+                            other => {
+                                return Err(CoreError::InvalidEncoding(format!(
+                                    "invalid ensure_map flag {other}"
+                                )));
+                            }
+                        };
+                        let op_count = reader.read_u32()? as usize;
+                        if op_count
+                            .checked_mul(21)
+                            .is_none_or(|needed| needed > reader.remaining())
+                        {
+                            return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+                        }
+                        let mut ops = Vec::with_capacity(op_count);
+                        let mut prev_hash: Option<[u8; 16]> = None;
+                        for _ in 0..op_count {
+                            let key_hash = reader.read_array::<16>()?;
+                            if prev_hash.is_some_and(|p| p >= key_hash) {
+                                return Err(CoreError::InvalidEncoding(
+                                    "MapDelta MapKeyOpMeta entries must be strictly sorted by key_hash"
+                                        .to_string(),
+                                ));
+                            }
+                            prev_hash = Some(key_hash);
+                            let parent_count = reader.read_u32()? as usize;
+                            if parent_count
+                                .checked_mul(16)
+                                .is_none_or(|needed| needed > reader.remaining())
+                            {
+                                return Err(CoreError::InvalidEncoding(
+                                    "unexpected EOF".to_string(),
+                                ));
+                            }
+                            let mut parent_hashes = Vec::with_capacity(parent_count);
+                            for _ in 0..parent_count {
+                                parent_hashes.push(reader.read_array::<16>()?);
+                            }
+                            let kind = MapKeyOpKind::from_tag(reader.read_u8()?)?;
+                            ops.push(MapKeyOpMeta {
+                                key_hash,
+                                parent_hashes,
+                                kind,
+                            });
+                        }
+                        FieldOpMeta::MapDelta {
+                            name,
+                            ensure_map,
+                            ops,
+                        }
+                    }
+                    other => {
+                        return Err(CoreError::InvalidEncoding(format!(
+                            "unknown FieldOpMeta kind tag {other}"
+                        )));
+                    }
+                };
+                fields.push(field);
+            }
+            if op_tag == DOC_OP_TAG_UPSERT {
+                DocOpKindMeta::Upsert(fields)
+            } else {
+                DocOpKindMeta::Patch(fields)
+            }
+        }
+        other => {
+            return Err(CoreError::InvalidEncoding(format!(
+                "unknown DocOpMeta tag {other}"
+            )));
+        }
+    };
+    let payload_commitment = reader.read_array::<32>()?;
+    if matches!(op_kind, DocOpKindMeta::DeleteDoc) && payload_commitment != [0u8; 32] {
+        return Err(CoreError::InvalidEncoding(
+            "DeleteDoc must carry an all-zero payload_commitment".to_string(),
+        ));
+    }
+    Ok(DocOpMeta {
+        collection,
+        doc_id,
+        scope,
+        op_kind,
+        payload_commitment,
+    })
+}
+
+/// Encodes an [`EventBlockMeta`] (full or sliced) into versioned canonical binary bytes.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if ordering or length invariants fail.
+pub fn encode_event_block_meta(meta: &EventBlockMeta) -> Result<Vec<u8>, CoreError> {
+    if !meta.parents.windows(2).all(|w| w[0] < w[1]) {
+        return Err(CoreError::InvalidEncoding(
+            "EventBlock parents must be strictly sorted and deduplicated".to_string(),
+        ));
+    }
+    if !meta.docs.windows(2).all(|w| {
+        (w[0].collection.as_str(), w[0].doc_id.as_str())
+            < (w[1].collection.as_str(), w[1].doc_id.as_str())
+    }) {
+        return Err(CoreError::InvalidEncoding(
+            "EventBlockMeta docs must be strictly sorted by (collection, doc_id)".to_string(),
+        ));
+    }
+    let mut buf = Vec::with_capacity(128);
+    buf.push(EVENT_BLOCK_META_WIRE_VERSION);
+    buf.extend_from_slice(&meta.cid.0);
+    buf.extend_from_slice(&meta.hlc_ts.to_bytes());
+    buf.extend_from_slice(&meta.node_id.0);
+    put_len(&mut buf, meta.parents.len())?;
+    for parent in &meta.parents {
+        buf.extend_from_slice(&parent.0);
+    }
+    put_u32(&mut buf, meta.doc_count);
+    put_len(&mut buf, meta.docs.len())?;
+    for doc in &meta.docs {
+        encode_doc_op_meta(&mut buf, doc)?;
+    }
+    Ok(buf)
+}
+
+/// Decodes an [`EventBlockMeta`] from versioned canonical binary bytes with bounded length checks.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if version, ordering, framing, or trailing bytes fail.
+pub fn decode_event_block_meta(bytes: &[u8]) -> Result<EventBlockMeta, CoreError> {
+    let mut reader = BinaryReader::new(bytes);
+    let version = reader.read_u8()?;
+    if version != EVENT_BLOCK_META_WIRE_VERSION {
+        return Err(CoreError::InvalidEncoding(format!(
+            "unsupported EventBlockMeta wire version {version}"
+        )));
+    }
+    let cid = Cid(reader.read_array::<32>()?);
+    let hlc_ts = Hlc::from_bytes(reader.read_array::<10>()?);
+    let node_id = NodeId(reader.read_array::<32>()?);
+    let parent_count = reader.read_u32()? as usize;
+    let parents = read_cid_vec(&mut reader, parent_count, true)?;
+    let doc_count = reader.read_u32()?;
+    let entry_count = reader.read_u32()? as usize;
+    if entry_count
+        .checked_mul(42)
+        .is_none_or(|needed| needed > reader.remaining())
+    {
+        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+    }
+    let mut docs = Vec::with_capacity(entry_count);
+    let mut prev_key: Option<(String, String)> = None;
+    for _ in 0..entry_count {
+        let doc = decode_doc_op_meta(&mut reader)?;
+        let key = (doc.collection.clone(), doc.doc_id.clone());
+        if prev_key.as_ref().is_some_and(|p| p >= &key) {
+            return Err(CoreError::InvalidEncoding(
+                "EventBlockMeta docs must be strictly sorted by (collection, doc_id)".to_string(),
+            ));
+        }
+        prev_key = Some(key);
+        docs.push(doc);
+    }
+    if !reader.is_empty() {
+        return Err(CoreError::InvalidEncoding(
+            "trailing bytes in EventBlockMeta payload".to_string(),
+        ));
+    }
+    Ok(EventBlockMeta {
+        cid,
+        hlc_ts,
+        node_id,
+        parents,
+        doc_count,
+        docs,
+    })
+}
+
+/// Encodes an [`EventBlock`]'s `doc_count`, per-document `(id, opt_scope, op_tag, salt,
+/// doc_op_bytes)`, and optional [`DocsMerkleProof`] into canonical v1 `_loam_history_log.ops_blob`.
+pub(crate) fn encode_block_ops_blob(
+    doc_count: u32,
+    mutations: &BTreeMap<Id, DocOp>,
+    scopes: &BTreeMap<Id, String>,
+    payload_salts: &BTreeMap<Id, [u8; 16]>,
+    merkle_proof: Option<&DocsMerkleProof>,
+) -> Result<Vec<u8>, CoreError> {
+    let mut buf = Vec::new();
+    put_u32(&mut buf, doc_count);
+    put_len(&mut buf, mutations.len())?;
+    for (id, op) in mutations {
+        put_str(&mut buf, id.collection())?;
+        put_str(&mut buf, id.as_str())?;
+        match scopes.get(id) {
+            None => buf.push(0),
+            Some(scope) => {
+                if scope.is_empty() {
+                    return Err(CoreError::InvalidEncoding(
+                        "EventBlock scope cannot be empty".to_string(),
+                    ));
+                }
+                buf.push(1);
+                put_str(&mut buf, scope)?;
+            }
+        }
+        if matches!(op, DocOp::DeleteDoc) {
+            buf.push(DOC_OP_TAG_DELETE_DOC);
+        } else {
+            let salt = payload_salts.get(id).ok_or_else(|| {
+                CoreError::InvalidEncoding(format!(
+                    "missing payload_salt for '{}:{}'",
+                    id.collection(),
+                    id.as_str()
+                ))
+            })?;
+            let mut op_bytes = Vec::new();
+            encode_doc_op(&mut op_bytes, op)?;
+            buf.push(match op {
+                DocOp::Upsert(_) => DOC_OP_TAG_UPSERT,
+                DocOp::Patch { .. } => DOC_OP_TAG_PATCH,
+                DocOp::DeleteDoc => unreachable!(),
+            });
+            buf.extend_from_slice(salt);
+            put_bytes(&mut buf, &op_bytes)?;
+        }
+    }
+    match merkle_proof {
+        None => buf.push(0),
+        Some(proof) => {
+            buf.push(1);
+            encode_merkle_proof(&mut buf, proof)?;
+        }
+    }
+    Ok(buf)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn decode_block_ops_blob(
+    bytes: &[u8],
+) -> Result<
+    (
+        u32,
+        BTreeMap<Id, DocOp>,
+        BTreeMap<Id, String>,
+        BTreeMap<Id, [u8; 16]>,
+        Option<DocsMerkleProof>,
+    ),
+    CoreError,
+> {
+    let mut reader = BinaryReader::new(bytes);
+    let doc_count = reader.read_u32()?;
+    let entry_count = reader.read_u32()? as usize;
+    if entry_count
+        .checked_mul(10)
+        .is_none_or(|needed| needed > reader.remaining())
+    {
+        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+    }
+    let mut mutations = BTreeMap::new();
+    let mut scopes = BTreeMap::new();
+    let mut payload_salts = BTreeMap::new();
+    let mut prev_id: Option<Id> = None;
+    for _ in 0..entry_count {
+        let collection = reader.read_str()?;
+        let doc_id = reader.read_str()?;
+        let key = Id::raw(collection, doc_id);
+        if prev_id.as_ref().is_some_and(|p| p >= &key) {
+            return Err(CoreError::InvalidEncoding(
+                "EventBlock mutation keys must be strictly sorted and deduplicated".to_string(),
+            ));
+        }
+        prev_id = Some(key.clone());
+        match reader.read_u8()? {
+            0 => {}
+            1 => {
+                let s = reader.read_str()?;
+                if s.is_empty() {
+                    return Err(CoreError::InvalidEncoding(
+                        "EventBlock scope cannot be empty".to_string(),
+                    ));
+                }
+                scopes.insert(key.clone(), s);
+            }
+            other => {
+                return Err(CoreError::InvalidEncoding(format!(
+                    "invalid optional scope flag {other}"
+                )));
+            }
+        }
+        let op_tag = reader.read_u8()?;
+        if op_tag == DOC_OP_TAG_DELETE_DOC {
+            mutations.insert(key, DocOp::DeleteDoc);
+        } else {
+            let salt = reader.read_array::<16>()?;
+            let op_bytes = reader.read_vec()?;
+            let op = decode_doc_op(&op_bytes)?;
+            let actual_tag = match &op {
+                DocOp::DeleteDoc => DOC_OP_TAG_DELETE_DOC,
+                DocOp::Upsert(_) => DOC_OP_TAG_UPSERT,
+                DocOp::Patch { .. } => DOC_OP_TAG_PATCH,
+            };
+            if actual_tag != op_tag {
+                return Err(CoreError::InvalidEncoding(
+                    "EventBlock entry op_tag disagrees with DocOp payload".to_string(),
+                ));
+            }
+            payload_salts.insert(key.clone(), salt);
+            mutations.insert(key, op);
+        }
+    }
+    let merkle_proof = match reader.read_u8()? {
+        0 => None,
+        1 => Some(decode_merkle_proof(&mut reader)?),
+        other => {
+            return Err(CoreError::InvalidEncoding(format!(
+                "invalid merkle_proof flag {other}"
+            )));
+        }
+    };
+    if !reader.is_empty() {
+        return Err(CoreError::InvalidEncoding(
+            "trailing bytes in ops_blob".to_string(),
+        ));
+    }
+    Ok((doc_count, mutations, scopes, payload_salts, merkle_proof))
+}
+
 /// Encodes a canonical **Document** mutation map into deterministic binary bytes.
 ///
 /// # Errors
@@ -930,27 +1506,7 @@ pub fn encode_mutations(mutations: &BTreeMap<Id, DocOp>) -> Result<Vec<u8>, Core
     for (key, op) in mutations {
         put_str(&mut buf, key.collection())?;
         put_str(&mut buf, key.as_str())?;
-        match op {
-            DocOp::DeleteDoc => buf.push(DOC_OP_TAG_DELETE_DOC),
-            DocOp::Upsert(fields) => {
-                buf.push(DOC_OP_TAG_UPSERT);
-                encode_fields(&mut buf, fields)?;
-            }
-            DocOp::Patch { fields, maps } => {
-                buf.push(DOC_OP_TAG_PATCH);
-                encode_fields(&mut buf, fields)?;
-                put_len(&mut buf, maps.len())?;
-                for (field_name, delta) in maps {
-                    if fields.contains_key(field_name) {
-                        return Err(CoreError::InvalidEncoding(format!(
-                            "DocOp::Patch field '{field_name}' cannot appear in both fields and maps"
-                        )));
-                    }
-                    put_str(&mut buf, field_name)?;
-                    encode_map_delta(&mut buf, delta)?;
-                }
-            }
-        }
+        encode_doc_op(&mut buf, op)?;
     }
     Ok(buf)
 }
@@ -963,6 +1519,12 @@ pub fn encode_mutations(mutations: &BTreeMap<Id, DocOp>) -> Result<Vec<u8>, Core
 pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> {
     let mut reader = BinaryReader::new(bytes);
     let count = reader.read_u32()? as usize;
+    if count
+        .checked_mul(9)
+        .is_none_or(|needed| needed > reader.remaining())
+    {
+        return Err(CoreError::InvalidEncoding("unexpected EOF".to_string()));
+    }
     let mut map = BTreeMap::new();
     let mut prev_id: Option<Id> = None;
     for _ in 0..count {
@@ -975,42 +1537,7 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> 
             ));
         }
         prev_id = Some(key.clone());
-        let op = match reader.read_u8()? {
-            DOC_OP_TAG_DELETE_DOC => DocOp::DeleteDoc,
-            DOC_OP_TAG_UPSERT => DocOp::Upsert(decode_fields(&mut reader)?),
-            DOC_OP_TAG_PATCH => {
-                let fields = decode_fields(&mut reader)?;
-                let map_count = reader.read_u32()? as usize;
-                let mut maps = BTreeMap::new();
-                let mut prev_map_field: Option<String> = None;
-                for _ in 0..map_count {
-                    let field_name = reader.read_str()?;
-                    if prev_map_field
-                        .as_deref()
-                        .is_some_and(|p| p >= field_name.as_str())
-                    {
-                        return Err(CoreError::InvalidEncoding(
-                            "DocOp::Patch map field names must be strictly sorted and deduplicated"
-                                .to_string(),
-                        ));
-                    }
-                    prev_map_field = Some(field_name.clone());
-                    if fields.contains_key(&field_name) {
-                        return Err(CoreError::InvalidEncoding(format!(
-                            "DocOp::Patch field '{field_name}' appears in both fields and maps"
-                        )));
-                    }
-                    let delta = decode_map_delta(&mut reader)?;
-                    maps.insert(field_name, delta);
-                }
-                DocOp::Patch { fields, maps }
-            }
-            tag => {
-                return Err(CoreError::InvalidEncoding(format!(
-                    "unknown DocOp tag {tag}"
-                )));
-            }
-        };
+        let op = decode_doc_op_from_reader(&mut reader)?;
         map.insert(key, op);
     }
     if !reader.is_empty() {
@@ -1024,8 +1551,10 @@ pub fn decode_mutations(bytes: &[u8]) -> Result<BTreeMap<Id, DocOp>, CoreError> 
 #[cfg(test)]
 mod tests {
     use super::{
-        EVENT_BLOCK_BATCH_WIRE_VERSION, FRONTIER_WIRE_VERSION, decode_event_blocks,
-        decode_frontier, decode_parents,
+        BinaryReader, DOC_OP_TAG_PATCH, EVENT_BLOCK_BATCH_WIRE_VERSION,
+        EVENT_BLOCK_META_WIRE_VERSION, EVENT_BLOCK_WIRE_VERSION, FRONTIER_WIRE_VERSION,
+        decode_doc_op_meta, decode_event_block, decode_event_block_meta, decode_event_blocks,
+        decode_frontier, decode_merkle_proof, decode_parents, put_str,
     };
     use crate::CoreError;
 
@@ -1052,5 +1581,87 @@ mod tests {
         let err = decode_event_blocks(&bytes)
             .expect_err("truncated u32::MAX batch count must fail without allocating");
         assert!(matches!(err, CoreError::InvalidEncoding(_)));
+    }
+
+    #[test]
+    fn decode_merkle_proof_rejects_oversized_length_prefix_without_oom() {
+        let err = decode_merkle_proof(&mut BinaryReader::new(&u32::MAX.to_be_bytes()))
+            .expect_err("truncated u32::MAX leaf index count must fail without allocating");
+        assert!(matches!(err, CoreError::InvalidEncoding(_)));
+
+        let mut sib_oom = Vec::new();
+        sib_oom.extend_from_slice(&0u32.to_be_bytes());
+        sib_oom.extend_from_slice(&u32::MAX.to_be_bytes());
+        let err = decode_merkle_proof(&mut BinaryReader::new(&sib_oom))
+            .expect_err("truncated u32::MAX sibling count must fail without allocating");
+        assert!(matches!(err, CoreError::InvalidEncoding(_)));
+    }
+
+    #[test]
+    fn decode_event_block_meta_and_single_reject_oversized_length_prefixes_without_oom() {
+        let mut meta = vec![EVENT_BLOCK_META_WIRE_VERSION];
+        meta.extend_from_slice(&[0u8; 32]); // cid
+        meta.extend_from_slice(&[0u8; 10]); // hlc_ts
+        meta.extend_from_slice(&[0u8; 32]); // node_id
+        meta.extend_from_slice(&0u32.to_be_bytes()); // parents
+        meta.extend_from_slice(&1u32.to_be_bytes()); // doc_count
+        meta.extend_from_slice(&u32::MAX.to_be_bytes()); // entry_count
+        assert!(matches!(
+            decode_event_block_meta(&meta),
+            Err(CoreError::InvalidEncoding(_))
+        ));
+
+        let mut single = vec![EVENT_BLOCK_WIRE_VERSION];
+        single.extend_from_slice(&[0u8; 32]); // cid
+        single.extend_from_slice(&[0u8; 10]); // hlc_ts
+        single.extend_from_slice(&[0u8; 32]); // node_id
+        single.extend_from_slice(&u32::MAX.to_be_bytes()); // parent_count
+        assert!(matches!(
+            decode_event_block(&single),
+            Err(CoreError::InvalidEncoding(_))
+        ));
+    }
+
+    #[test]
+    fn decode_doc_op_meta_rejects_oversized_inner_counts_without_oom() {
+        let mut prefix = Vec::new();
+        put_str(&mut prefix, "tasks").unwrap();
+        put_str(&mut prefix, "t1").unwrap();
+        prefix.push(0); // scope = None
+        prefix.push(DOC_OP_TAG_PATCH);
+
+        // field_count = u32::MAX
+        let mut bad_fields = prefix.clone();
+        bad_fields.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            decode_doc_op_meta(&mut BinaryReader::new(&bad_fields)),
+            Err(CoreError::InvalidEncoding(_))
+        ));
+
+        // op_count = u32::MAX inside MapDelta
+        let mut bad_ops = prefix.clone();
+        bad_ops.extend_from_slice(&1u32.to_be_bytes()); // field_count
+        put_str(&mut bad_ops, "meta").unwrap();
+        bad_ops.push(2); // FieldOpMeta::MapDelta
+        bad_ops.push(0); // ensure_map = false
+        bad_ops.extend_from_slice(&u32::MAX.to_be_bytes()); // op_count
+        assert!(matches!(
+            decode_doc_op_meta(&mut BinaryReader::new(&bad_ops)),
+            Err(CoreError::InvalidEncoding(_))
+        ));
+
+        // parent_count = u32::MAX inside MapKeyOpMeta
+        let mut bad_parents = prefix;
+        bad_parents.extend_from_slice(&1u32.to_be_bytes()); // field_count
+        put_str(&mut bad_parents, "meta").unwrap();
+        bad_parents.push(2); // FieldOpMeta::MapDelta
+        bad_parents.push(0); // ensure_map = false
+        bad_parents.extend_from_slice(&1u32.to_be_bytes()); // op_count
+        bad_parents.extend_from_slice(&[0x11; 16]); // key_hash
+        bad_parents.extend_from_slice(&u32::MAX.to_be_bytes()); // parent_count
+        assert!(matches!(
+            decode_doc_op_meta(&mut BinaryReader::new(&bad_parents)),
+            Err(CoreError::InvalidEncoding(_))
+        ));
     }
 }

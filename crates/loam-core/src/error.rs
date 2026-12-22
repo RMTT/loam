@@ -16,6 +16,10 @@ pub enum CoreError {
     /// Hybrid Logical Clock value overflowed or violated bit-layout invariants.
     #[error("invalid HLC timestamp: {0}")]
     InvalidHlc(String),
+
+    /// Application-supplied payload cipher failed encryption, decryption, or hashing.
+    #[error("payload cipher error: {0}")]
+    Crypto(String),
 }
 
 impl From<Infallible> for CoreError {

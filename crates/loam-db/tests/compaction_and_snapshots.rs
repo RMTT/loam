@@ -27,15 +27,30 @@ fn compact_to_horizon_purges_stable_history_flattens_tombstones_and_reclaims_mst
     .expect("open");
     db.register_collection(&docs_schema()).expect("register");
 
-    // Seed 32 pre-horizon docs (so MST spans multiple nodes), including one tombstoned doc and
-    // one live doc with a pre-horizon LoamMap key deletion (`k_dead` deleted at 1_500).
-    for i in 0..30u64 {
-        clock.set_ms(1_000 + i * 10);
+    // Seed at least 30 pre-horizon docs and continue until the MST spans multiple nodes
+    // (random payload salts randomize base-16 MST split levels), staying below timestamp 1_400.
+    let mut pre_count = 0usize;
+    loop {
+        assert!(
+            pre_count < 350,
+            "MST failed to split past 1 node after {pre_count} inserts"
+        );
+        clock.set_ms(1_000 + pre_count as u64);
         db.put(
-            &Id::raw("docs", format!("doc-{i:02}")),
-            &Fields::new().set("title", format!("T{i}")),
+            &Id::raw("docs", format!("doc-{pre_count:02}")),
+            &Fields::new().set("title", format!("T{pre_count}")),
         )
         .expect("put pre");
+        pre_count += 1;
+        if pre_count >= 30 {
+            let nodes: i64 = db
+                .sql_query_one("SELECT COUNT(*) FROM _mst_nodes", [], |r| r.get(0))
+                .unwrap()
+                .unwrap();
+            if nodes > 1 {
+                break;
+            }
+        }
     }
 
     clock.set_ms(1_400);
@@ -118,7 +133,7 @@ fn compact_to_horizon_purges_stable_history_flattens_tombstones_and_reclaims_mst
 
     let report = db.authority().compact_to_horizon().expect("compact");
     assert_eq!(report.horizon_hlc, Hlc::new(1_600, 0));
-    assert_eq!(report.blocks_removed, 34);
+    assert_eq!(report.blocks_removed, pre_count + 4);
     assert_eq!(report.dormant_rows_removed, 1);
     assert_eq!(report.boundary_anchors_retained, 1);
 
