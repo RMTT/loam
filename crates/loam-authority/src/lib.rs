@@ -18,6 +18,11 @@ use loam_core::{
 };
 use sha2::{Digest, Sha256};
 
+/// Metadata-only causal DAG router, slice indexes, and memoized `projected_parents` engine.
+pub mod causal_router;
+
+pub use causal_router::{CausalRouter, HorizonPruneSummary};
+
 /// Default maximum total decoded payload bytes accepted per `push_blocks` call (16 MiB).
 pub const DEFAULT_MAX_RELAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
