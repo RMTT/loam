@@ -231,3 +231,57 @@ fn typed_subset_update_preserves_evolved_columns_and_raw_identifier_fields() {
     assert_eq!(fetched.id, eid);
     assert_eq!(fetched.r#type, "click");
 }
+
+#[collection("scoped_projects")]
+#[derive(Debug, Clone, PartialEq)]
+struct ScopedProject {
+    name: String,
+}
+
+#[collection("scoped_tasks", scope = "project_id")]
+#[derive(Debug, Clone, PartialEq)]
+struct ScopedTask {
+    project_id: loam::Id<ScopedProject>,
+    title: String,
+}
+
+#[collection("scoped_notes", scope = "tenant")]
+#[derive(Debug, Clone, PartialEq)]
+struct ScopedNote {
+    tenant: String,
+    body: String,
+}
+
+#[test]
+fn collection_macro_scope_generates_schema_and_auto_index() {
+    use loam::Document;
+
+    assert_eq!(
+        ScopedTask::schema().scope_field.as_deref(),
+        Some("project_id")
+    );
+    assert_eq!(ScopedNote::schema().scope_field.as_deref(), Some("tenant"));
+
+    let mut db = LoamDb::open_in_memory(NodeId([0x7A; 32])).expect("open");
+    db.register::<ScopedProject>().expect("register project");
+    db.register::<ScopedTask>().expect("register task");
+    db.register::<ScopedNote>().expect("register note");
+
+    let task_idxs: Vec<String> = db
+        .sql_query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'scoped_tasks' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("task idxs");
+    assert_eq!(task_idxs, vec!["idx_scoped_tasks_scope_project_id"]);
+
+    let note_idxs: Vec<String> = db
+        .sql_query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'scoped_notes' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("note idxs");
+    assert_eq!(note_idxs, vec!["idx_scoped_notes_scope_tenant"]);
+}

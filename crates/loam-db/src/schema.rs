@@ -130,6 +130,9 @@ pub struct CollectionSchema {
     pub indexes: Vec<IndexDef>,
     /// Whether mutations in this **Collection** emit CRDT [`loam_core::EventBlock`]s (`true` by default).
     pub replicated: bool,
+    /// Optional immutable plaintext routing **Scope** field for **Authority** partial sync.
+    #[serde(default)]
+    pub scope_field: Option<String>,
 }
 
 impl CollectionSchema {
@@ -141,6 +144,7 @@ impl CollectionSchema {
             fields: Vec::new(),
             indexes: Vec::new(),
             replicated: true,
+            scope_field: None,
         }
     }
 
@@ -149,6 +153,44 @@ impl CollectionSchema {
     pub const fn with_replicated(mut self, replicated: bool) -> Self {
         self.replicated = replicated;
         self
+    }
+
+    /// Declares an immutable plaintext routing **Scope** field for **Authority** partial sync.
+    ///
+    /// Validated in [`Self::validate`]: the **Collection** must be replicated, and `field_name`
+    /// must reference a non-nullable `FieldType::Text` domain field (not `_id` or `_loam_*`).
+    #[must_use]
+    pub fn scope_field(mut self, field_name: impl Into<String>) -> Self {
+        self.scope_field = Some(field_name.into());
+        self
+    }
+
+    /// Returns the automatically generated non-unique scope index definition
+    /// `idx_<collection>_scope_<field>`, or `None` if no `scope_field` is configured or an
+    /// existing index already covers it as its leading column.
+    #[must_use]
+    pub fn auto_scope_index(&self) -> Option<IndexDef> {
+        let scope = self.scope_field.as_deref()?;
+        if self
+            .indexes
+            .iter()
+            .any(|idx| idx.fields.first().is_some_and(|f| f == scope))
+        {
+            return None;
+        }
+        Some(IndexDef::new(
+            format!("idx_{}_scope_{scope}", self.name),
+            vec![scope],
+        ))
+    }
+
+    /// Returns all declared secondary indexes plus [`Self::auto_scope_index`] when present.
+    pub(crate) fn effective_indexes(&self) -> Vec<IndexDef> {
+        let mut all = self.indexes.clone();
+        if let Some(auto_idx) = self.auto_scope_index() {
+            all.push(auto_idx);
+        }
+        all
     }
 
     /// Appends a **Document** field to the schema.
@@ -176,8 +218,9 @@ impl CollectionSchema {
     /// # Errors
     ///
     /// Returns [`LoamError::InvalidSchema`] if identifiers are invalid, reserved names (`_id`,
-    /// `_loam_*`) are used, duplicate fields or indexes exist, or an index references an unknown
-    /// field.
+    /// `_loam_*`) are used, duplicate fields or indexes exist, an index references an unknown
+    /// field, or `scope_field` violates scope rules (must be replicated, non-empty, non-reserved,
+    /// reference a non-nullable `FieldType::Text` field, and not collide with a declared index name).
     pub fn validate(&self) -> Result<(), LoamError> {
         validate_collection_name(&self.name)?;
         if self.fields.is_empty() {
@@ -242,6 +285,50 @@ impl CollectionSchema {
             }
         }
 
+        if let Some(scope) = &self.scope_field {
+            if !self.replicated {
+                return Err(LoamError::InvalidSchema(format!(
+                    "scope_field '{scope}' on Collection '{}' requires replicated = true",
+                    self.name
+                )));
+            }
+            if scope.is_empty()
+                || scope.eq_ignore_ascii_case(DOC_ID_COLUMN)
+                || scope.to_ascii_lowercase().starts_with("_loam_")
+            {
+                return Err(LoamError::InvalidSchema(format!(
+                    "scope_field '{scope}' on Collection '{}' cannot be empty or reserved",
+                    self.name
+                )));
+            }
+            let Some(field) = self.find_field(scope) else {
+                return Err(LoamError::InvalidSchema(format!(
+                    "scope_field '{scope}' on Collection '{}' references an unknown field",
+                    self.name
+                )));
+            };
+            if field.field_type != FieldType::Text {
+                return Err(LoamError::InvalidSchema(format!(
+                    "scope_field '{scope}' on Collection '{}' must have FieldType::Text, got {:?}",
+                    self.name, field.field_type
+                )));
+            }
+            if field.nullable {
+                return Err(LoamError::InvalidSchema(format!(
+                    "scope_field '{scope}' on Collection '{}' must be non-nullable",
+                    self.name
+                )));
+            }
+            if let Some(auto_idx) = self.auto_scope_index()
+                && seen_indexes.contains(&auto_idx.name.to_ascii_lowercase())
+            {
+                return Err(LoamError::InvalidSchema(format!(
+                    "auto-generated scope index '{}' on Collection '{}' collides with a declared index",
+                    auto_idx.name, self.name
+                )));
+            }
+        }
+
         Ok(())
     }
 
@@ -290,6 +377,9 @@ impl CollectionSchema {
         for idx in &self.indexes {
             stmts.push(idx.create_ddl(&self.name, if_not_exists));
         }
+        if let Some(auto_idx) = self.auto_scope_index() {
+            stmts.push(auto_idx.create_ddl(&self.name, if_not_exists));
+        }
 
         if self.replicated {
             stmts.push(format!(
@@ -332,6 +422,12 @@ impl CollectionSchema {
             return Err(LoamError::InvalidSchema(format!(
                 "breaking schema change on Collection '{}': cannot change `replicated` from {} to {}",
                 self.name, self.replicated, incoming.replicated
+            )));
+        }
+        if self.scope_field != incoming.scope_field {
+            return Err(LoamError::InvalidSchema(format!(
+                "breaking schema change on Collection '{}': cannot change `scope_field` from {:?} to {:?}",
+                self.name, self.scope_field, incoming.scope_field
             )));
         }
 
@@ -409,6 +505,7 @@ impl CollectionSchema {
         }
 
         let mut merged_indexes = self.indexes.clone();
+        let auto_scope_idx = self.auto_scope_index();
         for next_idx in &incoming.indexes {
             if !self.indexes.iter().any(|i| i.name == next_idx.name) {
                 if let Some(conflict) = self
@@ -419,6 +516,14 @@ impl CollectionSchema {
                     return Err(LoamError::InvalidSchema(format!(
                         "breaking schema change on Collection '{}': new index '{}' collides case-insensitively with existing index '{}'",
                         self.name, next_idx.name, conflict.name
+                    )));
+                }
+                if let Some(auto_idx) = &auto_scope_idx
+                    && auto_idx.name.eq_ignore_ascii_case(&next_idx.name)
+                {
+                    return Err(LoamError::InvalidSchema(format!(
+                        "breaking schema change on Collection '{}': new index '{}' collides case-insensitively with auto-generated scope index '{}'",
+                        self.name, next_idx.name, auto_idx.name
                     )));
                 }
                 ddl.push(next_idx.create_ddl(&self.name, false));
@@ -436,6 +541,7 @@ impl CollectionSchema {
                 fields: merged_fields,
                 indexes: merged_indexes,
                 replicated: self.replicated,
+                scope_field: self.scope_field.clone(),
             },
             ddl,
         }))
@@ -494,6 +600,13 @@ impl CollectionSchema {
             put_len(&mut buf, idx.fields.len())?;
             for field_name in &idx.fields {
                 put_str(&mut buf, field_name)?;
+            }
+        }
+        match &self.scope_field {
+            None => buf.push(0),
+            Some(scope) => {
+                buf.push(1);
+                put_str(&mut buf, scope)?;
             }
         }
         Ok(buf)
@@ -564,6 +677,15 @@ impl CollectionSchema {
                 fields: idx_fields,
             });
         }
+        let scope_field = match reader.read_u8()? {
+            0 => None,
+            1 => Some(reader.read_str()?),
+            other => {
+                return Err(
+                    CoreError::InvalidEncoding(format!("unknown scope_field tag {other}")).into(),
+                );
+            }
+        };
         if !reader.is_empty() {
             return Err(
                 CoreError::InvalidEncoding("trailing bytes in schema_blob".to_string()).into(),
@@ -574,6 +696,7 @@ impl CollectionSchema {
             fields,
             indexes,
             replicated,
+            scope_field,
         };
         schema.validate()?;
         Ok(schema)
@@ -661,5 +784,104 @@ mod tests {
             CollectionSchema::from_bytes(&bad_indexes),
             Err(LoamError::Core(CoreError::InvalidEncoding(_)))
         ));
+    }
+
+    #[test]
+    fn scope_field_round_trips_binary_and_rejects_invalid_configurations() {
+        let unscoped =
+            CollectionSchema::new("items").field(FieldDef::new("title", FieldType::Text, false));
+        assert_eq!(
+            CollectionSchema::from_bytes(&unscoped.to_bytes().expect("encode unscoped"))
+                .expect("decode unscoped"),
+            unscoped
+        );
+
+        let scoped = CollectionSchema::new("tasks")
+            .field(FieldDef::new("project_id", FieldType::Text, false))
+            .field(FieldDef::new("title", FieldType::Text, false))
+            .scope_field("project_id");
+        let encoded = scoped.to_bytes().expect("encode scoped");
+        assert_eq!(
+            CollectionSchema::from_bytes(&encoded).expect("decode scoped"),
+            scoped
+        );
+
+        // Invalid scope_field tag byte rejected.
+        let mut bad_tag = unscoped.to_bytes().expect("encode unscoped");
+        *bad_tag.last_mut().expect("tag byte") = 2;
+        assert!(matches!(
+            CollectionSchema::from_bytes(&bad_tag),
+            Err(LoamError::Core(CoreError::InvalidEncoding(_)))
+        ));
+
+        // Corrupted binary schema carrying an invalid scope_field rejected by validate().
+        let invalid_scope = CollectionSchema::new("tasks")
+            .field(FieldDef::new("project_id", FieldType::Integer, false))
+            .scope_field("project_id")
+            .to_bytes()
+            .expect("encode raw");
+        assert!(matches!(
+            CollectionSchema::from_bytes(&invalid_scope),
+            Err(LoamError::InvalidSchema(_))
+        ));
+
+        // Runtime validate() rejects all forbidden scope_field configurations.
+        let invalid_schemas = [
+            // Non-replicated collection
+            CollectionSchema::new("drafts")
+                .with_replicated(false)
+                .field(FieldDef::new("project_id", FieldType::Text, false))
+                .scope_field("project_id"),
+            // Empty scope field name
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("project_id", FieldType::Text, false))
+                .scope_field(""),
+            // Unknown field
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("title", FieldType::Text, false))
+                .scope_field("missing"),
+            // Nullable Text field
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("project_id", FieldType::Text, true))
+                .scope_field("project_id"),
+            // Non-Text field types
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("s", FieldType::Integer, false))
+                .scope_field("s"),
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("s", FieldType::Bool, false))
+                .scope_field("s"),
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("s", FieldType::Real, false))
+                .scope_field("s"),
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("s", FieldType::Bytes, false))
+                .scope_field("s"),
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("s", FieldType::Map, false))
+                .scope_field("s"),
+            // Reserved _id and _loam_*
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("title", FieldType::Text, false))
+                .scope_field("_id"),
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("title", FieldType::Text, false))
+                .scope_field("_loam_hlc"),
+            // User index name collides with auto-generated scope index name
+            CollectionSchema::new("tasks")
+                .field(FieldDef::new("project_id", FieldType::Text, false))
+                .field(FieldDef::new("title", FieldType::Text, false))
+                .scope_field("project_id")
+                .index(super::IndexDef::new(
+                    "idx_tasks_scope_project_id",
+                    vec!["title"],
+                )),
+        ];
+        for bad in invalid_schemas {
+            assert!(
+                matches!(bad.validate(), Err(LoamError::InvalidSchema(_))),
+                "expected InvalidSchema for {bad:?}"
+            );
+        }
     }
 }

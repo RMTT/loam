@@ -497,6 +497,13 @@ fn latch_hook_error(err: &LoamError) -> LoamError {
         LoamError::CausalViolation(s) => LoamError::CausalViolation(s.clone()),
         LoamError::Authority(s) => LoamError::Authority(s.clone()),
         LoamError::Internal(s) => LoamError::Internal(s.clone()),
+        LoamError::OutsideSyncFilter(s) => LoamError::OutsideSyncFilter(s.clone()),
+        LoamError::ImmutableScope(s) => LoamError::ImmutableScope(s.clone()),
+        LoamError::PartialBootstrapRequired(s) => LoamError::PartialBootstrapRequired(s.clone()),
+        LoamError::UnpushedLocalWrites(s) => LoamError::UnpushedLocalWrites(s.clone()),
+        LoamError::PartialSyncRequiresAuthority(s) => {
+            LoamError::PartialSyncRequiresAuthority(s.clone())
+        }
         LoamError::Sqlite(e) => LoamError::Internal(format!("sqlite preupdate hook error: {e}")),
     }
 }

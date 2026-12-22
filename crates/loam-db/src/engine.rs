@@ -418,15 +418,16 @@ impl LoamDb {
         };
 
         // SQLite index names are database-wide and ASCII case-insensitive; prevent silent
-        // cross-collection collisions before running DDL.
-        for idx in &target_schema.indexes {
+        // cross-collection collisions (including auto-generated scope indexes) before running DDL.
+        let target_indexes = target_schema.effective_indexes();
+        for idx in &target_indexes {
             for (other_col, other_schema) in self.catalog.schemas().iter() {
                 if other_col == &target_schema.name {
                     continue;
                 }
                 if let Some(conflict) = other_schema
-                    .indexes
-                    .iter()
+                    .effective_indexes()
+                    .into_iter()
                     .find(|i| i.name.eq_ignore_ascii_case(&idx.name))
                 {
                     return Err(LoamError::InvalidSchema(format!(

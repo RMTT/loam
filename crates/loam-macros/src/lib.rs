@@ -22,6 +22,9 @@ use syn::{
 /// - `"collection_name"` (or `name = "..."` / `collection = "..."`) — sets the **Collection**
 ///   name; defaults to the lowercase struct name.
 /// - `replicated = false` — marks the **Collection** local-only (`true` by default).
+/// - `scope = "<field>"` — declares an immutable plaintext routing **Scope** field on a replicated
+///   **Collection** (must reference a non-nullable `String` or `Id<T>` field, not `_id` or
+///   `_loam_*`).
 /// - `index("idx_name", "field1", "field2")` — adds a non-unique secondary B-tree index.
 ///
 /// # Field Attributes
@@ -40,6 +43,13 @@ use syn::{
 ///     name: String,
 /// }
 ///
+/// #[collection("tasks", scope = "project_id")]
+/// #[derive(Debug, Clone, PartialEq)]
+/// struct Task {
+///     project_id: loam::Id<Project>,
+///     title: String,
+/// }
+///
 /// #[collection("ui_drafts", replicated = false)]
 /// #[derive(Debug, Clone, PartialEq)]
 /// struct UiDraft {
@@ -47,7 +57,8 @@ use syn::{
 /// }
 /// ```
 ///
-/// Secondary `UNIQUE`, `FOREIGN KEY`, and reserved `_id` fields fail at compile time:
+/// Secondary `UNIQUE`, `FOREIGN KEY`, reserved `_id`/`_loam_*` fields, and invalid `scope`
+/// declarations fail at compile time:
 ///
 /// ```compile_fail
 /// use loam_macros::collection;
@@ -88,6 +99,60 @@ use syn::{
 ///     name: String,
 /// }
 /// ```
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_scope_local", replicated = false, scope = "project_id")]
+/// struct BadScopeLocal {
+///     project_id: String,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_scope_missing", scope = "missing_field")]
+/// struct BadScopeMissing {
+///     title: String,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_scope_option", scope = "project_id")]
+/// struct BadScopeOption {
+///     project_id: Option<String>,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_scope_non_text", scope = "project_id")]
+/// struct BadScopeNonText {
+///     project_id: i64,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_scope_id", scope = "_id")]
+/// struct BadScopeId {
+///     title: String,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use loam_macros::collection;
+///
+/// #[collection("bad_scope_loam", scope = "_loam_hlc")]
+/// struct BadScopeLoam {
+///     title: String,
+/// }
+/// ```
 #[proc_macro_attribute]
 pub fn collection(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as CollectionAttrArgs);
@@ -102,6 +167,7 @@ pub fn collection(attr: TokenStream, item: TokenStream) -> TokenStream {
 struct CollectionAttrArgs {
     name: Option<String>,
     replicated: Option<bool>,
+    scope: Option<(LitStr, String)>,
     indexes: Vec<(String, Vec<String>)>,
 }
 
@@ -151,6 +217,17 @@ impl Parse for CollectionAttrArgs {
                     ));
                 }
                 out.replicated = Some(b.value());
+            } else if key == "scope" {
+                input.parse::<Token![=]>()?;
+                let s: LitStr = input.parse()?;
+                if out.scope.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        s,
+                        "duplicate scope option in #[collection(...)]",
+                    ));
+                }
+                let val = s.value();
+                out.scope = Some((s, val));
             } else if key == "index" {
                 let content;
                 syn::parenthesized!(content in input);
@@ -158,7 +235,7 @@ impl Parse for CollectionAttrArgs {
             } else {
                 return Err(syn::Error::new_spanned(
                     key,
-                    "unsupported argument in #[collection(...)]; expected \"name\", replicated = bool, or index(...)",
+                    "unsupported argument in #[collection(...)]; expected \"name\", replicated = bool, scope = \"field\", or index(...)",
                 ));
             }
         }
@@ -227,6 +304,7 @@ fn impl_document(
         .name
         .unwrap_or_else(|| struct_name.to_string().to_lowercase());
     let replicated = args.replicated.unwrap_or(true);
+    let scope = args.scope;
     let struct_indexes = args.indexes;
 
     for attr in &ast.attrs {
@@ -263,6 +341,7 @@ fn impl_document(
     let mut idx_builders = Vec::new();
     let mut to_field_inserts = Vec::new();
     let mut from_row_fields = Vec::new();
+    let mut parsed_fields: Vec<(String, bool, bool)> = Vec::new();
 
     for (idx, field) in fields_named.named.iter().enumerate() {
         let col_idx = idx + 1;
@@ -313,8 +392,12 @@ fn impl_document(
             });
         }
 
-        let (field_type_expr, nullable, to_val_expr, from_row_expr) =
-            classify_field_type(&rt, &f_ident, col_idx, &field.ty)?;
+        let classified = classify_field_type(&rt, &f_ident, col_idx, &field.ty)?;
+        let field_type_expr = classified.field_type_expr;
+        let nullable = classified.nullable;
+        let to_val_expr = classified.to_val_expr;
+        let from_row_expr = classified.from_row_expr;
+        parsed_fields.push((f_name.to_owned(), classified.is_text, nullable));
 
         field_builders.push(quote! {
             .field(#rt::FieldDef::new(#f_name, #field_type_expr, #nullable))
@@ -334,6 +417,55 @@ fn impl_document(
             .index(#rt::IndexDef::new(#idx_name, vec![#(#fields),*]))
         });
     }
+
+    let scope_builder = if let Some((scope_lit, scope_name)) = scope {
+        if !replicated {
+            return Err(syn::Error::new_spanned(
+                scope_lit,
+                "scope is only supported on replicated Collections (replicated = true)",
+            ));
+        }
+        if scope_name.is_empty() {
+            return Err(syn::Error::new_spanned(
+                scope_lit,
+                "scope field name cannot be empty",
+            ));
+        }
+        if scope_name.eq_ignore_ascii_case("_id")
+            || scope_name.to_ascii_lowercase().starts_with("_loam_")
+        {
+            return Err(syn::Error::new_spanned(
+                scope_lit,
+                format!("scope field '{scope_name}' cannot reference a reserved column"),
+            ));
+        }
+        let Some((_, is_text, nullable)) = parsed_fields
+            .iter()
+            .find(|(name, _, _)| name == &scope_name)
+        else {
+            return Err(syn::Error::new_spanned(
+                scope_lit,
+                format!("scope references unknown field '{scope_name}'"),
+            ));
+        };
+        if *nullable {
+            return Err(syn::Error::new_spanned(
+                scope_lit,
+                format!(
+                    "scope field '{scope_name}' must be non-nullable (Option<T> is not allowed)"
+                ),
+            ));
+        }
+        if !*is_text {
+            return Err(syn::Error::new_spanned(
+                scope_lit,
+                format!("scope field '{scope_name}' must have Text type (String or Id<T>)"),
+            ));
+        }
+        quote!(.scope_field(#scope_name))
+    } else {
+        quote!()
+    };
 
     Ok(quote! {
         impl #impl_generics #struct_name #ty_generics #where_clause {
@@ -358,6 +490,7 @@ fn impl_document(
             fn schema() -> #rt::CollectionSchema {
                 #rt::CollectionSchema::new(#collection_name)
                     .with_replicated(#replicated)
+                    #scope_builder
                     #(#field_builders)*
                     #(#idx_builders)*
             }
@@ -454,17 +587,20 @@ fn parse_field_kind(ty: &Type) -> Option<FieldKind<'_>> {
     }
 }
 
+struct ClassifiedField {
+    field_type_expr: proc_macro2::TokenStream,
+    is_text: bool,
+    nullable: bool,
+    to_val_expr: proc_macro2::TokenStream,
+    from_row_expr: proc_macro2::TokenStream,
+}
+
 fn classify_field_type(
     rt: &proc_macro2::TokenStream,
     f_ident: &Ident,
     col_idx: usize,
     ty: &Type,
-) -> syn::Result<(
-    proc_macro2::TokenStream,
-    bool,
-    proc_macro2::TokenStream,
-    proc_macro2::TokenStream,
-)> {
+) -> syn::Result<ClassifiedField> {
     let (inner_ty, is_option) = match unwrap_option_type(ty) {
         Some(inner) => (inner, true),
         None => (ty, false),
@@ -476,6 +612,7 @@ fn classify_field_type(
         ));
     };
 
+    let is_text = matches!(kind, FieldKind::String | FieldKind::TypedId(_));
     let field_ty = match &kind {
         FieldKind::String | FieldKind::TypedId(_) => quote!(#rt::FieldType::Text),
         FieldKind::I64 | FieldKind::I32 => quote!(#rt::FieldType::Integer),
@@ -546,5 +683,11 @@ fn classify_field_type(
         _ => quote!(row.get(#col_idx)?),
     };
 
-    Ok((field_ty, is_option, to_val, from_row))
+    Ok(ClassifiedField {
+        field_type_expr: field_ty,
+        is_text,
+        nullable: is_option,
+        to_val_expr: to_val,
+        from_row_expr: from_row,
+    })
 }

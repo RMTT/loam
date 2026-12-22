@@ -61,4 +61,24 @@ pub enum LoamError {
     /// Internal synchronization primitive was poisoned or internal invariant failed.
     #[error("internal state error: {0}")]
     Internal(String),
+
+    /// Write targeted a replicated **Document** outside the active `SyncFilter`.
+    #[error("write outside active SyncFilter: {0}")]
+    OutsideSyncFilter(String),
+
+    /// Operation attempted to mutate or clear an immutable routing **Scope** field.
+    #[error("immutable scope violation: {0}")]
+    ImmutableScope(String),
+
+    /// Replicated write attempted in `SyncMode::Partial` before initial Causal-Cut Bootstrap.
+    #[error("partial bootstrap required before replicated writes: {0}")]
+    PartialBootstrapRequired(String),
+
+    /// Operation blocked by unpushed locally originated **EventBlock**s.
+    #[error("unpushed local writes block operation: {0}")]
+    UnpushedLocalWrites(String),
+
+    /// Operation requires an **Authority** or `SyncMode::Full`.
+    #[error("operation requires an Authority or SyncMode::Full: {0}")]
+    PartialSyncRequiresAuthority(String),
 }

@@ -350,3 +350,203 @@ fn reserved_meta_case_indexes_table_collision_and_extra_map_fields_upgrade() {
         Some(&Value::Map(expected))
     );
 }
+
+#[test]
+fn scoped_collection_creates_non_unique_auto_index_without_extra_columns() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("scoped_schema.db");
+    let peer = NodeId([0x77; 32]);
+
+    let scoped = CollectionSchema::new("tasks")
+        .field(FieldDef::new("project_id", FieldType::Text, false))
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .scope_field("project_id");
+    let unscoped = CollectionSchema::new("notes")
+        .field(FieldDef::new("project_id", FieldType::Text, false))
+        .field(FieldDef::new("title", FieldType::Text, false));
+
+    let mut db = LoamDb::open(&db_path, peer).expect("open");
+    db.register_collection(&scoped).expect("register scoped");
+    db.register_collection(&unscoped)
+        .expect("register unscoped");
+
+    // 1. Auto-index `idx_tasks_scope_project_id` exists and is non-unique (`unique == 0`).
+    let idx_info: Vec<(String, i64)> = db
+        .sql_query(
+            "SELECT name, \"unique\" FROM pragma_index_list('tasks')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("index list");
+    assert!(
+        idx_info
+            .iter()
+            .any(|(name, unique)| name == "idx_tasks_scope_project_id" && *unique == 0),
+        "expected non-unique auto scope index, got {idx_info:?}"
+    );
+
+    // 2. Scoped Present Table adds zero extra SQLite columns; `_loam_*` offsets match unscoped.
+    let cols = |table: &str, db: &LoamDb| -> Vec<(i64, String)> {
+        db.sql_query(
+            &format!("SELECT cid, name FROM pragma_table_info('{table}') ORDER BY cid"),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("table info")
+    };
+    let expected_cols = vec![
+        (0, "_id".to_string()),
+        (1, "_loam_hlc".to_string()),
+        (2, "_loam_peer".to_string()),
+        (3, "_loam_flags".to_string()),
+        (4, "_loam_deltas".to_string()),
+        (5, "project_id".to_string()),
+        (6, "title".to_string()),
+    ];
+    assert_eq!(cols("tasks", &db), expected_cols);
+    assert_eq!(cols("notes", &db), expected_cols);
+
+    // 3. Reopen preserves `scope_field` from `_loam_collections`.
+    drop(db);
+    let mut reopened = LoamDb::open(&db_path, peer).expect("reopen");
+    // Re-registering identical scoped schema is idempotent.
+    reopened
+        .register_collection(&scoped)
+        .expect("idempotent scoped re-register");
+    // Changing/removing/adding scope_field is rejected after reopen.
+    assert!(matches!(
+        reopened.register_collection(&unscoped.clone().scope_field("project_id")),
+        Err(LoamError::InvalidSchema(_))
+    ));
+}
+
+#[test]
+fn auto_scope_index_respects_leading_column_coverage_and_non_leading_indexes() {
+    let mut db = LoamDb::open_in_memory(NodeId([0x88; 32])).expect("open");
+
+    // Single-column user index on scope field skips auto-index.
+    let single = CollectionSchema::new("t_single")
+        .field(FieldDef::new("project_id", FieldType::Text, false))
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .scope_field("project_id")
+        .index(IndexDef::new("idx_single_proj", vec!["project_id"]));
+    db.register_collection(&single).expect("register single");
+    let single_idxs: Vec<String> = db
+        .sql_query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 't_single' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            [],
+            |r| r.get(0),
+        )
+        .expect("single idxs");
+    assert_eq!(single_idxs, vec!["idx_single_proj"]);
+
+    // Composite leading-column user index (declared before .scope_field) skips auto-index.
+    let composite = CollectionSchema::new("t_comp")
+        .field(FieldDef::new("project_id", FieldType::Text, false))
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .index(IndexDef::new(
+            "idx_comp_proj_title",
+            vec!["project_id", "title"],
+        ))
+        .scope_field("project_id");
+    db.register_collection(&composite)
+        .expect("register composite");
+    let comp_idxs: Vec<String> = db
+        .sql_query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 't_comp' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            [],
+            |r| r.get(0),
+        )
+        .expect("comp idxs");
+    assert_eq!(comp_idxs, vec!["idx_comp_proj_title"]);
+
+    // Non-leading user index (scope field is second column) still creates auto-index.
+    let non_leading = CollectionSchema::new("t_nonlead")
+        .field(FieldDef::new("project_id", FieldType::Text, false))
+        .field(FieldDef::new("title", FieldType::Text, false))
+        .scope_field("project_id")
+        .index(IndexDef::new(
+            "idx_nonlead_title_proj",
+            vec!["title", "project_id"],
+        ));
+    db.register_collection(&non_leading)
+        .expect("register non_leading");
+    let nonlead_idxs: Vec<String> = db
+        .sql_query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 't_nonlead' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            [],
+            |r| r.get(0),
+        )
+        .expect("nonlead idxs");
+    assert_eq!(
+        nonlead_idxs,
+        vec!["idx_nonlead_title_proj", "idx_t_nonlead_scope_project_id"]
+    );
+}
+
+#[test]
+fn additive_upgrade_rejects_adding_removing_or_changing_scope_field() {
+    let mut db = LoamDb::open_in_memory(NodeId([0x99; 32])).expect("open");
+
+    let unscoped = CollectionSchema::new("docs")
+        .field(FieldDef::new("org_id", FieldType::Text, false))
+        .field(FieldDef::new("team_id", FieldType::Text, false));
+    db.register_collection(&unscoped)
+        .expect("register unscoped");
+    // Adding scope_field is rejected.
+    assert!(matches!(
+        db.register_collection(&unscoped.clone().scope_field("org_id")),
+        Err(LoamError::InvalidSchema(_))
+    ));
+
+    let scoped = CollectionSchema::new("tasks")
+        .field(FieldDef::new("org_id", FieldType::Text, false))
+        .field(FieldDef::new("team_id", FieldType::Text, false))
+        .scope_field("org_id");
+    db.register_collection(&scoped).expect("register scoped");
+
+    // Removing scope_field is rejected.
+    let removed = CollectionSchema::new("tasks")
+        .field(FieldDef::new("org_id", FieldType::Text, false))
+        .field(FieldDef::new("team_id", FieldType::Text, false));
+    assert!(matches!(
+        db.register_collection(&removed),
+        Err(LoamError::InvalidSchema(_))
+    ));
+
+    // Changing scope_field is rejected.
+    let changed = scoped.clone().scope_field("team_id");
+    assert!(matches!(
+        db.register_collection(&changed),
+        Err(LoamError::InvalidSchema(_))
+    ));
+
+    // Adding a new user index colliding case-insensitively with existing auto scope index fails.
+    let colliding_idx = scoped
+        .clone()
+        .index(IndexDef::new("IDX_TASKS_SCOPE_ORG_ID", vec!["org_id"]));
+    assert!(matches!(
+        db.register_collection(&colliding_idx),
+        Err(LoamError::InvalidSchema(_))
+    ));
+
+    // Valid additive nullable column + non-colliding index succeeds and preserves scope_field.
+    let evolved = scoped
+        .field(FieldDef::new("note", FieldType::Text, true))
+        .index(IndexDef::new("idx_tasks_team", vec!["team_id"]));
+    db.register_collection(&evolved)
+        .expect("valid additive upgrade on scoped collection");
+    assert!(matches!(
+        db.register_collection(&evolved.clone().scope_field("team_id")),
+        Err(LoamError::InvalidSchema(_))
+    ));
+
+    // Cross-collection collision with an auto-generated scope index fails cleanly.
+    let cross_col = CollectionSchema::new("other")
+        .field(FieldDef::new("x", FieldType::Text, false))
+        .index(IndexDef::new("idx_tasks_scope_org_id", vec!["x"]));
+    assert!(matches!(
+        db.register_collection(&cross_col),
+        Err(LoamError::InvalidSchema(_))
+    ));
+}
