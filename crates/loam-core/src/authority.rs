@@ -12,6 +12,17 @@ use crate::codec::{decode_event_block, encode_event_block};
 use crate::error::CoreError;
 use crate::model::{Cid, EventBlock};
 
+mod filter;
+mod partial;
+
+pub use filter::{CollectionFilter, SyncFilter, SyncMode};
+pub use partial::{
+    BootstrapCursor, BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest, BootstrapResponse,
+    CompactedDocCheckpointRequest, EncryptedRelayBlock, EncryptedRelayPullResponse,
+    EncryptedRelayPushRequest, EncryptedRelayPushResponse, RelayPullRequest, SlicedRelayBlock,
+    compute_checkpoint_cid,
+};
+
 /// Wire protocol version for **Authority REST API v1**.
 pub const AUTHORITY_PROTOCOL_VERSION: u32 = 1;
 
@@ -100,7 +111,37 @@ pub fn encode_sha256_hex(digest: [u8; 32]) -> String {
 ///
 /// Returns [`CoreError::InvalidEncoding`] if `s` is not exactly 64 lowercase hex characters.
 pub fn decode_sha256_hex(s: &str) -> Result<[u8; 32], CoreError> {
-    decode_fixed_lowercase_hex::<32>(s, "snapshot_sha256")
+    decode_fixed_lowercase_hex::<32>(s, "sha256")
+}
+
+/// Encodes a 16-byte `block_nonce` as a 32-character lowercase hex string.
+#[must_use]
+pub fn encode_nonce_hex(nonce: [u8; 16]) -> String {
+    hex::encode(nonce)
+}
+
+/// Decodes a 32-character lowercase hex string into a 16-byte `block_nonce`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if `s` is not exactly 32 lowercase hex characters.
+pub fn decode_nonce_hex(s: &str) -> Result<[u8; 16], CoreError> {
+    decode_fixed_lowercase_hex::<16>(s, "block_nonce")
+}
+
+/// Encodes a truncated 16-byte keyed map hash as a 32-character lowercase hex string.
+#[must_use]
+pub fn encode_hash16_hex(hash: [u8; 16]) -> String {
+    hex::encode(hash)
+}
+
+/// Decodes a 32-character lowercase hex string into a truncated 16-byte keyed map hash.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidEncoding`] if `s` is not exactly 32 lowercase hex characters.
+pub fn decode_hash16_hex(s: &str) -> Result<[u8; 16], CoreError> {
+    decode_fixed_lowercase_hex::<16>(s, "hash16")
 }
 
 /// Validates that `raw` is a well-formed UTF-8 JSON document string.
@@ -800,14 +841,16 @@ impl AuthorityApiError {
     #[must_use]
     pub fn http_status(&self) -> u16 {
         match self.error.code.as_str() {
-            "invalid_request" | "clock_skew_too_large" => 400,
+            "invalid_request" | "clock_skew_too_large" | "causal_violation" => 400,
             "node_not_registered" | "kv_not_found" | "snapshot_not_found" => 404,
             "node_evicted"
             | "stale_write_rejected"
             | "cid_conflict"
             | "version_conflict"
             | "join_state_mismatch"
-            | "snapshot_conflict" => 409,
+            | "snapshot_conflict"
+            | "scope_conflict"
+            | "checkpoint_conflict" => 409,
             "payload_too_large" => 413,
             _ => 500,
         }
@@ -916,6 +959,24 @@ impl AuthorityApiError {
         let mut err = Self::from_code("snapshot_conflict", message);
         err.error.latest_snapshot = latest_snapshot;
         err
+    }
+
+    /// Constructs a `409 Conflict` (`scope_conflict`) error.
+    #[must_use]
+    pub fn scope_conflict(message: impl Into<String>) -> Self {
+        Self::from_code("scope_conflict", message)
+    }
+
+    /// Constructs a `400 Bad Request` (`causal_violation`) error.
+    #[must_use]
+    pub fn causal_violation(message: impl Into<String>) -> Self {
+        Self::from_code("causal_violation", message)
+    }
+
+    /// Constructs a `409 Conflict` (`checkpoint_conflict`) error.
+    #[must_use]
+    pub fn checkpoint_conflict(message: impl Into<String>) -> Self {
+        Self::from_code("checkpoint_conflict", message)
     }
 
     /// Constructs a `413 Payload Too Large` (`payload_too_large`) error.
