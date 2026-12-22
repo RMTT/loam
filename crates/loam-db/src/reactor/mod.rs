@@ -8,6 +8,7 @@ use rusqlite::Connection;
 
 pub(crate) use self::dag::{AdmittedBlock, ReactorState, compute_retired_frontier};
 use self::materialize::materialize_batch_in_tx;
+pub(crate) use self::materialize::validate_and_capture_remote_scope;
 use crate::error::LoamError;
 use crate::storage::{CollectionCatalog, DocMetaStore, RollbackCache, with_immediate_tx};
 

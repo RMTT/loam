@@ -8,8 +8,7 @@ use super::{ProjectedEventBlock, ReactorStatus};
 use crate::error::LoamError;
 use crate::storage::{
     META_COMPACTED_ANCHORS, META_COMPACTED_FRONTIER, canonicalize_cids, load_compacted_cids,
-    load_last_compacted_hlc, load_latest_snapshot_anchors_if_at_least, load_rejected_cids,
-    load_unanchored_rejected_blocks,
+    load_last_compacted_hlc, load_rejected_cids, load_unanchored_rejected_blocks,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,10 +96,6 @@ impl ReactorState {
         for cid in load_compacted_cids(conn, META_COMPACTED_FRONTIER)?
             .into_iter()
             .chain(load_compacted_cids(conn, META_COMPACTED_ANCHORS)?)
-            .chain(load_latest_snapshot_anchors_if_at_least(
-                conn,
-                last_compacted,
-            )?)
         {
             state.anchored.insert(cid);
             state.materialized.insert(cid);
@@ -682,9 +677,9 @@ impl ReactorState {
         self.prune_rejected_waiters_up_to(horizon_hlc);
     }
 
-    /// Resets reactor DAG state from a verified **SnapshotBlock**'s frontier and boundary anchors,
+    /// Resets reactor DAG state from a verified Causal-Cut Bootstrap's frontier and boundary anchors,
     /// retaining archived/evicted CIDs in `rejected_cids`.
-    pub(crate) fn reset_from_snapshot(
+    pub(crate) fn reset_from_bootstrap(
         &mut self,
         horizon_hlc: Hlc,
         anchors: impl IntoIterator<Item = Cid>,
@@ -1036,7 +1031,7 @@ mod tests {
         //    - Re-submitting an archived block that STILL fails quarantine counts as duplicate.
         //    - Re-submitting a previously evicted anchored post-horizon block (`hlc > T`, valid
         //      anchored parent) re-admits it cleanly and clears it from `rejected_cids`.
-        compacted.reset_from_snapshot(horizon, [anchor], [b_exact.cid, b_anchored.cid]);
+        compacted.reset_from_bootstrap(horizon, [anchor], [b_exact.cid, b_anchored.cid]);
         let resubmit = compacted
             .validate_and_filter_batch(vec![b_exact.clone(), b_anchored.clone()])
             .expect("validate resubmit");

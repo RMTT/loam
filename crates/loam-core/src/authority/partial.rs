@@ -6,9 +6,9 @@ use sha2::{Digest, Sha256};
 
 use super::filter::SyncFilter;
 use super::{
-    BASE64_STANDARD, base64_bytes, decode_cid_hex, decode_fixed_lowercase_hex, decode_hash16_hex,
-    decode_nonce_hex, deserialize_with_parser, encode_cid_hex, encode_hash16_hex, encode_nonce_hex,
-    hex_cid, hex_hlc, hex_node_id, hex_sha256,
+    BASE64_STANDARD, base64_bytes, decode_fixed_lowercase_hex, decode_hash16_hex, decode_nonce_hex,
+    deserialize_with_parser, encode_hash16_hex, encode_nonce_hex, hex_cid, hex_cid_vec, hex_hlc,
+    hex_node_id, hex_sha256,
 };
 use base64::Engine as _;
 
@@ -22,23 +22,6 @@ use crate::merkle::{
     MapKeyOpMeta,
 };
 use crate::model::{Cid, DocOp, EventBlock};
-
-mod hex_cid_vec {
-    use super::*;
-
-    pub(super) fn serialize<S: Serializer>(cids: &[Cid], s: S) -> Result<S::Ok, S::Error> {
-        let encoded: Vec<String> = cids.iter().copied().map(encode_cid_hex).collect();
-        encoded.serialize(s)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Cid>, D::Error> {
-        let items = Vec::<String>::deserialize(d)?;
-        items
-            .into_iter()
-            .map(|raw| decode_cid_hex(&raw).map_err(serde::de::Error::custom))
-            .collect()
-    }
-}
 
 mod hex_nonce {
     use super::*;
@@ -467,9 +450,9 @@ impl EncryptedRelayBlock {
     }
 }
 
-/// Request DTO for encrypted `POST /v1/authority/relay/blocks`.
+/// Request DTO for `POST /v1/authority/relay/blocks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncryptedRelayPushRequest {
+pub struct RelayPushRequest {
     /// Pushing replica identifier.
     #[serde(with = "hex_node_id")]
     pub node_id: NodeId,
@@ -477,9 +460,9 @@ pub struct EncryptedRelayPushRequest {
     pub blocks: Vec<EncryptedRelayBlock>,
 }
 
-/// Response DTO for encrypted `POST /v1/authority/relay/blocks`.
+/// Response DTO for `POST /v1/authority/relay/blocks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncryptedRelayPushResponse {
+pub struct RelayPushResponse {
     /// Number of newly sequenced blocks assigned a fresh `causal_seq`.
     pub accepted_count: u64,
     /// Number of duplicate blocks already known with matching metadata and ciphertext hashes.
@@ -553,7 +536,7 @@ impl SlicedRelayBlock {
 
 /// Response DTO for `POST /v1/authority/relay/pull`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncryptedRelayPullResponse {
+pub struct RelayPullResponse {
     /// Matching full or sliced **EventBlock**s ordered by `causal_seq`.
     pub blocks: Vec<SlicedRelayBlock>,
     /// Cursor to pass as `after_seq` on the next pull (advances even on 0-match windows).

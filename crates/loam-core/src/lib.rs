@@ -1,4 +1,4 @@
-//! Core CRDT, causal clock, **Document**/**EventBlock** models, **MST**, **SnapshotBlock**, **Authority** DTOs, and binary codecs for Loam.
+//! Core CRDT, causal clock, **Document**/**EventBlock** models, **MST**, **Authority** DTOs, and binary codecs for Loam.
 
 /// Optional **Authority** wire records, strict hex/base64 adapters, and REST API v1 JSON DTOs.
 pub mod authority;
@@ -18,24 +18,20 @@ pub mod merkle;
 pub mod model;
 /// Deterministic base-16 **MST** data structure, node codec, and 512-node LRU cache.
 pub mod mst;
-/// Canonical replica-exported [`SnapshotBlock`] baseline format, validation, and binary codec.
-pub mod snapshot;
 /// Sans-I/O RBSR synchronization protocol messages and canonical binary codecs.
 pub mod sync;
 
 pub use authority::{
-    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SNAPSHOT_KEY,
-    AUTHORITY_SYSTEM_PREFIX, AuthorityApiError, AuthorityErrorBody, AuthorityRecord,
-    AuthorityStatusResponse, BootstrapCursor, BootstrapDocChunk, BootstrapDocMeta,
-    BootstrapRequest, BootstrapResponse, CollectionFilter, CompactedDocCheckpointRequest,
-    ConsensusAckRequest, ConsensusAckResponse, ConsensusKvListResponse, ConsensusKvPutRequest,
-    EncryptedRelayBlock, EncryptedRelayPullResponse, EncryptedRelayPushRequest,
-    EncryptedRelayPushResponse, HorizonState, JoinNodeRequest, JoinNodeResponse,
-    RelayBlockEnvelope, RelayPullRequest, RelayPullResponse, RelayPushRequest, RelayPushResponse,
-    SlicedRelayBlock, SnapshotMeta, SnapshotResponse, SnapshotUploadRequest, SyncFilter, SyncMode,
-    compute_checkpoint_cid, decode_cid_hex, decode_hash16_hex, decode_hlc_hex, decode_node_id_hex,
-    decode_nonce_hex, decode_sha256_hex, encode_cid_hex, encode_hash16_hex, encode_hlc_hex,
-    encode_node_id_hex, encode_nonce_hex, encode_sha256_hex, validate_json_value,
+    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SYSTEM_PREFIX, AuthorityApiError,
+    AuthorityErrorBody, AuthorityRecord, AuthorityStatusResponse, BootstrapCursor,
+    BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest, BootstrapResponse, CollectionFilter,
+    CompactedDocCheckpointRequest, ConsensusAckRequest, ConsensusAckResponse,
+    ConsensusKvListResponse, ConsensusKvPutRequest, EncryptedRelayBlock, HorizonState,
+    JoinNodeRequest, JoinNodeResponse, RelayPullRequest, RelayPullResponse, RelayPushRequest,
+    RelayPushResponse, SlicedRelayBlock, SyncFilter, SyncMode, compute_checkpoint_cid,
+    decode_cid_hex, decode_hash16_hex, decode_hlc_hex, decode_node_id_hex, decode_nonce_hex,
+    decode_sha256_hex, encode_cid_hex, encode_hash16_hex, encode_hlc_hex, encode_node_id_hex,
+    encode_nonce_hex, encode_sha256_hex, validate_json_value,
 };
 pub use cipher::{
     DOMAIN_TAG_CHECKPOINT, DOMAIN_TAG_DOC, EncryptionContext, PayloadCipher,
@@ -60,11 +56,6 @@ pub use model::{Cid, CollectionName, DocOp, EventBlock, FieldType, Fields, Id, V
 pub use mst::{
     EMPTY_ROOT_HASH, Mst, MstFlushDelta, MstKey, MstMeta, MstNode, MstNodeId, MstNodeRef,
     MstRangeEntry, MstStore,
-};
-pub use snapshot::{
-    MAX_SNAPSHOT_MAP_ENTRIES, SNAPSHOT_WIRE_VERSION, SnapshotBlock, SnapshotCollection,
-    SnapshotDocument, SnapshotField, SnapshotMapEntry, SnapshotStamp, decode_snapshot_block,
-    encode_snapshot_block, verify_snapshot_block_header,
 };
 pub use sync::{
     DEFAULT_SYNC_CHUNK_BLOCKS, KeyInterval, MAX_RECONCILE_ITEMS_PER_MSG, MAX_WANT_KEYS_PER_MSG,

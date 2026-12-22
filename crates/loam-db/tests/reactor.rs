@@ -673,6 +673,7 @@ fn unblocked_quarantined_chain_auto_readmits_clock_drift_and_sync_atomic_prechec
             horizon_hlc: Hlc::new(1_100, 0),
             sealed_hlc: Hlc::new(1_100, 0),
             sealed_seq: 0,
+            horizon_frontier: vec![],
         })
         .expect("horizon");
     db.authority().compact_to_horizon().expect("compact");

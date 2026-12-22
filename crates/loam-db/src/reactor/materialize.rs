@@ -103,7 +103,7 @@ pub(crate) fn materialize_batch_in_tx(
     Ok(frontier)
 }
 
-fn validate_and_capture_remote_scope(
+pub(crate) fn validate_and_capture_remote_scope(
     schema: &CollectionSchema,
     doc_key: &Id,
     op: &DocOp,

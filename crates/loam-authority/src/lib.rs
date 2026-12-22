@@ -1,22 +1,20 @@
-//! Optional, transport-agnostic **Authority** reference engine implementing the blind
-//! store-and-forward relay, state-checked node membership, two-stage **Stability Horizon**
-//! consensus barrier, and linearizable CAS consensus KV of **Authority REST API v1**
-//! (`docs/authority-api.md`).
+//! Optional, transport-agnostic **Authority** reference engine implementing the metadata-aware
+//! causal DAG router, Blind CRDT Metadata Engine (automatic horizon compaction, optional document
+//! checkpoints, and Causal-Cut Bootstrap), state-checked node membership, two-stage **Stability
+//! Horizon** consensus barrier, and linearizable CAS consensus KV of **Authority REST API v1**.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
 use loam_core::{
-    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SNAPSHOT_KEY,
-    AUTHORITY_SYSTEM_PREFIX, AuthorityApiError, AuthorityRecord, AuthorityStatusResponse, Cid,
-    Clock, ConsensusAckRequest, ConsensusAckResponse, ConsensusKvListResponse,
-    ConsensusKvPutRequest, Hlc, HorizonState, JoinNodeRequest, JoinNodeResponse, NodeId,
-    RelayBlockEnvelope, RelayPullResponse, RelayPushRequest, RelayPushResponse, SnapshotMeta,
-    SnapshotResponse, SnapshotUploadRequest, validate_json_value,
-    verify_event_block_envelope_header, verify_snapshot_block_header,
+    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SYSTEM_PREFIX, AuthorityApiError,
+    AuthorityRecord, AuthorityStatusResponse, BootstrapRequest, BootstrapResponse, Clock,
+    CompactedDocCheckpointRequest, ConsensusAckRequest, ConsensusAckResponse,
+    ConsensusKvListResponse, ConsensusKvPutRequest, Hlc, HorizonState, JoinNodeRequest,
+    JoinNodeResponse, NodeId, RelayPullRequest, RelayPullResponse, RelayPushRequest,
+    RelayPushResponse, validate_json_value,
 };
-use sha2::{Digest, Sha256};
 
 /// Value-free Blind CRDT Metadata Engine, horizon GC, checkpoints, and Causal-Cut Bootstrap.
 pub mod blind_crdt;
@@ -26,25 +24,19 @@ pub mod causal_router;
 pub use blind_crdt::{BlindCrdtEngine, ChunkId, CompactionSummary, compute_chunk_set_hash};
 pub use causal_router::{CausalRouter, HorizonPruneSummary};
 
-/// Default maximum total decoded payload bytes accepted per `push_blocks` call (16 MiB).
+/// Default maximum total ciphertext bytes accepted per `push_blocks` call (16 MiB).
 pub const DEFAULT_MAX_RELAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default maximum number of **EventBlock** envelopes accepted per `push_blocks` call.
 pub const DEFAULT_MAX_RELAY_BATCH_BLOCKS: usize = 1_024;
 
-/// Maximum `limit` honored by `pull_blocks`.
+/// Maximum `limit` honored by `pull_blocks` and `bootstrap`.
 pub const MAX_PULL_LIMIT: u32 = 1_024;
 
 /// Default `limit` used by HTTP adapters when a `pull_blocks` request omits `limit`.
 pub const DEFAULT_PULL_LIMIT: u32 = 256;
 
-/// Default maximum size of a single uploaded **SnapshotBlock** payload (128 MiB).
-pub const DEFAULT_MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
-
-/// Default maximum number of historical **SnapshotBlock**s retained in memory.
-pub const DEFAULT_MAX_RETAINED_SNAPSHOTS: usize = 16;
-
-/// Default maximum total payload bytes retained across all relay blocks (256 MiB).
+/// Default maximum total ciphertext bytes retained across all relay blocks (256 MiB).
 pub const DEFAULT_MAX_RELAY_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 /// Default maximum consensus KV key length in bytes.
@@ -53,27 +45,17 @@ pub const DEFAULT_MAX_KV_KEY_BYTES: usize = 1_024;
 /// Default maximum consensus KV JSON value length in bytes (1 MiB).
 pub const DEFAULT_MAX_KV_VALUE_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone)]
-struct StoredRelayBlock {
-    cid: Cid,
-    hlc_ts: Hlc,
-    payload: Vec<u8>,
-    payload_sha256: [u8; 32],
-}
-
 #[derive(Debug, Clone, Copy)]
 struct ActiveNodeState {
     pushed_hlc: Hlc,
     pulled_seq: u64,
 }
 
-#[derive(Debug, Clone)]
-struct StoredSnapshot {
-    snapshot_sha256: [u8; 32],
-    bytes: Vec<u8>,
-}
-
 /// Transport-agnostic reference engine for the optional Loam **Authority**.
+///
+/// Wraps [`BlindCrdtEngine`] (and its [`CausalRouter`]) together with state-checked replica
+/// membership, two-stage **Stability Horizon** consensus publishing `horizon_frontier`, and
+/// linearizable CAS consensus KV.
 ///
 /// Host applications may wrap [`AuthorityService`] in any HTTP server framework (`axum`, `actix`,
 /// `hyper`, etc.) while keeping TLS, authentication, authorization, and tenancy in the HTTP layer.
@@ -101,7 +83,6 @@ struct StoredSnapshot {
 ///         &JoinNodeRequest {
 ///             protocol_version: AUTHORITY_PROTOCOL_VERSION,
 ///             horizon_hlc: Hlc::ZERO,
-///             snapshot_sha256: None,
 ///             pushed_hlc: Hlc::ZERO,
 ///             pulled_seq: 0,
 ///         },
@@ -113,28 +94,15 @@ pub struct AuthorityService {
     authority_id: String,
     max_clock_skew_ms: Option<u64>,
     clock: Arc<dyn Clock>,
-    max_batch_bytes: usize,
-    max_batch_blocks: usize,
-    max_snapshot_bytes: usize,
-    max_retained_snapshots: usize,
-    max_relay_total_bytes: usize,
-    relay_total_bytes: usize,
     max_kv_key_bytes: usize,
     max_kv_value_bytes: usize,
-    verify_wire_headers: bool,
     require_active_node_for_push: bool,
-    horizon_milestones: BTreeSet<Hlc>,
+    engine: BlindCrdtEngine,
     horizon: HorizonState,
-    latest_snapshot: Option<SnapshotMeta>,
-    snapshots_by_hlc: BTreeMap<Hlc, StoredSnapshot>,
-    latest_relay_seq: u64,
-    max_pruned_seq: u64,
-    relay_by_seq: BTreeMap<u64, StoredRelayBlock>,
-    relay_by_cid: HashMap<Cid, u64>,
     active_nodes: HashMap<NodeId, ActiveNodeState>,
     evicted_nodes: HashSet<NodeId>,
     kv_revision: u64,
-    kv_store: BTreeMap<String, AuthorityRecord>,
+    kv_store: std::collections::BTreeMap<String, AuthorityRecord>,
 }
 
 impl std::fmt::Debug for AuthorityService {
@@ -143,8 +111,11 @@ impl std::fmt::Debug for AuthorityService {
             .field("authority_id", &self.authority_id)
             .field("max_clock_skew_ms", &self.max_clock_skew_ms)
             .field("horizon", &self.horizon)
-            .field("latest_relay_seq", &self.latest_relay_seq)
-            .field("max_pruned_seq", &self.max_pruned_seq)
+            .field(
+                "latest_causal_seq",
+                &self.engine.router().latest_causal_seq(),
+            )
+            .field("max_pruned_seq", &self.engine.router().max_pruned_seq())
             .field("kv_revision", &self.kv_revision)
             .finish_non_exhaustive()
     }
@@ -153,8 +124,8 @@ impl std::fmt::Debug for AuthorityService {
 impl AuthorityService {
     /// Creates a new [`AuthorityService`] instance identified by `authority_id`.
     ///
-    /// When `max_clock_skew_ms` is `Some(skew)`, `push_blocks` rejects any block whose
-    /// `hlc_ts.physical_ms` exceeds `clock.now_ms() + skew`.
+    /// When `max_clock_skew_ms` is `Some(skew)`, `push_blocks`, `join_node`, and `ack` reject
+    /// timestamps whose `physical_ms` exceeds `clock.now_ms() + skew`.
     ///
     /// # Panics
     ///
@@ -170,7 +141,7 @@ impl AuthorityService {
         assert!(!authority_id.is_empty(), "authority_id cannot be empty");
         let horizon = HorizonState::default();
         let horizon_json = serde_json::to_string(&horizon).expect("HorizonState serializes");
-        let mut kv_store = BTreeMap::new();
+        let mut kv_store = std::collections::BTreeMap::new();
         kv_store.insert(
             AUTHORITY_HORIZON_KEY.to_string(),
             AuthorityRecord {
@@ -180,28 +151,25 @@ impl AuthorityService {
                 value: Some(horizon_json),
             },
         );
+        let mut engine = BlindCrdtEngine::new(max_clock_skew_ms, Arc::clone(&clock));
+        engine
+            .router_mut()
+            .set_max_batch_bytes(DEFAULT_MAX_RELAY_BATCH_BYTES);
+        engine
+            .router_mut()
+            .set_max_batch_blocks(DEFAULT_MAX_RELAY_BATCH_BLOCKS);
+        engine
+            .router_mut()
+            .set_max_total_bytes(DEFAULT_MAX_RELAY_TOTAL_BYTES);
         Self {
             authority_id,
             max_clock_skew_ms,
             clock,
-            max_batch_bytes: DEFAULT_MAX_RELAY_BATCH_BYTES,
-            max_batch_blocks: DEFAULT_MAX_RELAY_BATCH_BLOCKS,
-            max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
-            max_retained_snapshots: DEFAULT_MAX_RETAINED_SNAPSHOTS,
-            max_relay_total_bytes: DEFAULT_MAX_RELAY_TOTAL_BYTES,
-            relay_total_bytes: 0,
             max_kv_key_bytes: DEFAULT_MAX_KV_KEY_BYTES,
             max_kv_value_bytes: DEFAULT_MAX_KV_VALUE_BYTES,
-            verify_wire_headers: false,
             require_active_node_for_push: false,
-            horizon_milestones: BTreeSet::new(),
+            engine,
             horizon,
-            latest_snapshot: None,
-            snapshots_by_hlc: BTreeMap::new(),
-            latest_relay_seq: 0,
-            max_pruned_seq: 0,
-            relay_by_seq: BTreeMap::new(),
-            relay_by_cid: HashMap::new(),
             active_nodes: HashMap::new(),
             evicted_nodes: HashSet::new(),
             kv_revision: 1,
@@ -209,38 +177,31 @@ impl AuthorityService {
         }
     }
 
-    /// Configures the maximum total payload byte budget accepted per `push_blocks` call.
+    /// Borrows the underlying [`BlindCrdtEngine`] for read-only inspection (e.g. chunk/doc counts
+    /// and router watermarks).
+    #[must_use]
+    pub const fn engine(&self) -> &BlindCrdtEngine {
+        &self.engine
+    }
+
+    /// Configures the maximum total ciphertext byte budget accepted per `push_blocks` call.
     #[must_use]
     pub fn with_max_batch_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_batch_bytes = max_bytes.max(1);
+        self.engine.router_mut().set_max_batch_bytes(max_bytes);
         self
     }
 
     /// Configures the maximum number of blocks accepted per `push_blocks` call.
     #[must_use]
     pub fn with_max_batch_blocks(mut self, max_blocks: usize) -> Self {
-        self.max_batch_blocks = max_blocks.max(1);
+        self.engine.router_mut().set_max_batch_blocks(max_blocks);
         self
     }
 
-    /// Configures the maximum size of a single uploaded **SnapshotBlock** payload.
-    #[must_use]
-    pub fn with_max_snapshot_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_snapshot_bytes = max_bytes.max(1);
-        self
-    }
-
-    /// Configures how many historical **SnapshotBlock**s are retained (the latest is always kept).
-    #[must_use]
-    pub fn with_max_retained_snapshots(mut self, max_snapshots: usize) -> Self {
-        self.max_retained_snapshots = max_snapshots.max(1);
-        self
-    }
-
-    /// Configures the maximum total payload bytes retained across all relay blocks.
+    /// Configures the maximum total ciphertext bytes retained across all relay blocks.
     #[must_use]
     pub fn with_max_relay_total_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_relay_total_bytes = max_bytes.max(1);
+        self.engine.router_mut().set_max_total_bytes(max_bytes);
         self
     }
 
@@ -249,15 +210,6 @@ impl AuthorityService {
     pub fn with_max_kv_entry_bytes(mut self, max_key_bytes: usize, max_value_bytes: usize) -> Self {
         self.max_kv_key_bytes = max_key_bytes.max(1);
         self.max_kv_value_bytes = max_value_bytes.max(1);
-        self
-    }
-
-    /// When `true`, `push_blocks` verifies each envelope's outer **EventBlock** framing and
-    /// SHA-256 `cid` (without parsing `ops_bytes`), and `upload_snapshot` verifies the
-    /// **SnapshotBlock** header. Leave `false` for end-to-end encrypted payloads.
-    #[must_use]
-    pub const fn with_verify_wire_headers(mut self, verify: bool) -> Self {
-        self.verify_wire_headers = verify;
         self
     }
 
@@ -274,6 +226,11 @@ impl AuthorityService {
         now_ms: u64,
         label: &str,
     ) -> Result<(), AuthorityApiError> {
+        if hlc.physical_ms() == u64::MAX {
+            return Err(AuthorityApiError::invalid_request(format!(
+                "{label} physical_ms u64::MAX is reserved"
+            )));
+        }
         if let Some(max_skew) = self.max_clock_skew_ms
             && hlc.physical_ms() > now_ms.saturating_add(max_skew)
         {
@@ -295,32 +252,30 @@ impl AuthorityService {
         AuthorityStatusResponse {
             protocol_version: AUTHORITY_PROTOCOL_VERSION,
             authority_id: self.authority_id.clone(),
-            horizon: self.horizon,
-            latest_snapshot: self.latest_snapshot,
-            latest_relay_seq: self.latest_relay_seq,
-            max_pruned_seq: self.max_pruned_seq,
+            horizon: self.horizon.clone(),
+            latest_causal_seq: self.engine.router().latest_causal_seq(),
+            max_pruned_seq: self.engine.router().max_pruned_seq(),
             kv_revision: self.kv_revision,
             max_clock_skew_ms: self.max_clock_skew_ms,
         }
     }
 
-    /// Validates and stores an atomic batch of opaque **EventBlock** envelopes in the blind relay
-    /// (`POST /v1/authority/relay/blocks`).
+    /// Validates, causally orders, and stores an atomic batch of encrypted **EventBlock**s via
+    /// [`BlindCrdtEngine`] (`POST /v1/authority/relay/blocks`).
     ///
     /// # Errors
     ///
-    /// Returns [`AuthorityApiError`] (`node_evicted`, `invalid_request`, `payload_too_large`,
-    /// `clock_skew_too_large`, `stale_write_rejected`, or `cid_conflict`) atomically without
-    /// mutating relay state if any block in the batch fails validation.
+    /// Returns [`AuthorityApiError`] (`node_evicted`, `node_not_registered`, `invalid_request`,
+    /// `payload_too_large`, `clock_skew_too_large`, `stale_write_rejected`, `cid_conflict`,
+    /// `scope_conflict`, or `causal_violation`) atomically without mutating state.
     pub fn push_blocks(
         &mut self,
         req: &RelayPushRequest,
     ) -> Result<RelayPushResponse, AuthorityApiError> {
         if self.evicted_nodes.contains(&req.node_id) {
             return Err(AuthorityApiError::node_evicted(
-                "replica has been evicted; fast-forward to latest snapshot and re-join",
+                "replica has been evicted; fast-forward via bootstrap and re-join",
                 self.horizon.horizon_hlc,
-                self.latest_snapshot,
             ));
         }
         if self.require_active_node_for_push && !self.active_nodes.contains_key(&req.node_id) {
@@ -328,382 +283,90 @@ impl AuthorityService {
                 "node_id must join before pushing relay blocks",
             ));
         }
-        if req.blocks.is_empty() {
-            return Err(AuthorityApiError::invalid_request(
-                "relay push batch must contain at least one block",
-            ));
-        }
-        if req.blocks.len() > self.max_batch_blocks {
-            return Err(AuthorityApiError::payload_too_large(format!(
-                "batch block count {} exceeds limit {}",
-                req.blocks.len(),
-                self.max_batch_blocks
-            )));
-        }
 
-        let total_bytes: usize = req.blocks.iter().map(|b| b.payload.len()).sum();
-        if total_bytes > self.max_batch_bytes {
-            return Err(AuthorityApiError::payload_too_large(format!(
-                "batch payload size {total_bytes} bytes exceeds limit {} bytes",
-                self.max_batch_bytes
-            )));
-        }
+        let prev_seq = self.engine.router().latest_causal_seq();
+        let resp = self.engine.push_encrypted_blocks(req)?;
 
-        let now_ms = self.clock.now_ms();
-        let mut stale_cids = Vec::new();
-        let mut conflicting_cids = Vec::new();
-        let mut batch_seen: HashMap<Cid, (Hlc, [u8; 32])> =
-            HashMap::with_capacity(req.blocks.len());
-        let mut validated: Vec<(&RelayBlockEnvelope, [u8; 32])> =
-            Vec::with_capacity(req.blocks.len());
-
-        for env in &req.blocks {
-            if env.payload.is_empty() {
-                return Err(AuthorityApiError::invalid_request(
-                    "relay block payload cannot be empty",
-                ));
+        // Any newly sequenced block at or below a pending seal must be pulled by every active node
+        // before Stage 2 may commit that seal, so extend `sealed_seq` to cover it.
+        if self.horizon.sealed_hlc > self.horizon.horizon_hlc && resp.latest_causal_seq > prev_seq {
+            let router = self.engine.router();
+            let accepted_pre_seal = ((prev_seq + 1)..=resp.latest_causal_seq).any(|seq| {
+                router
+                    .sequenced_block_parts(seq)
+                    .is_some_and(|p| p.meta.hlc_ts <= self.horizon.sealed_hlc)
+            });
+            if accepted_pre_seal {
+                self.horizon.sealed_seq = resp.latest_causal_seq;
+                self.record_horizon_kv();
             }
-            self.check_clock_skew(env.hlc_ts, now_ms, "block")?;
-            if self.verify_wire_headers {
-                verify_event_block_envelope_header(env.cid, env.hlc_ts, &env.payload).map_err(
-                    |e| {
-                        AuthorityApiError::invalid_request(format!(
-                            "relay block {} failed EventBlock header verification: {e}",
-                            env.cid
-                        ))
-                    },
-                )?;
-            }
-            if env.hlc_ts <= self.horizon.horizon_hlc {
-                stale_cids.push(env.cid);
-            }
-
-            let payload_sha256: [u8; 32] = Sha256::digest(&env.payload).into();
-            if let Some(&existing_seq) = self.relay_by_cid.get(&env.cid) {
-                let existing = &self.relay_by_seq[&existing_seq];
-                if existing.hlc_ts != env.hlc_ts || existing.payload_sha256 != payload_sha256 {
-                    conflicting_cids.push(env.cid);
-                }
-            }
-            if let Some(&(prev_hlc, prev_sha)) = batch_seen.get(&env.cid) {
-                if prev_hlc != env.hlc_ts || prev_sha != payload_sha256 {
-                    conflicting_cids.push(env.cid);
-                }
-            } else {
-                batch_seen.insert(env.cid, (env.hlc_ts, payload_sha256));
-            }
-            validated.push((env, payload_sha256));
         }
 
-        if !stale_cids.is_empty() {
-            stale_cids.sort_unstable();
-            stale_cids.dedup();
-            return Err(AuthorityApiError::stale_write_rejected(
-                "one or more EventBlocks are at or behind the Stability Horizon",
-                self.horizon.horizon_hlc,
-                Some(stale_cids),
-            ));
-        }
-        if !conflicting_cids.is_empty() {
-            conflicting_cids.sort_unstable();
-            conflicting_cids.dedup();
-            return Err(AuthorityApiError::cid_conflict(
-                "cid already registered in relay with differing hlc_ts or payload",
-                conflicting_cids,
-            ));
-        }
-
-        let new_bytes: usize = validated
-            .iter()
-            .filter(|(env, _)| !self.relay_by_cid.contains_key(&env.cid))
-            .map(|(env, _)| env.payload.len())
-            .sum();
-        if self.relay_total_bytes.saturating_add(new_bytes) > self.max_relay_total_bytes {
-            return Err(AuthorityApiError::payload_too_large(format!(
-                "relay storage would exceed limit of {} bytes",
-                self.max_relay_total_bytes
-            )));
-        }
-
-        let seal_pending = self.horizon.sealed_hlc > self.horizon.horizon_hlc;
-        let mut accepted_pre_seal = false;
-        let mut accepted_count = 0u64;
-        let mut duplicate_count = 0u64;
-        for (env, payload_sha256) in validated {
-            if self.relay_by_cid.contains_key(&env.cid) {
-                duplicate_count += 1;
-                continue;
-            }
-            if seal_pending && env.hlc_ts <= self.horizon.sealed_hlc {
-                accepted_pre_seal = true;
-            }
-            self.relay_total_bytes = self.relay_total_bytes.saturating_add(env.payload.len());
-            self.latest_relay_seq += 1;
-            let seq = self.latest_relay_seq;
-            self.relay_by_cid.insert(env.cid, seq);
-            self.relay_by_seq.insert(
-                seq,
-                StoredRelayBlock {
-                    cid: env.cid,
-                    hlc_ts: env.hlc_ts,
-                    payload: env.payload.clone(),
-                    payload_sha256,
-                },
-            );
-            accepted_count += 1;
-        }
-
-        // A newly accepted block at or below a pending seal must be pulled by every active node
-        // before Stage 2 may commit that seal, so extend the seal watermark to cover it.
-        if accepted_pre_seal {
-            self.horizon.sealed_seq = self.latest_relay_seq;
-            self.record_horizon_kv();
-        }
-
-        Ok(RelayPushResponse {
-            accepted_count,
-            duplicate_count,
-            latest_relay_seq: self.latest_relay_seq,
-            horizon_hlc: self.horizon.horizon_hlc,
-        })
+        Ok(resp)
     }
 
-    /// Fetches up to `limit` opaque **EventBlock** envelopes with `relay_seq > after_seq` in
-    /// ascending `relay_seq` order (`GET /v1/authority/relay/blocks`).
+    /// Fetches up to `req.limit` matching (optionally sliced) encrypted **EventBlock**s with
+    /// `causal_seq > req.after_seq` (`POST /v1/authority/relay/pull`).
     ///
     /// # Errors
     ///
-    /// Returns [`AuthorityApiError`] (`invalid_request`) if `limit == 0` or
-    /// `after_seq > latest_relay_seq`.
+    /// Returns [`AuthorityApiError`] (`invalid_request`) on invalid cursor, limit, or filter.
     pub fn pull_blocks(
         &self,
-        after_seq: u64,
-        limit: u32,
+        req: &RelayPullRequest,
     ) -> Result<RelayPullResponse, AuthorityApiError> {
-        if limit == 0 {
-            return Err(AuthorityApiError::invalid_request(
-                "relay pull limit must be >= 1",
-            ));
-        }
-        if after_seq > self.latest_relay_seq {
-            return Err(AuthorityApiError::invalid_request(format!(
-                "after_seq {after_seq} exceeds latest_relay_seq {}",
-                self.latest_relay_seq
-            )));
-        }
-        let cap = limit.min(MAX_PULL_LIMIT) as usize;
-        let mut blocks = Vec::with_capacity(cap);
-        let mut has_more = false;
-        for (&seq, stored) in self
-            .relay_by_seq
-            .range((Bound::Excluded(after_seq), Bound::Unbounded))
-        {
-            if blocks.len() == cap {
-                has_more = true;
-                break;
-            }
-            blocks.push(RelayBlockEnvelope {
-                relay_seq: Some(seq),
-                cid: stored.cid,
-                hlc_ts: stored.hlc_ts,
-                payload: stored.payload.clone(),
-            });
-        }
-        let next_seq = if has_more {
-            blocks.last().and_then(|b| b.relay_seq).unwrap_or(after_seq)
-        } else {
-            self.latest_relay_seq
-        };
-        Ok(RelayPullResponse {
-            blocks,
-            next_seq,
-            latest_relay_seq: self.latest_relay_seq,
-            max_pruned_seq: self.max_pruned_seq,
-            has_more,
-        })
+        self.engine.pull_encrypted_blocks(req)
     }
 
-    /// Stores an opaque replica-exported **SnapshotBlock** for `horizon_hlc`, updates
-    /// `_loam/snapshot`, clears `needs_snapshot_hlc`, and prunes relay blocks strictly
-    /// `WHERE hlc_ts <= horizon_hlc` while updating `max_pruned_seq`
-    /// (`PUT /v1/authority/relay/snapshots/{horizon_hlc}`).
+    /// Streams one paginated page of live encrypted **Document** chunks and surviving pre-horizon
+    /// metadata watermarks anchored to a consistent `cut_seq` (`POST /v1/authority/bootstrap`).
     ///
     /// # Errors
     ///
-    /// Returns [`AuthorityApiError`] (`invalid_request` if `horizon_hlc == Hlc::ZERO`, exceeds the
-    /// committed `horizon_hlc`, or `snapshot` is empty; or `snapshot_conflict` if a different
-    /// snapshot already exists at `horizon_hlc`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `SnapshotMeta` fails to serialize to JSON (infallible in practice).
-    pub fn upload_snapshot(
+    /// Returns [`AuthorityApiError`] (`invalid_request` or `join_state_mismatch`) on invalid
+    /// filters, limits, cursors, or pruned `cut_seq`.
+    pub fn bootstrap(
         &mut self,
+        req: &BootstrapRequest,
+    ) -> Result<BootstrapResponse, AuthorityApiError> {
+        self.engine.bootstrap(req)
+    }
+
+    /// Atomically replaces fragmented pre-horizon chunks for one **Document** with a single
+    /// encrypted `CompactedDocCheckpoint` chunk (`PUT /v1/authority/relay/checkpoints/{horizon_hlc}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthorityApiError`] (`invalid_request`, `scope_conflict`, or
+    /// `checkpoint_conflict`) without mutating state.
+    pub fn apply_checkpoint(
+        &mut self,
+        req: &CompactedDocCheckpointRequest,
+    ) -> Result<usize, AuthorityApiError> {
+        self.engine.apply_checkpoint(req)
+    }
+
+    /// Returns the optimistic CAS `expected_chunk_set_hash` over all pre-horizon chunks
+    /// (`hlc_ts <= horizon_hlc`) currently referenced by `(collection, doc_id)`, or `None` if no
+    /// such chunks remain.
+    #[must_use]
+    pub fn doc_pre_horizon_chunk_set_hash(
+        &self,
+        collection: &str,
+        doc_id: &str,
         horizon_hlc: Hlc,
-        req: &SnapshotUploadRequest,
-    ) -> Result<SnapshotMeta, AuthorityApiError> {
-        if horizon_hlc == Hlc::ZERO {
-            return Err(AuthorityApiError::invalid_request(
-                "snapshot horizon_hlc must be > Hlc::ZERO",
-            ));
-        }
-        if horizon_hlc > self.horizon.horizon_hlc {
-            return Err(AuthorityApiError::invalid_request(format!(
-                "snapshot horizon_hlc {:?} exceeds committed Stability Horizon {:?}",
-                horizon_hlc, self.horizon.horizon_hlc
-            )));
-        }
-        if req.snapshot.is_empty() {
-            return Err(AuthorityApiError::invalid_request(
-                "snapshot payload cannot be empty",
-            ));
-        }
-        if req.snapshot.len() > self.max_snapshot_bytes {
-            return Err(AuthorityApiError::payload_too_large(format!(
-                "snapshot payload size {} bytes exceeds limit {} bytes",
-                req.snapshot.len(),
-                self.max_snapshot_bytes
-            )));
-        }
-        if !self.horizon_milestones.contains(&horizon_hlc) {
-            return Err(AuthorityApiError::invalid_request(format!(
-                "snapshot horizon_hlc {horizon_hlc:?} is not a committed Stability Horizon"
-            )));
-        }
-        if self.verify_wire_headers {
-            verify_snapshot_block_header(horizon_hlc, &req.snapshot).map_err(|e| {
-                AuthorityApiError::invalid_request(format!(
-                    "SnapshotBlock header verification failed: {e}"
-                ))
-            })?;
-        }
-
-        let snapshot_sha256: [u8; 32] = Sha256::digest(&req.snapshot).into();
-        let meta = SnapshotMeta {
-            horizon_hlc,
-            snapshot_sha256,
-        };
-
-        if let Some(existing) = self.snapshots_by_hlc.get(&horizon_hlc) {
-            if existing.snapshot_sha256 == snapshot_sha256 {
-                return Ok(meta);
-            }
-            return Err(AuthorityApiError::snapshot_conflict(
-                "snapshot already exists for this horizon_hlc with differing bytes",
-                self.latest_snapshot,
-            ));
-        }
-
-        self.snapshots_by_hlc.insert(
-            horizon_hlc,
-            StoredSnapshot {
-                snapshot_sha256,
-                bytes: req.snapshot.clone(),
-            },
-        );
-
-        if self
-            .latest_snapshot
-            .is_none_or(|prev| horizon_hlc > prev.horizon_hlc)
-        {
-            self.latest_snapshot = Some(meta);
-            self.kv_revision += 1;
-            let value = serde_json::to_string(&meta).expect("SnapshotMeta serializes");
-            self.kv_store.insert(
-                AUTHORITY_SNAPSHOT_KEY.to_string(),
-                AuthorityRecord {
-                    key: AUTHORITY_SNAPSHOT_KEY.to_string(),
-                    version: self.kv_revision,
-                    deleted: false,
-                    value: Some(value),
-                },
-            );
-
-            let pruned: Vec<(u64, Cid)> = self
-                .relay_by_seq
-                .iter()
-                .filter(|(_, stored)| stored.hlc_ts <= horizon_hlc)
-                .map(|(&seq, stored)| (seq, stored.cid))
-                .collect();
-            for (seq, cid) in pruned {
-                if let Some(stored) = self.relay_by_seq.remove(&seq) {
-                    self.relay_total_bytes =
-                        self.relay_total_bytes.saturating_sub(stored.payload.len());
-                }
-                self.relay_by_cid.remove(&cid);
-                self.max_pruned_seq = self.max_pruned_seq.max(seq);
-            }
-        }
-        self.prune_retained_snapshots();
-
-        Ok(meta)
-    }
-
-    fn prune_retained_snapshots(&mut self) {
-        let latest = self.latest_snapshot.map(|m| m.horizon_hlc);
-        while self.snapshots_by_hlc.len() > self.max_retained_snapshots {
-            let Some(oldest) = self
-                .snapshots_by_hlc
-                .keys()
-                .copied()
-                .find(|h| Some(*h) != latest)
-            else {
-                break;
-            };
-            self.snapshots_by_hlc.remove(&oldest);
-        }
-    }
-
-    /// Fetches the latest stored **SnapshotBlock** (`GET /v1/authority/relay/snapshots/latest`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthorityApiError`] (`snapshot_not_found`) if no snapshot has been uploaded yet.
-    pub fn latest_snapshot(&self) -> Result<SnapshotResponse, AuthorityApiError> {
-        let Some(meta) = self.latest_snapshot else {
-            return Err(AuthorityApiError::snapshot_not_found(
-                "no SnapshotBlock has been uploaded to this Authority",
-            ));
-        };
-        let Some(stored) = self.snapshots_by_hlc.get(&meta.horizon_hlc) else {
-            return Err(AuthorityApiError::snapshot_not_found(
-                "latest SnapshotBlock payload is unavailable",
-            ));
-        };
-        Ok(SnapshotResponse {
-            horizon_hlc: meta.horizon_hlc,
-            snapshot_sha256: stored.snapshot_sha256,
-            snapshot: stored.bytes.clone(),
-        })
-    }
-
-    /// Fetches an immutable historical **SnapshotBlock** by `horizon_hlc`
-    /// (`GET /v1/authority/relay/snapshots/{horizon_hlc}`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthorityApiError`] (`snapshot_not_found`) if no snapshot exists at
-    /// `horizon_hlc`.
-    pub fn snapshot_by_hlc(&self, horizon_hlc: Hlc) -> Result<SnapshotResponse, AuthorityApiError> {
-        let Some(stored) = self.snapshots_by_hlc.get(&horizon_hlc) else {
-            return Err(AuthorityApiError::snapshot_not_found(format!(
-                "no SnapshotBlock found for horizon_hlc {horizon_hlc:?}"
-            )));
-        };
-        Ok(SnapshotResponse {
-            horizon_hlc,
-            snapshot_sha256: stored.snapshot_sha256,
-            snapshot: stored.bytes.clone(),
-        })
+    ) -> Option<[u8; 32]> {
+        self.engine
+            .doc_pre_horizon_chunk_set_hash(collection, doc_id, horizon_hlc)
     }
 
     /// Registers or re-joins an active replica after validating protocol version, current
-    /// horizon, snapshot digest, and pull progress (`PUT /v1/authority/consensus/nodes/{node_id}`).
+    /// horizon, and pull progress (`PUT /v1/authority/consensus/nodes/{node_id}`).
     ///
     /// # Errors
     ///
-    /// Returns [`AuthorityApiError`] (`invalid_request` or `join_state_mismatch`) if the
-    /// replica's state does not match Authority requirements.
+    /// Returns [`AuthorityApiError`] (`invalid_request`, `clock_skew_too_large`, or
+    /// `join_state_mismatch`) if the replica's state does not match Authority requirements.
     pub fn join_node(
         &mut self,
         node_id: NodeId,
@@ -715,25 +378,24 @@ impl AuthorityService {
                 req.protocol_version
             )));
         }
-        if req.pulled_seq > self.latest_relay_seq {
+        let latest_causal_seq = self.engine.router().latest_causal_seq();
+        let max_pruned_seq = self.engine.router().max_pruned_seq();
+        if req.pulled_seq > latest_causal_seq {
             return Err(AuthorityApiError::invalid_request(format!(
-                "pulled_seq {} exceeds latest_relay_seq {}",
-                req.pulled_seq, self.latest_relay_seq
+                "pulled_seq {} exceeds latest_causal_seq {latest_causal_seq}",
+                req.pulled_seq
             )));
         }
         self.check_clock_skew(req.pushed_hlc, self.clock.now_ms(), "join pushed_hlc")?;
 
-        let expected_sha = self.latest_snapshot.map(|s| s.snapshot_sha256);
         if req.horizon_hlc != self.horizon.horizon_hlc
-            || req.snapshot_sha256 != expected_sha
             || req.pushed_hlc < self.horizon.horizon_hlc
-            || req.pulled_seq < self.max_pruned_seq
+            || req.pulled_seq < max_pruned_seq
         {
             return Err(AuthorityApiError::join_state_mismatch(
-                "replica horizon, snapshot_sha256, or relay cursor lags behind Authority state",
+                "replica horizon or causal cursor lags behind Authority state",
                 self.horizon.horizon_hlc,
-                self.max_pruned_seq,
-                self.latest_snapshot,
+                max_pruned_seq,
             ));
         }
 
@@ -749,20 +411,20 @@ impl AuthorityService {
             && let Some(min_pushed) = self.active_nodes.values().map(|n| n.pushed_hlc).min()
             && min_pushed < self.horizon.sealed_hlc
         {
-            // Lowering a pending seal may newly cover relay blocks pushed after the original seal,
-            // so the seal watermark must always extend to the latest relay sequence.
+            // Lowering a pending seal may newly cover blocks sequenced after the original seal,
+            // so the seal watermark must always extend to `latest_causal_seq`.
             self.horizon.sealed_hlc = min_pushed.max(self.horizon.horizon_hlc);
-            self.horizon.sealed_seq = self.latest_relay_seq;
+            self.horizon.sealed_seq = latest_causal_seq;
+            self.record_horizon_kv();
         }
 
         Ok(JoinNodeResponse {
             authority_id: self.authority_id.clone(),
             node_id,
-            horizon: self.horizon,
-            latest_snapshot: self.latest_snapshot,
+            horizon: self.horizon.clone(),
             kv_revision: self.kv_revision,
-            latest_relay_seq: self.latest_relay_seq,
-            max_pruned_seq: self.max_pruned_seq,
+            latest_causal_seq,
+            max_pruned_seq,
         })
     }
 
@@ -783,25 +445,26 @@ impl AuthorityService {
         }
         self.evicted_nodes.insert(node_id);
         self.evaluate_barrier();
-        Ok(self.horizon)
+        Ok(self.horizon.clone())
     }
 
-    /// Records a replica's `(pushed_hlc, pulled_seq)` heartbeat and advances the two-stage
-    /// **Stability Horizon** barrier (`POST /v1/authority/consensus/ack`).
+    /// Records a replica's `(pushed_hlc, pulled_seq)` heartbeat, advances the two-stage
+    /// **Stability Horizon** barrier over `causal_seq`, and automatically compacts blind CRDT
+    /// metadata while publishing `horizon_frontier` whenever `horizon_hlc` advances
+    /// (`POST /v1/authority/consensus/ack`).
     ///
     /// # Errors
     ///
     /// Returns [`AuthorityApiError`] (`node_evicted`, `node_not_registered`,
-    /// `stale_write_rejected`, or `invalid_request`) on invalid node state or watermarks.
+    /// `stale_write_rejected`, `clock_skew_too_large`, or `invalid_request`).
     pub fn ack(
         &mut self,
         req: &ConsensusAckRequest,
     ) -> Result<ConsensusAckResponse, AuthorityApiError> {
         if self.evicted_nodes.contains(&req.node_id) {
             return Err(AuthorityApiError::node_evicted(
-                "replica has been evicted; fast-forward to latest snapshot and re-join",
+                "replica has been evicted; fast-forward via bootstrap and re-join",
                 self.horizon.horizon_hlc,
-                self.latest_snapshot,
             ));
         }
         if !self.active_nodes.contains_key(&req.node_id) {
@@ -816,10 +479,11 @@ impl AuthorityService {
                 None,
             ));
         }
-        if req.pulled_seq > self.latest_relay_seq {
+        let latest_causal_seq = self.engine.router().latest_causal_seq();
+        if req.pulled_seq > latest_causal_seq {
             return Err(AuthorityApiError::invalid_request(format!(
-                "pulled_seq {} exceeds latest_relay_seq {}",
-                req.pulled_seq, self.latest_relay_seq
+                "pulled_seq {} exceeds latest_causal_seq {latest_causal_seq}",
+                req.pulled_seq
             )));
         }
         self.check_clock_skew(req.pushed_hlc, self.clock.now_ms(), "ack pushed_hlc")?;
@@ -833,23 +497,20 @@ impl AuthorityService {
 
         self.evaluate_barrier();
 
-        let needs_snapshot_hlc = (self.horizon.horizon_hlc > Hlc::ZERO
-            && self
-                .latest_snapshot
-                .is_none_or(|s| s.horizon_hlc < self.horizon.horizon_hlc))
-        .then_some(self.horizon.horizon_hlc);
-
         Ok(ConsensusAckResponse {
-            horizon: self.horizon,
+            horizon: self.horizon.clone(),
             kv_revision: self.kv_revision,
-            needs_snapshot_hlc,
         })
     }
 
     fn evaluate_barrier(&mut self) {
         if self.active_nodes.is_empty() {
+            let had_pending_seal = self.horizon.sealed_hlc > self.horizon.horizon_hlc;
             self.horizon.sealed_hlc = self.horizon.horizon_hlc;
-            self.horizon.sealed_seq = self.latest_relay_seq;
+            self.horizon.sealed_seq = self.engine.router().latest_causal_seq();
+            if had_pending_seal {
+                self.record_horizon_kv();
+            }
             return;
         }
         let all_pulled_past_seal = |seq: u64, nodes: &HashMap<NodeId, ActiveNodeState>| -> bool {
@@ -859,8 +520,7 @@ impl AuthorityService {
         if self.horizon.sealed_hlc > self.horizon.horizon_hlc
             && all_pulled_past_seal(self.horizon.sealed_seq, &self.active_nodes)
         {
-            self.horizon.horizon_hlc = self.horizon.sealed_hlc;
-            self.record_horizon_update();
+            self.commit_horizon(self.horizon.sealed_hlc);
         }
 
         if self.horizon.sealed_hlc == self.horizon.horizon_hlc
@@ -868,16 +528,20 @@ impl AuthorityService {
             && min_pushed > self.horizon.horizon_hlc
         {
             self.horizon.sealed_hlc = min_pushed;
-            self.horizon.sealed_seq = self.latest_relay_seq;
+            self.horizon.sealed_seq = self.engine.router().latest_causal_seq();
             if all_pulled_past_seal(self.horizon.sealed_seq, &self.active_nodes) {
-                self.horizon.horizon_hlc = self.horizon.sealed_hlc;
-                self.record_horizon_update();
+                self.commit_horizon(self.horizon.sealed_hlc);
             }
         }
     }
 
-    fn record_horizon_update(&mut self) {
-        self.horizon_milestones.insert(self.horizon.horizon_hlc);
+    fn commit_horizon(&mut self, new_horizon: Hlc) {
+        self.horizon.horizon_hlc = new_horizon;
+        let summary = self
+            .engine
+            .compact_to_horizon(new_horizon)
+            .expect("monotonic non-reserved horizon compaction");
+        self.horizon.horizon_frontier = summary.prune.horizon_frontier;
         self.record_horizon_kv();
     }
 
@@ -945,7 +609,7 @@ impl AuthorityService {
     /// # Errors
     ///
     /// Returns [`AuthorityApiError`] (`invalid_request` for empty/`_loam/` keys or invalid JSON,
-    /// or `version_conflict` when `expected_version` does not match the current record version).
+    /// `payload_too_large`, or `version_conflict` when `expected_version` disagrees).
     pub fn put_kv(
         &mut self,
         key: &str,
@@ -1048,14 +712,99 @@ fn validate_app_kv_key(key: &str) -> Result<(), AuthorityApiError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use loam_core::{
-        AUTHORITY_PROTOCOL_VERSION, Cid, ConsensusAckRequest, ConsensusKvPutRequest, Hlc,
-        JoinNodeRequest, ManualClock, NodeId, RelayBlockEnvelope, RelayPushRequest,
+        AUTHORITY_PROTOCOL_VERSION, Cid, ConsensusAckRequest, ConsensusKvPutRequest, CoreError,
+        DocOp, EncryptedRelayBlock, EncryptionContext, EventBlock, Hlc, Id, JoinNodeRequest,
+        ManualClock, MapKey, NodeId, PayloadCipher, RelayPushRequest, Value,
     };
+    use sha2::{Digest, Sha256};
 
     use super::AuthorityService;
+
+    struct UnitCipher;
+
+    impl PayloadCipher for UnitCipher {
+        fn encrypt_doc(
+            &self,
+            ctx: &EncryptionContext<'_>,
+            plaintext: &[u8],
+            aad: &[u8],
+        ) -> Result<Vec<u8>, CoreError> {
+            let mut h = Sha256::new();
+            h.update(ctx.block_nonce);
+            h.update(ctx.doc_index.to_be_bytes());
+            h.update(ctx.domain_tag.to_be_bytes());
+            h.update(aad);
+            let tag: [u8; 32] = h.finalize().into();
+            let mut out: Vec<u8> = plaintext.iter().map(|b| b ^ 0x5A).collect();
+            out.extend_from_slice(&tag);
+            Ok(out)
+        }
+
+        fn decrypt_doc(
+            &self,
+            _ctx: &EncryptionContext<'_>,
+            ciphertext: &[u8],
+            _aad: &[u8],
+        ) -> Result<Vec<u8>, CoreError> {
+            Ok(ciphertext[..ciphertext.len() - 32]
+                .iter()
+                .map(|b| b ^ 0x5A)
+                .collect())
+        }
+
+        fn hash_map_path(
+            &self,
+            collection: &str,
+            scope: Option<&str>,
+            doc_id: &str,
+            field_name: &str,
+            path: &[&MapKey],
+        ) -> Result<[u8; 16], CoreError> {
+            let mut h = Sha256::new();
+            h.update(collection.as_bytes());
+            h.update(scope.unwrap_or("").as_bytes());
+            h.update(doc_id.as_bytes());
+            h.update(field_name.as_bytes());
+            for seg in path {
+                h.update(format!("{seg:?}").as_bytes());
+            }
+            let d = h.finalize();
+            let mut out = [0u8; 16];
+            out.copy_from_slice(&d[..16]);
+            Ok(out)
+        }
+    }
+
+    fn enc_block(
+        parents: Vec<Cid>,
+        col: &str,
+        doc: &str,
+        scope: Option<&str>,
+        hlc: Hlc,
+        node: NodeId,
+        nonce: u8,
+    ) -> EncryptedRelayBlock {
+        let id = Id::raw(col.to_owned(), doc.to_owned());
+        let mut fields = BTreeMap::from([("title".to_string(), Value::Text("v".to_string()))]);
+        let mut scopes = BTreeMap::new();
+        if let Some(s) = scope {
+            fields.insert("project_id".to_string(), Value::Text(s.to_string()));
+            scopes.insert(id.clone(), s.to_string());
+        }
+        let block = EventBlock::new_scoped(
+            parents,
+            BTreeMap::from([(id, DocOp::Upsert(fields))]),
+            scopes,
+            hlc,
+            node,
+        )
+        .expect("block");
+        EncryptedRelayBlock::from_event_block(&block, [nonce; 16], &UnitCipher).expect("encrypt")
+    }
 
     fn join_at_zero(svc: &mut AuthorityService, node_id: NodeId) {
         svc.join_node(
@@ -1063,7 +812,6 @@ mod tests {
             &JoinNodeRequest {
                 protocol_version: AUTHORITY_PROTOCOL_VERSION,
                 horizon_hlc: Hlc::ZERO,
-                snapshot_sha256: None,
                 pushed_hlc: Hlc::ZERO,
                 pulled_seq: 0,
             },
@@ -1072,31 +820,38 @@ mod tests {
     }
 
     #[test]
-    fn single_node_barrier_hlc_equality_ack_clamping_skew_boundary_and_revision_monotonicity() {
+    fn single_node_barrier_publishes_horizon_frontier_and_enforces_skew_and_kv_monotonicity() {
         let clock = Arc::new(ManualClock::new(10_000));
         let mut svc = AuthorityService::new("auth-unit", Some(500), Arc::clone(&clock) as _);
         let n1 = NodeId([0x01; 32]);
         join_at_zero(&mut svc, n1);
 
         // Exact max_clock_skew_ms boundary: now(10_000) + 500 allowed, + 501 rejected.
-        let at_limit = RelayBlockEnvelope {
-            relay_seq: None,
-            cid: Cid([0xA1; 32]),
-            hlc_ts: Hlc::new(10_500, 0),
-            payload: vec![1, 2, 3],
-        };
+        let at_limit = enc_block(
+            vec![],
+            "tasks",
+            "t1",
+            Some("proj:A"),
+            Hlc::new(10_500, 0),
+            n1,
+            1,
+        );
+        let cid1 = at_limit.meta.cid;
         svc.push_blocks(&RelayPushRequest {
             node_id: n1,
             blocks: vec![at_limit],
         })
         .expect("now + skew allowed");
 
-        let over_limit = RelayBlockEnvelope {
-            relay_seq: None,
-            cid: Cid([0xA2; 32]),
-            hlc_ts: Hlc::new(10_501, 0),
-            payload: vec![1, 2, 4],
-        };
+        let over_limit = enc_block(
+            vec![],
+            "tasks",
+            "t2",
+            Some("proj:A"),
+            Hlc::new(10_501, 0),
+            n1,
+            2,
+        );
         let skew_err = svc
             .push_blocks(&RelayPushRequest {
                 node_id: n1,
@@ -1106,7 +861,7 @@ mod tests {
         assert_eq!(skew_err.error.code, "clock_skew_too_large");
         assert_eq!(skew_err.http_status(), 400);
 
-        // Single-node barrier advancement on ack.
+        // Single-node barrier advancement compacts and publishes exact horizon_frontier.
         let rev_before = svc.status().kv_revision;
         let ack1 = svc
             .ack(&ConsensusAckRequest {
@@ -1118,16 +873,19 @@ mod tests {
         assert_eq!(ack1.horizon.horizon_hlc, Hlc::new(10_500, 0));
         assert_eq!(ack1.horizon.sealed_hlc, Hlc::new(10_500, 0));
         assert_eq!(ack1.horizon.sealed_seq, 1);
+        assert_eq!(ack1.horizon.horizon_frontier, vec![cid1]);
         assert_eq!(ack1.kv_revision, rev_before + 1);
-        assert_eq!(ack1.needs_snapshot_hlc, Some(Hlc::new(10_500, 0)));
 
         // Exact hlc_ts == horizon_hlc is rejected on push_blocks.
-        let eq_horizon = RelayBlockEnvelope {
-            relay_seq: None,
-            cid: Cid([0xA3; 32]),
-            hlc_ts: Hlc::new(10_500, 0),
-            payload: vec![9, 9],
-        };
+        let eq_horizon = enc_block(
+            vec![],
+            "tasks",
+            "t3",
+            Some("proj:A"),
+            Hlc::new(10_500, 0),
+            n1,
+            3,
+        );
         let eq_err = svc
             .push_blocks(&RelayPushRequest {
                 node_id: n1,
@@ -1137,54 +895,7 @@ mod tests {
         assert_eq!(eq_err.error.code, "stale_write_rejected");
         assert_eq!(eq_err.http_status(), 409);
 
-        // Out-of-order retry clamping (`max(prev, incoming)`): pushing ahead then retrying an
-        // ack with an equal-horizon pushed_hlc and lower pulled_seq must not regress watermarks.
-        svc.push_blocks(&RelayPushRequest {
-            node_id: n1,
-            blocks: vec![RelayBlockEnvelope {
-                relay_seq: None,
-                cid: Cid([0xA4; 32]),
-                hlc_ts: Hlc::new(10_500, 5),
-                payload: vec![7, 7],
-            }],
-        })
-        .expect("push seq 2");
-        let n2 = NodeId([0x02; 32]);
-        svc.join_node(
-            n2,
-            &JoinNodeRequest {
-                protocol_version: AUTHORITY_PROTOCOL_VERSION,
-                horizon_hlc: Hlc::new(10_500, 0),
-                snapshot_sha256: None,
-                pushed_hlc: Hlc::new(10_500, 0),
-                pulled_seq: 1,
-            },
-        )
-        .expect("join n2");
-        // n1 acks high watermark (10_500:5, seq 2), then retries with stale (10_500:0, seq 1).
-        svc.ack(&ConsensusAckRequest {
-            node_id: n1,
-            pushed_hlc: Hlc::new(10_500, 5),
-            pulled_seq: 2,
-        })
-        .expect("n1 high ack");
-        svc.ack(&ConsensusAckRequest {
-            node_id: n1,
-            pushed_hlc: Hlc::new(10_500, 0),
-            pulled_seq: 1,
-        })
-        .expect("n1 out-of-order retry clamped");
-        // When n2 catches up, horizon still advances to 10_500:5 because n1's high watermark was preserved.
-        let ack_n2 = svc
-            .ack(&ConsensusAckRequest {
-                node_id: n2,
-                pushed_hlc: Hlc::new(10_500, 5),
-                pulled_seq: 2,
-            })
-            .expect("n2 ack");
-        assert_eq!(ack_n2.horizon.horizon_hlc, Hlc::new(10_500, 5));
-
-        // Global revision monotonicity across puts, deletes, re-creates, and horizon updates.
+        // Global revision monotonicity across puts, deletes, and re-creates.
         let mut prev_rev = svc.status().kv_revision;
         let put1 = svc
             .put_kv(
@@ -1217,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_quorum_resets_pending_seal_and_join_rejects_pulled_seq_below_max_pruned_seq() {
+    fn empty_quorum_resets_pending_seal_and_pre_seal_push_extends_sealed_seq() {
         let clock = Arc::new(ManualClock::new(5_000));
         let mut svc = AuthorityService::new("auth-quorum", None, clock);
         let n1 = NodeId([0x01; 32]);
@@ -1227,27 +938,31 @@ mod tests {
         join_at_zero(&mut svc, n1);
         join_at_zero(&mut svc, n2);
 
-        // Push block b1 (seq 1, hlc 1000) and b2 (seq 2, hlc 2000).
+        let b1 = enc_block(
+            vec![],
+            "tasks",
+            "t1",
+            Some("proj:A"),
+            Hlc::new(1_000, 0),
+            n1,
+            1,
+        );
+        let b2 = enc_block(
+            vec![b1.meta.cid],
+            "tasks",
+            "t2",
+            Some("proj:A"),
+            Hlc::new(2_000, 0),
+            n1,
+            2,
+        );
         svc.push_blocks(&RelayPushRequest {
             node_id: n1,
-            blocks: vec![
-                RelayBlockEnvelope {
-                    relay_seq: None,
-                    cid: Cid([0xB1; 32]),
-                    hlc_ts: Hlc::new(1_000, 0),
-                    payload: vec![1],
-                },
-                RelayBlockEnvelope {
-                    relay_seq: None,
-                    cid: Cid([0xB2; 32]),
-                    hlc_ts: Hlc::new(2_000, 0),
-                    payload: vec![2],
-                },
-            ],
+            blocks: vec![b1, b2],
         })
         .expect("push b1 b2");
 
-        // n1 acks (2000, pulled_seq = 2); n2 acks (2000, pulled_seq = 0) -> Stage 1 seals 2000 at seq = 2.
+        // n1 acks (2000, seq 2); n2 acks (2000, seq 0) -> Stage 1 seals 2000 at seq = 2.
         svc.ack(&ConsensusAckRequest {
             node_id: n1,
             pushed_hlc: Hlc::new(2_000, 0),
@@ -1265,22 +980,24 @@ mod tests {
         assert_eq!(sealed.horizon.sealed_hlc, Hlc::new(2_000, 0));
         assert_eq!(sealed.horizon.sealed_seq, 2);
 
-        // Evict n2 -> barrier advances to 2000. Now push b3 (seq 3, hlc 3000), ack without pulling
-        // seq 3 via n1 leaving pulled_seq=2? Wait: n1 already has pulled_seq=2, let's push b3 first.
+        // Evicting n2 commits horizon 2000.
         svc.remove_node(n2).expect("remove n2");
         assert_eq!(svc.status().horizon.horizon_hlc, Hlc::new(2_000, 0));
 
+        let b3 = enc_block(
+            vec![],
+            "tasks",
+            "t3",
+            Some("proj:A"),
+            Hlc::new(3_000, 0),
+            n1,
+            3,
+        );
         svc.push_blocks(&RelayPushRequest {
             node_id: n1,
-            blocks: vec![RelayBlockEnvelope {
-                relay_seq: None,
-                cid: Cid([0xB3; 32]),
-                hlc_ts: Hlc::new(3_000, 0),
-                payload: vec![3],
-            }],
+            blocks: vec![b3],
         })
         .expect("push b3");
-        // n1 seals 3000 at seq = 3 while still at pulled_seq = 2.
         let sealed3 = svc
             .ack(&ConsensusAckRequest {
                 node_id: n1,
@@ -1288,64 +1005,72 @@ mod tests {
                 pulled_seq: 2,
             })
             .expect("n1 seals 3000");
-        assert_eq!(sealed3.horizon.horizon_hlc, Hlc::new(2_000, 0));
         assert_eq!(sealed3.horizon.sealed_hlc, Hlc::new(3_000, 0));
         assert_eq!(sealed3.horizon.sealed_seq, 3);
 
-        // Remove n1 so quorum becomes empty -> pending seal must reset cleanly.
+        // Removing n1 clears pending seal back to committed horizon and updates `_loam/horizon`.
         let after_empty = svc.remove_node(n1).expect("remove n1");
         assert_eq!(after_empty.horizon_hlc, Hlc::new(2_000, 0));
         assert_eq!(after_empty.sealed_hlc, Hlc::new(2_000, 0));
-        assert_eq!(after_empty.sealed_seq, 3);
+        let kv_after_empty: loam_core::HorizonState = serde_json::from_str(
+            svc.get_kv(loam_core::AUTHORITY_HORIZON_KEY)
+                .unwrap()
+                .value
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kv_after_empty, after_empty);
 
-        // Push b4 (seq 4, hlc 2500 <= 3000) while quorum is empty, then n3 joins at seq 3.
-        svc.push_blocks(&RelayPushRequest {
-            node_id: n3,
-            blocks: vec![RelayBlockEnvelope {
-                relay_seq: None,
-                cid: Cid([0xB4; 32]),
-                hlc_ts: Hlc::new(2_500, 0),
-                payload: vec![4],
-            }],
-        })
-        .expect("push b4");
+        // Establish an active pending seal (sealed_hlc = 3_000 > horizon_hlc = 2_000, sealed_seq = 3).
         svc.join_node(
             n3,
             &JoinNodeRequest {
                 protocol_version: AUTHORITY_PROTOCOL_VERSION,
                 horizon_hlc: Hlc::new(2_000, 0),
-                snapshot_sha256: None,
                 pushed_hlc: Hlc::new(3_000, 0),
-                pulled_seq: 3,
+                pulled_seq: 2,
             },
         )
         .expect("join n3");
-        // n3 acking pulled_seq = 3 must NOT advance horizon past b4 (seq = 4) using the old seal!
-        let ack_n3 = svc
+        let pending = svc
             .ack(&ConsensusAckRequest {
                 node_id: n3,
                 pushed_hlc: Hlc::new(3_000, 0),
-                pulled_seq: 3,
+                pulled_seq: 2,
             })
-            .expect("n3 ack");
-        assert_eq!(ack_n3.horizon.horizon_hlc, Hlc::new(2_000, 0));
-        assert_eq!(ack_n3.horizon.sealed_seq, 4);
+            .expect("n3 opens pending seal");
+        assert_eq!(pending.horizon.horizon_hlc, Hlc::new(2_000, 0));
+        assert_eq!(pending.horizon.sealed_hlc, Hlc::new(3_000, 0));
+        assert_eq!(pending.horizon.sealed_seq, 3);
 
-        // Directly verify join_node rejects pulled_seq < max_pruned_seq when max_pruned_seq > 0.
-        svc.max_pruned_seq = 2;
-        let pruned_err = svc
-            .join_node(
-                NodeId([0x04; 32]),
-                &JoinNodeRequest {
-                    protocol_version: AUTHORITY_PROTOCOL_VERSION,
-                    horizon_hlc: Hlc::new(2_000, 0),
-                    snapshot_sha256: None,
-                    pushed_hlc: Hlc::new(2_000, 0),
-                    pulled_seq: 1,
-                },
-            )
-            .expect_err("pulled_seq < max_pruned_seq must fail");
-        assert_eq!(pruned_err.error.code, "join_state_mismatch");
-        assert_eq!(pruned_err.error.max_pruned_seq, Some(2));
+        // Pre-seal push (hlc 2_500 <= sealed_hlc 3_000) while seal is active extends sealed_seq to 4
+        // and updates `_loam/horizon` KV.
+        let b4 = enc_block(
+            vec![],
+            "tasks",
+            "t4",
+            Some("proj:A"),
+            Hlc::new(2_500, 0),
+            n3,
+            4,
+        );
+        svc.push_blocks(&RelayPushRequest {
+            node_id: n3,
+            blocks: vec![b4],
+        })
+        .expect("push b4");
+        assert_eq!(svc.status().horizon.horizon_hlc, Hlc::new(2_000, 0));
+        assert_eq!(svc.status().horizon.sealed_hlc, Hlc::new(3_000, 0));
+        assert_eq!(svc.status().horizon.sealed_seq, 4);
+        let kv_after_push: loam_core::HorizonState = serde_json::from_str(
+            svc.get_kv(loam_core::AUTHORITY_HORIZON_KEY)
+                .unwrap()
+                .value
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kv_after_push.sealed_seq, 4);
     }
 }

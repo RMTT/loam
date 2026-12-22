@@ -6,8 +6,7 @@ use std::sync::Arc;
 use loam_core::codec::{decode_parents, encode_parents};
 use loam_core::{
     AUTHORITY_HORIZON_KEY, Cid, CoreError, DocOp, EventBlock, Hlc, HorizonState, LwwStamp, NodeId,
-    SnapshotBlock, SyncFilter, SyncMode, Value, decode_event_block, decode_snapshot_block,
-    encode_event_block,
+    SyncFilter, SyncMode, Value, decode_event_block, encode_event_block,
 };
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -739,14 +738,6 @@ pub(crate) fn init_internal_tables(
                 value TEXT
             ) STRICT, WITHOUT ROWID;
 
-            CREATE TABLE IF NOT EXISTS _loam_snapshots (
-                horizon_hlc BLOB PRIMARY KEY NOT NULL,
-                snapshot_sha256 BLOB NOT NULL,
-                frontier_blob BLOB NOT NULL,
-                anchors_blob BLOB NOT NULL,
-                snapshot_blob BLOB
-            ) STRICT;
-
             CREATE TABLE IF NOT EXISTS _loam_rejected_log (
                 cid BLOB PRIMARY KEY NOT NULL,
                 hlc_ts BLOB NOT NULL,
@@ -1272,57 +1263,6 @@ pub(crate) fn load_history_blocks(conn: &Connection) -> Result<Vec<EventBlock>, 
     Ok(blocks)
 }
 
-pub(crate) fn load_history_blocks_after_hlc(
-    conn: &Connection,
-    horizon_hlc: Hlc,
-) -> Result<Vec<EventBlock>, LoamError> {
-    let mut stmt = conn.prepare(
-        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
-         FROM _loam_history_log h
-         JOIN _loam_peers p ON p.peer_id = h.peer_id
-         WHERE h.hlc_ts > ?1 AND h.is_materialized = 1
-         ORDER BY h.hlc_ts ASC, h.cid ASC",
-    )?;
-    let rows = stmt.query_map(
-        params![horizon_hlc.to_bytes().as_slice()],
-        StoredHistoryRow::from_row,
-    )?;
-
-    let mut blocks = Vec::new();
-    for item in rows {
-        let (block, _) = decode_history_row(item?)?;
-        blocks.push(block);
-    }
-    Ok(blocks)
-}
-
-pub(crate) fn load_history_blocks_after_hlc_limit(
-    conn: &Connection,
-    after_hlc: Hlc,
-    limit: usize,
-) -> Result<Vec<EventBlock>, LoamError> {
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare(
-        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
-         FROM _loam_history_log h
-         JOIN _loam_peers p ON p.peer_id = h.peer_id
-         WHERE h.hlc_ts > ?1 AND h.is_materialized = 1
-         ORDER BY h.hlc_ts ASC, h.cid ASC
-         LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(
-        params![after_hlc.to_bytes().as_slice(), limit_i64],
-        StoredHistoryRow::from_row,
-    )?;
-
-    let mut blocks = Vec::new();
-    for item in rows {
-        let (block, _) = decode_history_row(item?)?;
-        blocks.push(block);
-    }
-    Ok(blocks)
-}
-
 pub(crate) fn load_history_blocks_since(
     conn: &Connection,
     remote_frontier: &[Cid],
@@ -1478,14 +1418,6 @@ pub(crate) fn load_max_persisted_hlc(conn: &Connection) -> Result<Hlc, LoamError
         .max(load_last_compacted_hlc(conn)?)
         .max(load_last_cut_hlc(conn)?);
 
-    let max_snap_blob: Option<Vec<u8>> =
-        conn.query_row("SELECT MAX(horizon_hlc) FROM _loam_snapshots", [], |r| {
-            r.get(0)
-        })?;
-    if let Some(bytes) = max_snap_blob {
-        max_hlc = max_hlc.max(Hlc::from_slice(&bytes)?);
-    }
-
     let raw_horizon: Option<Option<String>> = conn
         .query_row(
             "SELECT value FROM _loam_authority WHERE key = ?1 AND deleted = 0",
@@ -1500,37 +1432,6 @@ pub(crate) fn load_max_persisted_hlc(conn: &Connection) -> Result<Hlc, LoamError
     }
 
     Ok(max_hlc)
-}
-
-pub(crate) fn load_stable_materialized_blocks_in_range(
-    conn: &Connection,
-    after_hlc_exclusive: Hlc,
-    up_to_hlc_inclusive: Hlc,
-) -> Result<Vec<EventBlock>, LoamError> {
-    let mut stmt = conn.prepare(
-        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
-         FROM _loam_history_log h
-         JOIN _loam_peers p ON p.peer_id = h.peer_id
-         WHERE h.hlc_ts > ?1
-           AND h.hlc_ts <= ?2
-           AND h.is_stable = 1
-           AND h.is_materialized = 1
-         ORDER BY h.hlc_ts ASC, h.cid ASC",
-    )?;
-    let rows = stmt.query_map(
-        params![
-            after_hlc_exclusive.to_bytes().as_slice(),
-            up_to_hlc_inclusive.to_bytes().as_slice(),
-        ],
-        StoredHistoryRow::from_row,
-    )?;
-
-    let mut blocks = Vec::new();
-    for item in rows {
-        let (block, _) = decode_history_row(item?)?;
-        blocks.push(block);
-    }
-    Ok(blocks)
 }
 
 pub(crate) fn upsert_collection_schema(
@@ -1711,85 +1612,6 @@ pub(crate) fn save_compacted_cids(
     upsert_meta_bytes(conn, key, &blob)
 }
 
-pub(crate) fn upsert_snapshot_row(
-    conn: &Connection,
-    horizon_hlc: Hlc,
-    sha256: [u8; 32],
-    frontier: &[Cid],
-    anchors: &[Cid],
-    snapshot_blob: Option<&[u8]>,
-) -> Result<(), LoamError> {
-    let frontier_blob = encode_parents(frontier)?;
-    let anchors_blob = encode_parents(anchors)?;
-    let mut stmt = conn.prepare_cached(
-        "INSERT INTO _loam_snapshots
-         (horizon_hlc, snapshot_sha256, frontier_blob, anchors_blob, snapshot_blob)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(horizon_hlc) DO UPDATE SET
-             snapshot_sha256 = excluded.snapshot_sha256,
-             frontier_blob = excluded.frontier_blob,
-             anchors_blob = excluded.anchors_blob,
-             snapshot_blob = COALESCE(excluded.snapshot_blob, _loam_snapshots.snapshot_blob)",
-    )?;
-    stmt.execute(params![
-        horizon_hlc.to_bytes().as_slice(),
-        sha256.as_slice(),
-        frontier_blob,
-        anchors_blob,
-        snapshot_blob,
-    ])?;
-    Ok(())
-}
-
-pub(crate) fn load_latest_snapshot_up_to(
-    conn: &Connection,
-    horizon_hlc: Hlc,
-) -> Result<Option<(Hlc, SnapshotBlock)>, LoamError> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = conn
-        .query_row(
-            "SELECT horizon_hlc, snapshot_blob
-             FROM _loam_snapshots
-             WHERE horizon_hlc <= ?1 AND snapshot_blob IS NOT NULL
-             ORDER BY horizon_hlc DESC
-             LIMIT 1",
-            params![horizon_hlc.to_bytes().as_slice()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((hlc_bytes, snap_bytes)) = row else {
-        return Ok(None);
-    };
-    let snap_hlc = Hlc::from_slice(&hlc_bytes)?;
-    let block = decode_snapshot_block(&snap_bytes)?;
-    Ok(Some((snap_hlc, block)))
-}
-
-pub(crate) fn load_latest_snapshot_anchors_if_at_least(
-    conn: &Connection,
-    min_horizon: Hlc,
-) -> Result<Vec<Cid>, LoamError> {
-    let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
-        .query_row(
-            "SELECT horizon_hlc, frontier_blob, anchors_blob
-             FROM _loam_snapshots
-             ORDER BY horizon_hlc DESC
-             LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((hlc_bytes, frontier_blob, anchors_blob)) = row else {
-        return Ok(Vec::new());
-    };
-    let snap_hlc = Hlc::from_slice(&hlc_bytes)?;
-    if snap_hlc < min_horizon {
-        return Ok(Vec::new());
-    }
-    let mut out = decode_parents(&frontier_blob)?;
-    out.extend(decode_parents(&anchors_blob)?);
-    Ok(out)
-}
-
 pub(crate) fn load_rejected_blocks_by_cids(
     conn: &Connection,
     cids: &[Cid],
@@ -1908,6 +1730,81 @@ pub(crate) fn load_local_tentative_blocks(
         blocks.push(block);
     }
     Ok(blocks)
+}
+
+pub(crate) fn load_local_unpushed_blocks(
+    conn: &Connection,
+    local_node_id: NodeId,
+    after_hlc: Hlc,
+) -> Result<Vec<EventBlock>, LoamError> {
+    let mut stmt = conn.prepare(
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+         FROM _loam_history_log h
+         JOIN _loam_peers p ON p.peer_id = h.peer_id
+         WHERE p.node_id = ?1 AND h.hlc_ts > ?2 AND h.is_materialized = 1
+         ORDER BY h.hlc_ts ASC, h.cid ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![local_node_id.0.as_slice(), after_hlc.to_bytes().as_slice(),],
+        StoredHistoryRow::from_row,
+    )?;
+    let mut blocks = Vec::new();
+    for item in rows {
+        let (block, _) = decode_history_row(item?)?;
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
+pub(crate) fn load_local_unpushed_blocks_limit(
+    conn: &Connection,
+    local_node_id: NodeId,
+    after_hlc: Hlc,
+    limit: usize,
+) -> Result<Vec<EventBlock>, LoamError> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT h.cid, h.parents_blob, h.ops_blob, h.hlc_ts, p.node_id, h.is_stable
+         FROM _loam_history_log h
+         JOIN _loam_peers p ON p.peer_id = h.peer_id
+         WHERE p.node_id = ?1 AND h.hlc_ts > ?2 AND h.is_materialized = 1
+         ORDER BY h.hlc_ts ASC, h.cid ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            local_node_id.0.as_slice(),
+            after_hlc.to_bytes().as_slice(),
+            limit_i64,
+        ],
+        StoredHistoryRow::from_row,
+    )?;
+    let mut blocks = Vec::new();
+    for item in rows {
+        let (block, _) = decode_history_row(item?)?;
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
+pub(crate) fn has_local_unpushed_blocks(
+    conn: &Connection,
+    local_node_id: NodeId,
+    after_hlc: Hlc,
+) -> Result<bool, LoamError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM _loam_history_log h
+             JOIN _loam_peers p ON p.peer_id = h.peer_id
+             WHERE p.node_id = ?1 AND h.hlc_ts > ?2 AND h.is_materialized = 1
+         )",
+    )?;
+    let exists: i64 = stmt.query_row(
+        params![local_node_id.0.as_slice(), after_hlc.to_bytes().as_slice(),],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
 }
 
 #[cfg(test)]

@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use loam_authority::CausalRouter;
 use loam_core::{
-    Cid, CollectionFilter, CoreError, DocOp, EncryptedRelayBlock, EncryptedRelayPushRequest,
-    EncryptionContext, EventBlock, Hlc, Id, ManualClock, MapKey, NodeId, PayloadCipher,
-    RelayPullRequest, SyncFilter, Value,
+    Cid, CollectionFilter, CoreError, DocOp, EncryptedRelayBlock, EncryptionContext, EventBlock,
+    Hlc, Id, ManualClock, MapKey, NodeId, PayloadCipher, RelayPullRequest, RelayPushRequest,
+    SyncFilter, Value,
 };
 use sha2::{Digest, Sha256};
 
@@ -137,7 +137,7 @@ fn out_of_order_multi_peer_pushes_stage_and_drain_in_strict_causal_seq_order() {
 
     // Push leaf first, then mid, then root.
     let r3 = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: n3,
             blocks: vec![encrypt(&e3, 3)],
         })
@@ -148,7 +148,7 @@ fn out_of_order_multi_peer_pushes_stage_and_drain_in_strict_causal_seq_order() {
     assert_eq!(router.staged_count(), 1);
 
     let r2 = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: n2,
             blocks: vec![encrypt(&e2, 2)],
         })
@@ -158,7 +158,7 @@ fn out_of_order_multi_peer_pushes_stage_and_drain_in_strict_causal_seq_order() {
     assert_eq!(router.staged_count(), 2);
 
     let r1 = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: n1,
             blocks: vec![encrypt(&e1, 1)],
         })
@@ -193,7 +193,7 @@ fn partial_pull_skips_out_of_scope_blocks_and_emits_projected_parents() {
     let e3 = task_block(vec![e2.cid], "t3", "proj:A", "a3", 300, node);
 
     router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&e1, 1), encrypt(&e2, 2), encrypt(&e3, 3)],
         })
@@ -273,7 +273,7 @@ fn multi_doc_slicing_attaches_compact_merkle_proof_and_leaks_zero_unsubscribed_m
     .expect("multi-doc block");
 
     router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&full_block, 7)],
         })
@@ -321,7 +321,7 @@ fn zero_match_partial_pull_advances_next_seq_to_latest_causal_seq() {
     let b1 = task_block(vec![], "b1", "proj:B", "only-b1", 100, node);
     let b2 = task_block(vec![b1.cid], "b2", "proj:B", "only-b2", 200, node);
     router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&b1, 1), encrypt(&b2, 2)],
         })
@@ -349,7 +349,7 @@ fn push_and_pull_validation_rejects_scope_causal_cid_stale_skew_and_unscoped_fil
     let t1 = task_block(vec![], "t1", "proj:A", "init", 500, node);
     let n1 = note_block(vec![], "n1", "hello", 510, node);
     router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&t1, 1), encrypt(&n1, 2)],
         })
@@ -358,7 +358,7 @@ fn push_and_pull_validation_rejects_scope_causal_cid_stale_skew_and_unscoped_fil
     // 1. Immutable scope conflict on existing doc (409 scope_conflict).
     let t1_wrong_scope = task_block(vec![t1.cid], "t1", "proj:B", "steal", 600, node);
     let err = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&t1_wrong_scope, 3)],
         })
@@ -381,7 +381,7 @@ fn push_and_pull_validation_rejects_scope_causal_cid_stale_skew_and_unscoped_fil
     )
     .expect("unscoped task");
     let err = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&t_unscoped, 4)],
         })
@@ -392,7 +392,7 @@ fn push_and_pull_validation_rejects_scope_causal_cid_stale_skew_and_unscoped_fil
     // 3. Causal monotonicity violation (400 causal_violation).
     let t_bad_hlc = task_block(vec![t1.cid], "t2", "proj:A", "backwards", 500, node);
     let err = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&t_bad_hlc, 5)],
         })
@@ -402,7 +402,7 @@ fn push_and_pull_validation_rejects_scope_causal_cid_stale_skew_and_unscoped_fil
 
     // 4. Duplicate with differing nonce/ciphertext (409 cid_conflict) vs idempotent duplicate.
     let dup_ok = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&t1, 1)],
         })
@@ -411,7 +411,7 @@ fn push_and_pull_validation_rejects_scope_causal_cid_stale_skew_and_unscoped_fil
     assert_eq!(dup_ok.accepted_count, 0);
 
     let err = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&t1, 99)],
         })
@@ -422,7 +422,7 @@ fn push_and_pull_validation_rejects_scope_causal_cid_stale_skew_and_unscoped_fil
     // 5. Clock skew violation (400 clock_skew_too_large).
     let too_future = task_block(vec![], "t_future", "proj:A", "future", 1_201, node);
     let err = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&too_future, 6)],
         })
@@ -434,7 +434,7 @@ fn push_and_pull_validation_rejects_scope_causal_cid_stale_skew_and_unscoped_fil
     router.prune_up_to_horizon(Hlc::new(505, 0)).expect("prune");
     let stale = task_block(vec![], "t_stale", "proj:A", "old", 505, node);
     let err = router
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: node,
             blocks: vec![encrypt(&stale, 7)],
         })

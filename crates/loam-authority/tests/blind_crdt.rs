@@ -4,10 +4,9 @@ use std::sync::Arc;
 use loam_authority::{BlindCrdtEngine, ChunkId, compute_chunk_set_hash};
 use loam_core::{
     BootstrapRequest, Cid, CollectionFilter, CompactedDocCheckpointRequest, CoreError,
-    DOMAIN_TAG_CHECKPOINT, DocOp, DocOpMeta, EncryptedRelayBlock, EncryptedRelayPushRequest,
-    EncryptionContext, EventBlock, Hlc, Id, ManualClock, MapKey, NodeId, PayloadCipher, SyncFilter,
-    Value, compute_checkpoint_cid, compute_payload_commitment, encode_doc_op_bytes,
-    seal_doc_payload,
+    DOMAIN_TAG_CHECKPOINT, DocOp, DocOpMeta, EncryptedRelayBlock, EncryptionContext, EventBlock,
+    Hlc, Id, ManualClock, MapKey, NodeId, PayloadCipher, RelayPushRequest, SyncFilter, Value,
+    compute_checkpoint_cid, compute_payload_commitment, encode_doc_op_bytes, seal_doc_payload,
 };
 use sha2::{Digest, Sha256};
 
@@ -107,7 +106,7 @@ fn push(engine: &mut BlindCrdtEngine, block: &EventBlock, nonce_byte: u8) {
     let enc = EncryptedRelayBlock::from_event_block(block, [nonce_byte; 16], &TestCipher)
         .expect("encrypt");
     engine
-        .push_encrypted_blocks(&EncryptedRelayPushRequest {
+        .push_encrypted_blocks(&RelayPushRequest {
             node_id: block.node_id,
             blocks: vec![enc],
         })

@@ -1,13 +1,58 @@
 use std::sync::Arc;
 
 use loam_core::{
-    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AuthorityRecord, Cid, DocOp, EventBlock,
-    FieldType, Fields, Hlc, HorizonState, Id, LoamMap, ManualClock, MapKey, NodeId,
-    RelayBlockEnvelope, RelayPullResponse, Value,
+    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AuthorityRecord, Cid, CoreError, DocOp,
+    EncryptionContext, EventBlock, FieldType, Fields, Hlc, HorizonState, Id, LoamMap, ManualClock,
+    MapKey, NodeId, PayloadCipher, RelayPullResponse, SlicedRelayBlock, Value,
+    generate_random_nonce,
 };
 use loam_db::rusqlite::{Connection, params};
 use loam_db::{CollectionSchema, FieldDef, LoamConfig, LoamDb, LoamError};
 use tempfile::tempdir;
+
+struct TestCipher;
+
+impl PayloadCipher for TestCipher {
+    fn encrypt_doc(
+        &self,
+        _ctx: &EncryptionContext<'_>,
+        plaintext: &[u8],
+        _aad: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        Ok(plaintext.iter().map(|b| b ^ 0x5A).collect())
+    }
+
+    fn decrypt_doc(
+        &self,
+        _ctx: &EncryptionContext<'_>,
+        ciphertext: &[u8],
+        _aad: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
+        Ok(ciphertext.iter().map(|b| b ^ 0x5A).collect())
+    }
+
+    fn hash_map_path(
+        &self,
+        collection: &str,
+        scope: Option<&str>,
+        doc_id: &str,
+        field_name: &str,
+        path: &[&MapKey],
+    ) -> Result<[u8; 16], CoreError> {
+        let mut out = [0u8; 16];
+        for (i, b) in collection
+            .bytes()
+            .chain(scope.unwrap_or("").bytes())
+            .chain(doc_id.bytes())
+            .chain(field_name.bytes())
+            .chain(path.iter().flat_map(|k| format!("{k:?}").into_bytes()))
+            .enumerate()
+        {
+            out[i % 16] ^= b.rotate_left((i % 7) as u32);
+        }
+        Ok(out)
+    }
+}
 
 fn docs_schema() -> CollectionSchema {
     CollectionSchema::new("docs")
@@ -21,9 +66,12 @@ fn authority_handle_reader_sql_guard_pinning_and_leave() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("auth.sqlite");
     let clock = Arc::new(ManualClock::new(1_000));
+    let cipher = Arc::new(TestCipher) as Arc<dyn PayloadCipher>;
     let mut db = LoamDb::open_with_config(
         &db_path,
-        LoamConfig::new(NodeId([0x01; 32])).with_clock(Arc::clone(&clock)),
+        LoamConfig::new(NodeId([0x01; 32]))
+            .with_clock(Arc::clone(&clock))
+            .with_cipher(Arc::clone(&cipher)),
     )
     .expect("open");
     db.register_collection(&docs_schema()).expect("register");
@@ -122,7 +170,7 @@ fn authority_handle_reader_sql_guard_pinning_and_leave() {
         Err(LoamError::UnknownSchemaItem(_))
     ));
 
-    // Persist `authority_last_pulled_seq` via apply_relay_blocks across close/reopen.
+    // Persist `authority_last_pulled_seq` via encrypted apply_relay_blocks across close/reopen.
     let remote_block = EventBlock::new(
         vec![],
         [(
@@ -140,10 +188,22 @@ fn authority_handle_reader_sql_guard_pinning_and_leave() {
         NodeId([0x02; 32]),
     )
     .expect("remote block");
+    let block_nonce = generate_random_nonce();
+    let (meta, ciphertexts) = remote_block
+        .to_encrypted_parts(cipher.as_ref(), block_nonce)
+        .expect("encrypt remote block");
     let pull_resp = RelayPullResponse {
-        blocks: vec![RelayBlockEnvelope::from_event_block(&remote_block).expect("env")],
+        blocks: vec![SlicedRelayBlock {
+            causal_seq: 7,
+            projected_parents: meta.parents.clone(),
+            meta,
+            block_nonce,
+            ciphertexts,
+            merkle_proof: None,
+            compacted_anchors: vec![],
+        }],
         next_seq: 7,
-        latest_relay_seq: 7,
+        latest_causal_seq: 7,
         max_pruned_seq: 0,
         has_more: false,
     };
@@ -162,7 +222,9 @@ fn authority_handle_reader_sql_guard_pinning_and_leave() {
 
     let mut reopened = LoamDb::open_with_config(
         &db_path,
-        LoamConfig::new(NodeId([0x01; 32])).with_clock(Arc::clone(&clock)),
+        LoamConfig::new(NodeId([0x01; 32]))
+            .with_clock(Arc::clone(&clock))
+            .with_cipher(Arc::clone(&cipher)),
     )
     .expect("reopen");
     assert_eq!(reopened.authority().last_pulled_seq().unwrap(), 7);
@@ -203,20 +265,19 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
     let clock = Arc::new(ManualClock::new(1_000));
     let mut db = LoamDb::open_with_config(
         &db_path,
-        LoamConfig::new(NodeId([0x11; 32])).with_clock(Arc::clone(&clock)),
+        LoamConfig::new(NodeId([0x11; 32]))
+            .with_clock(Arc::clone(&clock))
+            .with_cipher(Arc::new(TestCipher)),
     )
     .expect("open");
     db.register_collection(&docs_schema()).expect("register");
 
-    // 1. Uniform row d_uniform at t=1000 (_loam_deltas IS NULL).
     db.put(
         &Id::raw("docs", "d_uniform"),
         &Fields::new().set("title", "Uniform").set("score", 1i64),
     )
     .expect("put uniform");
 
-    // 2. Delta row d_delta at t=1100, dormant row d_dormant put at t=1120 & deleted at t=1150,
-    //    then d_delta patched at t=1200 (scalar + LoamMap sub-key) so HLC stays monotonic.
     clock.set_ms(1_100);
     db.put(
         &Id::raw("docs", "d_delta"),
@@ -250,7 +311,6 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
     })
     .expect("patch delta");
 
-    // 4. Parked unmaterialized block in PendingPool at t=1050 (waiting on missing parent).
     let missing_parent = Cid([0xFE; 32]);
     let parked = EventBlock::new(
         vec![missing_parent],
@@ -272,13 +332,12 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
     db.ingest_blocks(vec![parked.clone()])
         .expect("ingest parked");
 
-    // Advance horizon to 1150: d_uniform (1000) and d_dormant (1150) become stable; d_delta (1200)
-    // remains tentative because its latest column patch is above 1150.
     db.authority()
         .apply_horizon(HorizonState {
             horizon_hlc: Hlc::new(1_150, 0),
             sealed_hlc: Hlc::new(1_150, 0),
             sealed_seq: 0,
+            horizon_frontier: vec![],
         })
         .expect("apply horizon 1150");
 
@@ -301,7 +360,6 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
             .is_stable
     );
 
-    // Parked block at t=1050 also flipped to is_stable = 1 in _loam_history_log.
     let parked_stable: i64 = db
         .sql_query_one(
             "SELECT is_stable FROM _loam_history_log WHERE cid = ?1",
@@ -312,12 +370,12 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
         .unwrap();
     assert_eq!(parked_stable, 1);
 
-    // Advance horizon to 1200 -> d_delta (including delta/map stamps) flips to is_stable = true.
     db.authority()
         .apply_horizon(HorizonState {
             horizon_hlc: Hlc::new(1_200, 0),
             sealed_hlc: Hlc::new(1_200, 0),
             sealed_seq: 0,
+            horizon_frontier: vec![],
         })
         .expect("apply horizon 1200");
     assert!(
@@ -327,7 +385,6 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
             .is_stable
     );
 
-    // Verify via `<collection>_meta` view as well.
     let view_stable: i64 = db
         .sql_query_one(
             "SELECT is_stable FROM docs_meta WHERE _id = 'd_delta'",
@@ -338,7 +395,10 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
         .unwrap();
     assert_eq!(view_stable, 1);
 
-    // A tentative single-column patch at t=1300 flips d_delta's row is_stable back to 0!
+    // Record pushed cursor at 1200 so only the tentative t=1300 block is emitted by prepare_push.
+    db.authority()
+        .record_pushed_hlc(Hlc::new(1_200, 0))
+        .expect("record pushed");
     clock.set_ms(1_300);
     db.patch(
         &Id::raw("docs", "d_delta"),
@@ -352,16 +412,15 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
             .is_stable
     );
 
-    // `prepare_push()` exports only post-horizon blocks (the t=1300 block).
     let push_req = db.authority().prepare_push().unwrap().expect("some push");
     assert_eq!(push_req.blocks.len(), 1);
-    assert_eq!(push_req.blocks[0].hlc_ts, Hlc::new(1_300, 0));
+    assert_eq!(push_req.blocks[0].meta.hlc_ts, Hlc::new(1_300, 0));
 
-    // Applying `_loam/horizon` via `apply_records` advances stability to 1300 atomically as well.
     let h1300 = HorizonState {
         horizon_hlc: Hlc::new(1_300, 0),
         sealed_hlc: Hlc::new(1_300, 0),
         sealed_seq: 1,
+        horizon_frontier: vec![push_req.blocks[0].meta.cid],
     };
     db.authority()
         .apply_records(&[AuthorityRecord::live(
@@ -378,14 +437,14 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
             .is_stable
     );
 
-    // Reject horizon regression and `_loam/horizon` deletion cleanly without mutating state.
     let regressed = HorizonState {
         horizon_hlc: Hlc::new(1_200, 0),
         sealed_hlc: Hlc::new(1_200, 0),
         sealed_seq: 1,
+        horizon_frontier: vec![],
     };
     assert!(matches!(
-        db.authority().apply_horizon(regressed),
+        db.authority().apply_horizon(regressed.clone()),
         Err(LoamError::Authority(_))
     ));
     assert!(matches!(
@@ -405,7 +464,6 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
     ));
     assert_eq!(db.authority().horizon().unwrap(), Some(h1300));
 
-    // Direct raw SQLite check that _loam_dormant_state.is_stable is 1.
     drop(db);
     let raw = Connection::open(&db_path).expect("raw check");
     let dormant_stable: i64 = raw
@@ -419,17 +477,16 @@ fn incremental_apply_horizon_updates_history_inline_deltas_maps_dormant_and_stri
 }
 
 #[test]
-fn hot_doc_stability_projection_batch_push_and_snapshot_record_guards() {
-    use loam_core::{AUTHORITY_SNAPSHOT_KEY, SnapshotMeta};
-
+fn hot_doc_stability_projection_and_batch_push_exclude_unmaterialized_blocks() {
     let clock = Arc::new(ManualClock::new(1_000));
     let mut db = LoamDb::open_in_memory_with_config(
-        LoamConfig::new(NodeId([0x01; 32])).with_clock(Arc::clone(&clock)),
+        LoamConfig::new(NodeId([0x01; 32]))
+            .with_clock(Arc::clone(&clock))
+            .with_cipher(Arc::new(TestCipher)),
     )
     .expect("open");
     db.register_collection(&docs_schema()).expect("register");
 
-    // 1. Hot doc has pre-horizon map key tombstone (h=1_050) AND post-horizon scalar edit (h=2_000).
     let mut m1 = LoamMap::new();
     m1.insert(MapKey::from("k"), Value::Integer(1));
     db.put(
@@ -466,7 +523,6 @@ fn hot_doc_stability_projection_batch_push_and_snapshot_record_guards() {
     db.patch(&Id::raw("docs", "hot"), Fields::new().set("score", 99i64))
         .expect("post-horizon hot patch");
 
-    // Also stage an unmaterialized block (missing parent) that must be excluded from prepare_push_batch.
     let unmaterialized = EventBlock::new(
         vec![Cid([0xFE; 32])],
         std::collections::BTreeMap::from([(
@@ -480,34 +536,30 @@ fn hot_doc_stability_projection_batch_push_and_snapshot_record_guards() {
     db.ingest_blocks([unmaterialized.clone()])
         .expect("stage parked");
 
-    // apply_horizon(1_200) must still promote hot doc's pre-horizon tombstone so compaction flattens it,
-    // leaving `_loam_deltas IS NULL` after the post-horizon score edit's stability vs tombstone cleanup?
-    // Wait: post-horizon score is tentative (`_loam_deltas` still holds field stability for tentative field),
-    // but compact_to_horizon must succeed and pre-horizon map tombstone is pruned cleanly.
     db.authority()
         .apply_horizon(HorizonState {
             horizon_hlc: Hlc::new(1_200, 0),
             sealed_hlc: Hlc::new(1_200, 0),
             sealed_seq: 0,
+            horizon_frontier: vec![],
         })
         .expect("horizon 1200");
     let compact_rep = db.authority().compact_to_horizon().expect("compact");
     assert!(compact_rep.blocks_removed >= 2);
 
-    // 2. prepare_push_batch paginates materialized blocks > after_hlc and excludes unmaterialized blocks.
     let batch1 = db
         .authority()
-        .prepare_push_batch(None, 1, usize::MAX)
+        .prepare_push_batch(Some(Hlc::new(1_200, 0)), 1, usize::MAX)
         .expect("batch1")
         .expect("has post-horizon block");
     assert_eq!(batch1.blocks.len(), 1);
-    assert_ne!(batch1.blocks[0].cid, unmaterialized.cid);
+    assert_ne!(batch1.blocks[0].meta.cid, unmaterialized.cid);
     db.authority()
-        .record_pushed_hlc(batch1.blocks[0].hlc_ts)
+        .record_pushed_hlc(batch1.blocks[0].meta.hlc_ts)
         .expect("record pushed");
     assert_eq!(
         db.authority().last_pushed_hlc().unwrap(),
-        batch1.blocks[0].hlc_ts
+        batch1.blocks[0].meta.hlc_ts
     );
     assert!(
         db.authority()
@@ -516,29 +568,4 @@ fn hot_doc_stability_projection_batch_push_and_snapshot_record_guards() {
             .is_none(),
         "unmaterialized parked block must not be pushed"
     );
-
-    // 3. apply_records rejects `_loam/snapshot` deletion and horizon regression cleanly.
-    assert!(matches!(
-        db.authority()
-            .apply_records(&[AuthorityRecord::tombstone(AUTHORITY_SNAPSHOT_KEY, 1).unwrap()]),
-        Err(LoamError::Authority(_))
-    ));
-    let s200 = serde_json::to_string(&SnapshotMeta {
-        horizon_hlc: Hlc::new(1_200, 0),
-        snapshot_sha256: [0x11; 32],
-    })
-    .unwrap();
-    db.authority()
-        .apply_records(&[AuthorityRecord::live(AUTHORITY_SNAPSHOT_KEY, 5, s200).unwrap()])
-        .expect("record snapshot v5");
-    let s_old = serde_json::to_string(&SnapshotMeta {
-        horizon_hlc: Hlc::new(1_000, 0),
-        snapshot_sha256: [0x22; 32],
-    })
-    .unwrap();
-    assert!(matches!(
-        db.authority()
-            .apply_records(&[AuthorityRecord::live(AUTHORITY_SNAPSHOT_KEY, 6, s_old).unwrap()]),
-        Err(LoamError::Authority(_))
-    ));
 }

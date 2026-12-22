@@ -30,8 +30,8 @@ use crate::storage::{
     STMT_CACHE_CAPACITY, canonicalize_cids, check_persisted_sync_mode, check_pinned_node_id,
     check_storage_format_version, delete_rejected_block_in_tx, init_internal_tables,
     insert_history_block, insert_history_block_with_projected_parents, insert_rejected_block_in_tx,
-    load_frontier, load_history_parent_edges, load_last_compacted_hlc, load_last_cut_hlc,
-    load_max_persisted_hlc, load_partial_bootstrapped, load_registered_schemas,
+    load_compacted_cids, load_frontier, load_history_parent_edges, load_last_compacted_hlc,
+    load_last_cut_hlc, load_max_persisted_hlc, load_partial_bootstrapped, load_registered_schemas,
     load_rejected_blocks_by_cids, merge_compacted_anchors, promote_extra_fields_on_upgrade,
     save_compacted_cids, save_frontier, save_last_compacted_hlc, save_last_cut_hlc,
     update_inline_meta_row, upsert_collection_schema, with_immediate_tx,
@@ -282,7 +282,7 @@ pub struct LoamDb {
     hook_state: Arc<Mutex<HookState>>,
     pub(crate) catalog: CollectionCatalog,
     pub(crate) cache: ReplicaCache,
-    zstd_compressor: zstd::bulk::Compressor<'static>,
+    pub(crate) zstd_compressor: zstd::bulk::Compressor<'static>,
     pub(crate) mst: RollbackCache<Mst>,
     pub(crate) reactor: ReactorState,
     pub(crate) partial_bootstrapped: bool,
@@ -659,6 +659,41 @@ impl LoamDb {
             .reload_best_effort(|| DocMetaStore::load(conn));
     }
 
+    /// Returns the configured [`PayloadCipher`], failing fast when absent.
+    pub(crate) fn require_cipher(&self) -> Result<Arc<dyn PayloadCipher>, LoamError> {
+        self.config.cipher.clone().ok_or_else(|| {
+            LoamError::Authority(
+                "PayloadCipher is required for encrypted Authority operations".to_string(),
+            )
+        })
+    }
+
+    /// Updates in-memory `partial_bootstrapped` on both [`LoamDb`] and [`HookState`] after commit.
+    pub(crate) fn set_partial_bootstrapped_in_memory(
+        &mut self,
+        bootstrapped: bool,
+    ) -> Result<(), LoamError> {
+        let mut guard = self
+            .hook_state
+            .lock()
+            .map_err(|_| LoamError::Internal("hook_state poisoned".to_string()))?;
+        guard.partial_bootstrapped = bootstrapped;
+        self.partial_bootstrapped = bootstrapped;
+        Ok(())
+    }
+
+    /// Updates in-memory `sync_mode` on both [`LoamDb`] and [`HookState`] after commit.
+    pub(crate) fn set_sync_mode_in_memory(&mut self, mode: SyncMode) -> Result<(), LoamError> {
+        let mut guard = self
+            .hook_state
+            .lock()
+            .map_err(|_| LoamError::Internal("hook_state poisoned".to_string()))?;
+        guard.sync_mode = mode.clone();
+        self.config.sync_mode = mode;
+        Ok(())
+    }
+
+    /// Returns the current [`Hlc`] clock watermark (`max` of in-memory and persisted).
     pub(crate) fn current_hlc(&self) -> Result<Hlc, LoamError> {
         Ok(self.cache.hlc.max(load_max_persisted_hlc(&self.conn)?))
     }
@@ -977,45 +1012,13 @@ impl LoamDb {
         }
         let canon_frontier = canonicalize_cids(horizon_frontier);
         let (next_frontier, should_retire) = with_immediate_tx(&self.conn, |conn| {
-            let current_frontier = load_frontier(conn)?;
-            let prev_compacted = load_last_compacted_hlc(conn)?;
-            let should_retire = horizon_hlc > prev_compacted
-                || (horizon_hlc == prev_compacted && !canon_frontier.is_empty());
-            let next_frontier = if should_retire {
-                let has_surviving_post_horizon = current_frontier.iter().any(|cid| {
-                    self.reactor
-                        .known_hlcs()
-                        .get(cid)
-                        .is_some_and(|&hlc| hlc > horizon_hlc)
-                });
-                let parent_edges = if has_surviving_post_horizon {
-                    load_history_parent_edges(conn)?
-                } else {
-                    HashMap::new()
-                };
-                let next_frontier = compute_retired_frontier(
-                    &current_frontier,
-                    horizon_hlc,
-                    &canon_frontier,
-                    self.reactor.known_hlcs(),
-                    |cid| parent_edges.get(&cid).map(Vec::as_slice).unwrap_or(&[]),
-                );
-                save_frontier(conn, &next_frontier)?;
-                save_compacted_cids(conn, META_COMPACTED_FRONTIER, &canon_frontier)?;
-                merge_compacted_anchors(conn, &canon_frontier)?;
-                if horizon_hlc > prev_compacted {
-                    save_last_compacted_hlc(conn, horizon_hlc)?;
-                }
-                next_frontier
-            } else {
-                current_frontier
-            };
-            let prev_cut = load_last_cut_hlc(conn)?;
-            let effective_cut = prev_cut.max(cut_hlc);
-            if effective_cut > prev_cut {
-                save_last_cut_hlc(conn, effective_cut)?;
-            }
-            Ok((next_frontier, should_retire))
+            Self::apply_horizon_frontier_in_tx(
+                conn,
+                self.reactor.known_hlcs(),
+                horizon_hlc,
+                cut_hlc,
+                &canon_frontier,
+            )
         })?;
 
         self.cache.frontier = next_frontier;
@@ -1026,18 +1029,78 @@ impl LoamDb {
         Ok(())
     }
 
+    pub(crate) fn apply_horizon_frontier_in_tx(
+        conn: &Connection,
+        known_hlcs: &HashMap<Cid, Hlc>,
+        horizon_hlc: Hlc,
+        cut_hlc: Hlc,
+        canon_frontier: &[Cid],
+    ) -> Result<(BTreeSet<Cid>, bool), LoamError> {
+        let current_frontier = load_frontier(conn)?;
+        let prev_compacted = load_last_compacted_hlc(conn)?;
+        let should_retire = horizon_hlc > prev_compacted
+            || (horizon_hlc == prev_compacted
+                && !canon_frontier.is_empty()
+                && load_compacted_cids(conn, META_COMPACTED_FRONTIER)? != canon_frontier);
+        let next_frontier = if should_retire {
+            let has_surviving_post_horizon = current_frontier
+                .iter()
+                .any(|cid| known_hlcs.get(cid).is_some_and(|&hlc| hlc > horizon_hlc));
+            let parent_edges = if has_surviving_post_horizon {
+                load_history_parent_edges(conn)?
+            } else {
+                HashMap::new()
+            };
+            let next_frontier = compute_retired_frontier(
+                &current_frontier,
+                horizon_hlc,
+                canon_frontier,
+                known_hlcs,
+                |cid| parent_edges.get(&cid).map(Vec::as_slice).unwrap_or(&[]),
+            );
+            save_frontier(conn, &next_frontier)?;
+            save_compacted_cids(conn, META_COMPACTED_FRONTIER, canon_frontier)?;
+            merge_compacted_anchors(conn, canon_frontier)?;
+            if horizon_hlc > prev_compacted {
+                save_last_compacted_hlc(conn, horizon_hlc)?;
+            }
+            next_frontier
+        } else {
+            current_frontier
+        };
+        let prev_cut = load_last_cut_hlc(conn)?;
+        let effective_cut = prev_cut.max(cut_hlc);
+        if effective_cut > prev_cut {
+            save_last_cut_hlc(conn, effective_cut)?;
+        }
+        Ok((next_frontier, should_retire))
+    }
+
     /// Atomically ingests `blocks` and drains all causally ready blocks.
     pub(crate) fn load_blocks_atomic(
         &mut self,
         blocks: impl IntoIterator<Item = EventBlock>,
     ) -> Result<IngestReport, LoamError> {
-        let incoming: Vec<EventBlock> = blocks.into_iter().collect();
+        let projected: Vec<ProjectedEventBlock> = blocks
+            .into_iter()
+            .map(ProjectedEventBlock::from_block)
+            .collect();
+        self.load_projected_blocks_atomic(projected)
+    }
+
+    /// Atomically ingests projected blocks (preserving `projected_parents` and
+    /// `compacted_anchors`) and drains all causally ready blocks.
+    pub(crate) fn load_projected_blocks_atomic(
+        &mut self,
+        blocks: impl IntoIterator<Item = ProjectedEventBlock>,
+    ) -> Result<IngestReport, LoamError> {
+        let incoming: Vec<ProjectedEventBlock> = blocks.into_iter().collect();
         if incoming.is_empty() {
             return Ok(IngestReport::default());
         }
 
-        for block in &incoming {
-            for key in block.mutations.keys() {
+        for item in &incoming {
+            for key in item.block.mutations.keys() {
                 let (schema, _) = self.catalog.get_entry(key.collection())?;
                 if !schema.replicated {
                     return Err(LoamError::InvalidSchema(format!(
@@ -1048,7 +1111,7 @@ impl LoamDb {
             }
         }
 
-        let (new_cids, staged) = self.ingest_blocks_inner(incoming)?;
+        let (new_cids, staged) = self.ingest_projected_blocks_inner(incoming)?;
         if new_cids.is_empty() {
             return Ok(IngestReport {
                 applied: 0,

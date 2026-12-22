@@ -43,29 +43,36 @@
 //! assert_eq!(db.sync().export_since(&[]).unwrap().len(), 2, "local-only collection emits no EventBlock");
 //! ```
 
-pub use loam_authority::AuthorityService;
+pub use loam_authority::{
+    AuthorityService, BlindCrdtEngine, CausalRouter, ChunkId, CompactionSummary,
+    HorizonPruneSummary, compute_chunk_set_hash,
+};
 pub use loam_core::{
-    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SNAPSHOT_KEY,
-    AUTHORITY_SYSTEM_PREFIX, AuthorityApiError, AuthorityErrorBody, AuthorityRecord,
-    AuthorityStatusResponse, Cid, Clock, CollectionName, ConsensusAckRequest, ConsensusAckResponse,
-    ConsensusKvListResponse, ConsensusKvPutRequest, CoreError, DEFAULT_SYNC_CHUNK_BLOCKS, DocOp,
-    EMPTY_ROOT_HASH, EventBlock, FieldType, Fields, Hlc, HorizonState, Id, JoinNodeRequest,
-    JoinNodeResponse, KeyInterval, LoamMap, LwwStamp, ManualClock, MapDelta, MapKey, MapOp, MstKey,
-    MstRangeEntry, NodeId, RBSR_TRUNCATION_THRESHOLD, ReconcileItem, RelayBlockEnvelope,
-    RelayPullResponse, RelayPushRequest, RelayPushResponse, SNAPSHOT_WIRE_VERSION, SnapshotBlock,
-    SnapshotCollection, SnapshotDocument, SnapshotField, SnapshotMapEntry, SnapshotMeta,
-    SnapshotResponse, SnapshotStamp, SnapshotUploadRequest, SubtreeSummary, SyncMessage,
-    SystemClock, Value, decode_event_block, decode_event_blocks, decode_frontier,
-    decode_snapshot_block, decode_sync_message, encode_event_block, encode_event_blocks,
-    encode_frontier, encode_snapshot_block, encode_sync_message,
+    AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SYSTEM_PREFIX, AuthorityApiError,
+    AuthorityErrorBody, AuthorityRecord, AuthorityStatusResponse, BootstrapCursor,
+    BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest, BootstrapResponse, Cid, Clock,
+    CollectionFilter, CollectionName, CompactedDocCheckpointRequest, ConsensusAckRequest,
+    ConsensusAckResponse, ConsensusKvListResponse, ConsensusKvPutRequest, CoreError,
+    DEFAULT_SYNC_CHUNK_BLOCKS, DOMAIN_TAG_CHECKPOINT, DOMAIN_TAG_DOC, DocOp, DocOpKindMeta,
+    DocOpMeta, DocsMerkleProof, EMPTY_ROOT_HASH, EncryptedRelayBlock, EncryptionContext,
+    EventBlock, EventBlockMeta, FieldOpMeta, FieldType, Fields, Hlc, HorizonState, Id,
+    JoinNodeRequest, JoinNodeResponse, KeyInterval, LoamMap, LwwStamp, ManualClock, MapDelta,
+    MapKey, MapKeyOpKind, MapKeyOpMeta, MapOp, MstKey, MstRangeEntry, NodeId, PayloadCipher,
+    RBSR_TRUNCATION_THRESHOLD, ReconcileItem, RelayPullRequest, RelayPullResponse,
+    RelayPushRequest, RelayPushResponse, SlicedRelayBlock, SubtreeSummary, SyncFilter, SyncMessage,
+    SyncMode, SystemClock, Value, build_docs_merkle_proof, compute_checkpoint_cid,
+    compute_docs_merkle_root, compute_payload_commitment, decode_event_block, decode_event_blocks,
+    decode_frontier, decode_sync_message, encode_event_block, encode_event_blocks, encode_frontier,
+    encode_sync_message, generate_random_nonce, open_doc_payload, seal_doc_payload,
+    verify_docs_merkle_proof,
 };
 pub use loam_db::{
     CollectionSchema, CompactionReport, DEFAULT_REACTOR_BATCH_BLOCKS, DEFAULT_WAL_AUTOCHECKPOINT,
     DOC_ID_COLUMN, Doc, DocMetaSummary, DocTarget, Document, FastForwardReport, FieldDef, IndexDef,
     IngestReport, LoamAuthority, LoamAuthorityReader, LoamConfig, LoamDb, LoamError, LoamReader,
-    LoamSync, LoamTx, Query, QueryParams, ReactorIngestReport, ReactorStatus, Reader, SyncConfig,
-    SyncSession, SyncStats, WalCheckpointMode, WalCheckpointStatus, WalSynchronous, Writer,
-    generate_uuid_v7,
+    LoamSync, LoamTx, ProjectedEventBlock, Query, QueryParams, ReactorIngestReport, ReactorStatus,
+    Reader, SyncConfig, SyncSession, SyncStats, WalCheckpointMode, WalCheckpointStatus,
+    WalSynchronous, Writer, generate_uuid_v7,
 };
 pub use loam_macros::collection;
 pub use rusqlite::{self, named_params, params};

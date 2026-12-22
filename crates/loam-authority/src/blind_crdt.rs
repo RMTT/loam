@@ -9,14 +9,14 @@ use std::sync::Arc;
 use loam_core::{
     AuthorityApiError, BootstrapCursor, BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest,
     BootstrapResponse, Cid, Clock, CompactedDocCheckpointRequest, DOMAIN_TAG_CHECKPOINT,
-    DOMAIN_TAG_DOC, DocOpKindMeta, DocOpMeta, EncryptedRelayPullResponse,
-    EncryptedRelayPushRequest, EncryptedRelayPushResponse, EventBlockMeta, FieldOpMeta, Hlc,
-    LwwStamp, MapKeyOpKind, NodeId, RelayPullRequest, SyncFilter, compute_checkpoint_cid,
+    DOMAIN_TAG_DOC, DocOpKindMeta, DocOpMeta, EventBlockMeta, FieldOpMeta, Hlc, LwwStamp,
+    MapKeyOpKind, NodeId, RelayPullRequest, RelayPullResponse, RelayPushRequest, RelayPushResponse,
+    SyncFilter, compute_checkpoint_cid,
 };
 use sha2::{Digest, Sha256};
 
 use crate::MAX_PULL_LIMIT;
-use crate::causal_router::{CausalRouter, HorizonPruneSummary};
+use crate::causal_router::{CausalRouter, CutBlockTarget, HorizonPruneSummary};
 
 const MAX_PINNED_CUTS: usize = 16;
 
@@ -725,6 +725,19 @@ struct PinnedCut {
     horizon_hlc: Hlc,
     horizon_frontier: Vec<Cid>,
     boundary_anchors: Vec<Cid>,
+    cut_block_targets: Vec<CutBlockTarget>,
+}
+
+fn merge_cut_boundary_anchors(
+    base_anchors: &[Cid],
+    in_scope_cids: impl IntoIterator<Item = Cid>,
+) -> Vec<Cid> {
+    let mut merged = Vec::with_capacity(base_anchors.len());
+    merged.extend_from_slice(base_anchors);
+    merged.extend(in_scope_cids);
+    merged.sort_unstable();
+    merged.dedup();
+    merged
 }
 
 /// Transport-agnostic **Authority** engine pairing [`CausalRouter`] with value-free `crdt_docs`
@@ -784,6 +797,10 @@ impl BlindCrdtEngine {
         &self.router
     }
 
+    pub(crate) const fn router_mut(&mut self) -> &mut CausalRouter {
+        &mut self.router
+    }
+
     /// Returns the number of encrypted **Document** chunks currently retained in `doc_chunks`.
     #[must_use]
     pub fn live_chunk_count(&self) -> usize {
@@ -804,8 +821,8 @@ impl BlindCrdtEngine {
     /// Returns any [`AuthorityApiError`] raised by [`CausalRouter::push_encrypted_blocks`].
     pub fn push_encrypted_blocks(
         &mut self,
-        req: &EncryptedRelayPushRequest,
-    ) -> Result<EncryptedRelayPushResponse, AuthorityApiError> {
+        req: &RelayPushRequest,
+    ) -> Result<RelayPushResponse, AuthorityApiError> {
         let (resp, sequenced) = self.router.push_encrypted_blocks_with_sequenced(req)?;
         for seq in sequenced {
             let parts = self
@@ -826,7 +843,7 @@ impl BlindCrdtEngine {
     pub fn pull_encrypted_blocks(
         &self,
         req: &RelayPullRequest,
-    ) -> Result<EncryptedRelayPullResponse, AuthorityApiError> {
+    ) -> Result<RelayPullResponse, AuthorityApiError> {
         self.router.pull_encrypted_blocks(req)
     }
 
@@ -1057,7 +1074,6 @@ impl BlindCrdtEngine {
                     ),
                     self.router.horizon_hlc(),
                     self.router.max_pruned_seq(),
-                    None,
                 ));
             }
             Some(seq) => seq,
@@ -1090,6 +1106,20 @@ impl BlindCrdtEngine {
         ) = if let Some(pinned) = self.active_cuts.get(&cut_seq) {
             let (docs, chunks, next_cursor) =
                 paginate_crdt_state(&pinned.state, &req.filter, req.cursor.as_ref(), cap);
+            let boundary_anchors = merge_cut_boundary_anchors(
+                &pinned.boundary_anchors,
+                pinned
+                    .cut_block_targets
+                    .iter()
+                    .filter(|entry| {
+                        req.filter.is_full()
+                            || entry
+                                .targets
+                                .iter()
+                                .any(|(col, scope)| req.filter.matches(col, scope.as_deref()))
+                    })
+                    .map(|entry| entry.cid),
+            );
             (
                 docs,
                 chunks,
@@ -1098,7 +1128,7 @@ impl BlindCrdtEngine {
                 pinned.horizon_hlc,
                 pinned.horizon_frontier.clone(),
                 pinned.frontier.clone(),
-                pinned.boundary_anchors.clone(),
+                boundary_anchors,
             )
         } else if cut_seq == latest {
             let (docs, chunks, next_cursor) =
@@ -1106,8 +1136,13 @@ impl BlindCrdtEngine {
             let (frontier, cut_hlc) = self.router.frontier_and_cut_hlc_at_seq(cut_seq);
             let horizon_hlc = self.router.horizon_hlc();
             let horizon_frontier = self.router.cached_horizon_frontier();
-            let boundary_anchors = self.router.compacted_anchors();
+            let base_boundary_anchors = self.router.compacted_anchors();
+            let boundary_anchors = merge_cut_boundary_anchors(
+                &base_boundary_anchors,
+                self.router.in_scope_cids_up_to(cut_seq, &req.filter),
+            );
             if next_cursor.is_some() {
+                let cut_block_targets = self.router.snapshot_cut_block_targets(cut_seq);
                 while self.active_cuts.len() >= MAX_PINNED_CUTS {
                     self.active_cuts.pop_first();
                 }
@@ -1119,7 +1154,8 @@ impl BlindCrdtEngine {
                         cut_hlc,
                         horizon_hlc,
                         horizon_frontier: horizon_frontier.clone(),
-                        boundary_anchors: boundary_anchors.clone(),
+                        boundary_anchors: base_boundary_anchors,
+                        cut_block_targets,
                     },
                 );
             }
@@ -1147,8 +1183,13 @@ impl BlindCrdtEngine {
             let (frontier, cut_hlc) = self.router.frontier_and_cut_hlc_at_seq(cut_seq);
             let horizon_hlc = self.router.horizon_hlc();
             let horizon_frontier = self.router.cached_horizon_frontier();
-            let boundary_anchors = self.router.compacted_anchors();
+            let base_boundary_anchors = self.router.compacted_anchors();
+            let boundary_anchors = merge_cut_boundary_anchors(
+                &base_boundary_anchors,
+                self.router.in_scope_cids_up_to(cut_seq, &req.filter),
+            );
             if next_cursor.is_some() {
+                let cut_block_targets = self.router.snapshot_cut_block_targets(cut_seq);
                 while self.active_cuts.len() >= MAX_PINNED_CUTS {
                     self.active_cuts.pop_first();
                 }
@@ -1160,7 +1201,8 @@ impl BlindCrdtEngine {
                         cut_hlc,
                         horizon_hlc,
                         horizon_frontier: horizon_frontier.clone(),
-                        boundary_anchors: boundary_anchors.clone(),
+                        boundary_anchors: base_boundary_anchors,
+                        cut_block_targets,
                     },
                 );
             }
@@ -1179,7 +1221,6 @@ impl BlindCrdtEngine {
                 format!("bootstrap cut_seq {cut_seq} is no longer pinned after compaction"),
                 self.router.horizon_hlc(),
                 self.router.max_pruned_seq(),
-                None,
             ));
         };
 
@@ -1260,8 +1301,8 @@ mod tests {
 
     use loam_core::{
         BootstrapRequest, Cid, CollectionFilter, CompactedDocCheckpointRequest, CoreError, DocOp,
-        DocOpMeta, EncryptedRelayBlock, EncryptedRelayPushRequest, EncryptionContext, EventBlock,
-        Hlc, Id, LoamMap, ManualClock, MapDelta, MapKey, NodeId, PayloadCipher, SyncFilter, Value,
+        DocOpMeta, EncryptedRelayBlock, EncryptionContext, EventBlock, Hlc, Id, LoamMap,
+        ManualClock, MapDelta, MapKey, NodeId, PayloadCipher, RelayPushRequest, SyncFilter, Value,
         compute_checkpoint_cid, compute_payload_commitment, encode_doc_op_bytes,
     };
     use sha2::{Digest, Sha256};
@@ -1332,7 +1373,7 @@ mod tests {
         let enc = EncryptedRelayBlock::from_event_block(block, [nonce_byte; 16], &UnitCipher)
             .expect("encrypt");
         engine
-            .push_encrypted_blocks(&EncryptedRelayPushRequest {
+            .push_encrypted_blocks(&RelayPushRequest {
                 node_id: block.node_id,
                 blocks: vec![enc],
             })
@@ -1935,5 +1976,98 @@ mod tests {
         assert!(resp.cut_hlc >= Hlc::new(950, 0));
         assert_eq!(resp.chunks.len(), 1);
         assert_eq!(resp.chunks[0].hlc_ts, Hlc::new(100, 0));
+    }
+
+    #[test]
+    fn bootstrap_boundary_anchors_include_in_scope_cids_without_leakage_across_compaction() {
+        let mut engine = BlindCrdtEngine::new(None, Arc::new(ManualClock::new(10_000)));
+        let node = NodeId([0x06; 32]);
+
+        let a1 = scoped_block(
+            vec![],
+            "a1",
+            "proj:A",
+            DocOp::Upsert(BTreeMap::from([
+                ("project_id".to_string(), Value::Text("proj:A".to_string())),
+                ("title".to_string(), Value::Text("A1".to_string())),
+            ])),
+            100,
+            node,
+        );
+        let b1 = scoped_block(
+            vec![a1.cid],
+            "b1",
+            "proj:B",
+            DocOp::Upsert(BTreeMap::from([
+                ("project_id".to_string(), Value::Text("proj:B".to_string())),
+                ("title".to_string(), Value::Text("B1".to_string())),
+            ])),
+            200,
+            node,
+        );
+        let a2 = scoped_block(
+            vec![b1.cid],
+            "a2",
+            "proj:A",
+            DocOp::Upsert(BTreeMap::from([
+                ("project_id".to_string(), Value::Text("proj:A".to_string())),
+                ("title".to_string(), Value::Text("A2".to_string())),
+            ])),
+            300,
+            node,
+        );
+        let b2 = scoped_block(
+            vec![a2.cid],
+            "b2",
+            "proj:B",
+            DocOp::Upsert(BTreeMap::from([
+                ("project_id".to_string(), Value::Text("proj:B".to_string())),
+                ("title".to_string(), Value::Text("B2".to_string())),
+            ])),
+            400,
+            node,
+        );
+        push_enc(&mut engine, &a1, 1);
+        push_enc(&mut engine, &b1, 2);
+        push_enc(&mut engine, &a2, 3);
+        push_enc(&mut engine, &b2, 4);
+
+        let filter_a = SyncFilter::partial(vec![
+            CollectionFilter::scoped("tasks", ["proj:A".to_string()]).expect("filter"),
+        ])
+        .expect("sync filter");
+
+        // Page 1 pins cut_seq = 4 with limit = 1 (docs: a1, a2).
+        let page1 = engine
+            .bootstrap(&BootstrapRequest {
+                filter: filter_a.clone(),
+                cut_seq: None,
+                cursor: None,
+                limit: 1,
+            })
+            .expect("page 1");
+        assert_eq!(page1.cut_seq, 4);
+        assert!(page1.next_cursor.is_some());
+
+        let mut expected = vec![a1.cid, a2.cid];
+        expected.sort_unstable();
+        assert_eq!(page1.boundary_anchors, expected);
+        assert!(!page1.boundary_anchors.contains(&b1.cid));
+        assert!(!page1.boundary_anchors.contains(&b2.cid));
+
+        // Compact past a1/b1 mid-pagination; page 2 must still emit identical boundary_anchors.
+        engine
+            .compact_to_horizon(Hlc::new(200, 0))
+            .expect("compact mid-pagination");
+        let page2 = engine
+            .bootstrap(&BootstrapRequest {
+                filter: filter_a,
+                cut_seq: Some(page1.cut_seq),
+                cursor: page1.next_cursor.clone(),
+                limit: 1,
+            })
+            .expect("page 2");
+        assert!(page2.next_cursor.is_none());
+        assert_eq!(page2.boundary_anchors, page1.boundary_anchors);
     }
 }

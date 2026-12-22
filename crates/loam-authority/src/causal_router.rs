@@ -7,9 +7,9 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use loam_core::{
-    AuthorityApiError, Cid, Clock, DocOpKindMeta, EncryptedRelayBlock, EncryptedRelayPullResponse,
-    EncryptedRelayPushRequest, EncryptedRelayPushResponse, EventBlockMeta, Hlc, RelayPullRequest,
-    SlicedRelayBlock, SyncFilter, build_docs_merkle_proof, encode_event_block_meta,
+    AuthorityApiError, Cid, Clock, DocOpKindMeta, EncryptedRelayBlock, EventBlockMeta, Hlc,
+    RelayPullRequest, RelayPullResponse, RelayPushRequest, RelayPushResponse, SlicedRelayBlock,
+    SyncFilter, build_docs_merkle_proof, encode_event_block_meta,
 };
 use sha2::{Digest, Sha256};
 
@@ -59,6 +59,12 @@ pub(crate) struct SequencedBlockParts<'a> {
     pub(crate) meta: &'a EventBlockMeta,
     pub(crate) block_nonce: [u8; 16],
     pub(crate) ciphertexts: &'a [Vec<u8>],
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CutBlockTarget {
+    pub(crate) cid: Cid,
+    pub(crate) targets: Vec<(String, Option<String>)>,
 }
 
 /// Summary returned by [`CausalRouter::prune_up_to_horizon`].
@@ -194,6 +200,18 @@ impl CausalRouter {
         self
     }
 
+    pub(crate) fn set_max_batch_bytes(&mut self, max_bytes: usize) {
+        self.max_batch_bytes = max_bytes.max(1);
+    }
+
+    pub(crate) fn set_max_batch_blocks(&mut self, max_blocks: usize) {
+        self.max_batch_blocks = max_blocks.max(1);
+    }
+
+    pub(crate) fn set_max_total_bytes(&mut self, max_bytes: usize) {
+        self.max_total_bytes = max_bytes.max(1);
+    }
+
     /// Returns the highest assigned **Causal Sequence** number.
     #[must_use]
     pub const fn latest_causal_seq(&self) -> u64 {
@@ -319,6 +337,38 @@ impl CausalRouter {
         (frontier, cut_hlc)
     }
 
+    pub(crate) fn in_scope_cids_up_to(&self, cut_seq: u64, filter: &SyncFilter) -> Vec<Cid> {
+        let mut cids: Vec<Cid> = self
+            .causal_log
+            .range(..=cut_seq)
+            .filter(|(_, stored)| stored.matches_filter(filter))
+            .map(|(_, stored)| stored.meta.cid)
+            .collect();
+        cids.sort_unstable();
+        cids.dedup();
+        cids
+    }
+
+    pub(crate) fn snapshot_cut_block_targets(&self, cut_seq: u64) -> Vec<CutBlockTarget> {
+        self.causal_log
+            .range(..=cut_seq)
+            .map(|(_, stored)| {
+                let mut targets: Vec<(String, Option<String>)> = stored
+                    .meta
+                    .docs
+                    .iter()
+                    .map(|doc| (doc.collection.clone(), doc.scope.clone()))
+                    .collect();
+                targets.sort_unstable();
+                targets.dedup();
+                CutBlockTarget {
+                    cid: stored.meta.cid,
+                    targets,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn validate_filter_against_collections(
         &self,
         filter: &SyncFilter,
@@ -385,16 +435,16 @@ impl CausalRouter {
     /// - `payload_too_large` (413): batch count/byte cap or total storage cap exceeded.
     pub fn push_encrypted_blocks(
         &mut self,
-        req: &EncryptedRelayPushRequest,
-    ) -> Result<EncryptedRelayPushResponse, AuthorityApiError> {
+        req: &RelayPushRequest,
+    ) -> Result<RelayPushResponse, AuthorityApiError> {
         let (resp, _sequenced) = self.push_encrypted_blocks_with_sequenced(req)?;
         Ok(resp)
     }
 
     pub(crate) fn push_encrypted_blocks_with_sequenced(
         &mut self,
-        req: &EncryptedRelayPushRequest,
-    ) -> Result<(EncryptedRelayPushResponse, Vec<u64>), AuthorityApiError> {
+        req: &RelayPushRequest,
+    ) -> Result<(RelayPushResponse, Vec<u64>), AuthorityApiError> {
         if req.blocks.is_empty() {
             return Err(AuthorityApiError::invalid_request(
                 "encrypted relay push batch must contain at least one block",
@@ -747,7 +797,7 @@ impl CausalRouter {
             .count() as u64;
 
         Ok((
-            EncryptedRelayPushResponse {
+            RelayPushResponse {
                 accepted_count,
                 duplicate_count,
                 staged_count,
@@ -773,7 +823,7 @@ impl CausalRouter {
     pub fn pull_encrypted_blocks(
         &self,
         req: &RelayPullRequest,
-    ) -> Result<EncryptedRelayPullResponse, AuthorityApiError> {
+    ) -> Result<RelayPullResponse, AuthorityApiError> {
         if req.limit == 0 {
             return Err(AuthorityApiError::invalid_request(
                 "relay pull limit must be >= 1",
@@ -820,7 +870,7 @@ impl CausalRouter {
             blocks.push(sliced);
         }
 
-        Ok(EncryptedRelayPullResponse {
+        Ok(RelayPullResponse {
             blocks,
             next_seq,
             latest_causal_seq: self.latest_causal_seq,
@@ -1278,8 +1328,8 @@ mod tests {
     use std::sync::Arc;
 
     use loam_core::{
-        Cid, CollectionFilter, CoreError, DocOp, EncryptedRelayBlock, EncryptedRelayPushRequest,
-        EncryptionContext, EventBlock, Hlc, Id, ManualClock, MapKey, NodeId, PayloadCipher,
+        Cid, CollectionFilter, CoreError, DocOp, EncryptedRelayBlock, EncryptionContext,
+        EventBlock, Hlc, Id, ManualClock, MapKey, NodeId, PayloadCipher, RelayPushRequest,
         SyncFilter, Value,
     };
     use sha2::{Digest, Sha256};
@@ -1367,7 +1417,7 @@ mod tests {
 
     fn push_one(router: &mut CausalRouter, block: EncryptedRelayBlock) {
         router
-            .push_encrypted_blocks(&EncryptedRelayPushRequest {
+            .push_encrypted_blocks(&RelayPushRequest {
                 node_id: NodeId([0x01; 32]),
                 blocks: vec![block],
             })
@@ -1471,7 +1521,7 @@ mod tests {
         let fake_parent = Cid([0xAA; 32]);
         let zero_child = make_enc(vec![fake_parent], "z", "proj:A", 0, 1);
         let err = router
-            .push_encrypted_blocks(&EncryptedRelayPushRequest {
+            .push_encrypted_blocks(&RelayPushRequest {
                 node_id: node,
                 blocks: vec![zero_child],
             })
@@ -1503,7 +1553,7 @@ mod tests {
         // is rejected atomically.
         assert!(
             router
-                .push_encrypted_blocks(&EncryptedRelayPushRequest {
+                .push_encrypted_blocks(&RelayPushRequest {
                     node_id: node,
                     blocks: vec![EncryptedRelayBlock {
                         meta: self_meta,
@@ -1520,7 +1570,7 @@ mod tests {
         let c_rev = make_enc(vec![p.meta.cid], "crev", "proj:A", 199, 4);
         for bad in [c_eq, c_rev] {
             let err = router
-                .push_encrypted_blocks(&EncryptedRelayPushRequest {
+                .push_encrypted_blocks(&RelayPushRequest {
                     node_id: node,
                     blocks: vec![p.clone(), bad],
                 })
@@ -1536,7 +1586,7 @@ mod tests {
         push_one(&mut router, staged_child);
         assert_eq!(router.staged_count(), 1);
         let err = router
-            .push_encrypted_blocks(&EncryptedRelayPushRequest {
+            .push_encrypted_blocks(&RelayPushRequest {
                 node_id: node,
                 blocks: vec![missing],
             })

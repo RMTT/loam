@@ -8,9 +8,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::clock::{Hlc, NodeId};
-use crate::codec::{decode_event_block, encode_event_block};
 use crate::error::CoreError;
-use crate::model::{Cid, EventBlock};
+use crate::model::Cid;
 
 mod filter;
 mod partial;
@@ -18,9 +17,8 @@ mod partial;
 pub use filter::{CollectionFilter, SyncFilter, SyncMode};
 pub use partial::{
     BootstrapCursor, BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest, BootstrapResponse,
-    CompactedDocCheckpointRequest, EncryptedRelayBlock, EncryptedRelayPullResponse,
-    EncryptedRelayPushRequest, EncryptedRelayPushResponse, RelayPullRequest, SlicedRelayBlock,
-    compute_checkpoint_cid,
+    CompactedDocCheckpointRequest, EncryptedRelayBlock, RelayPullRequest, RelayPullResponse,
+    RelayPushRequest, RelayPushResponse, SlicedRelayBlock, compute_checkpoint_cid,
 };
 
 /// Wire protocol version for **Authority REST API v1**.
@@ -31,9 +29,6 @@ pub const AUTHORITY_SYSTEM_PREFIX: &str = "_loam/";
 
 /// System record key storing the serialized [`HorizonState`].
 pub const AUTHORITY_HORIZON_KEY: &str = "_loam/horizon";
-
-/// System record key storing the serialized [`SnapshotMeta`].
-pub const AUTHORITY_SNAPSHOT_KEY: &str = "_loam/snapshot";
 
 fn decode_fixed_lowercase_hex<const N: usize>(s: &str, label: &str) -> Result<[u8; N], CoreError> {
     let expected_len = N * 2;
@@ -192,6 +187,23 @@ mod hex_cid {
     }
 }
 
+mod hex_cid_vec {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(cids: &[Cid], s: S) -> Result<S::Ok, S::Error> {
+        let encoded: Vec<String> = cids.iter().copied().map(encode_cid_hex).collect();
+        encoded.serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Cid>, D::Error> {
+        let items = Vec::<String>::deserialize(d)?;
+        items
+            .into_iter()
+            .map(|raw| decode_cid_hex(&raw).map_err(serde::de::Error::custom))
+            .collect()
+    }
+}
+
 mod hex_cid_vec_opt {
     use super::*;
 
@@ -273,26 +285,6 @@ mod hex_sha256 {
     }
 }
 
-mod hex_sha256_opt {
-    use super::*;
-
-    pub(super) fn serialize<S: Serializer>(
-        digest: &Option<[u8; 32]>,
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
-        match digest {
-            Some(v) => s.serialize_some(&encode_sha256_hex(*v)),
-            None => s.serialize_none(),
-        }
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<Option<[u8; 32]>, D::Error> {
-        deserialize_opt_with_parser(d, decode_sha256_hex)
-    }
-}
-
 mod base64_bytes {
     use super::*;
 
@@ -329,6 +321,8 @@ struct HorizonStateWire {
     #[serde(with = "hex_hlc")]
     sealed_hlc: Hlc,
     sealed_seq: u64,
+    #[serde(default, with = "hex_cid_vec")]
+    horizon_frontier: Vec<Cid>,
 }
 
 impl TryFrom<HorizonStateWire> for HorizonState {
@@ -345,6 +339,7 @@ impl TryFrom<HorizonStateWire> for HorizonState {
             horizon_hlc: wire.horizon_hlc,
             sealed_hlc: wire.sealed_hlc,
             sealed_seq: wire.sealed_seq,
+            horizon_frontier: wire.horizon_frontier,
         })
     }
 }
@@ -360,11 +355,12 @@ impl TryFrom<HorizonStateWire> for HorizonState {
 ///     horizon_hlc: Hlc::new(1_000, 0),
 ///     sealed_hlc: Hlc::new(2_000, 0),
 ///     sealed_seq: 5,
+///     horizon_frontier: Vec::new(),
 /// };
 /// let json = serde_json::to_string(&state).unwrap();
 /// assert_eq!(serde_json::from_str::<HorizonState>(&json).unwrap(), state);
 /// ```
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "HorizonStateWire")]
 pub struct HorizonState {
     /// Committed **Stability Horizon** timestamp (`hlc_ts <= horizon_hlc` is **Causally Stable**).
@@ -373,32 +369,11 @@ pub struct HorizonState {
     /// Pending Stage-1 sealed timestamp waiting for active nodes to reach `pulled_seq >= sealed_seq`.
     #[serde(with = "hex_hlc")]
     pub sealed_hlc: Hlc,
-    /// Relay sequence watermark captured when `sealed_hlc` was sealed.
+    /// **Causal Sequence** watermark captured when `sealed_hlc` was sealed.
     pub sealed_seq: u64,
-}
-
-/// Metadata identifying a verified replica-exported **SnapshotBlock** (`_loam/snapshot`).
-///
-/// # Examples
-///
-/// ```
-/// use loam_core::{Hlc, SnapshotMeta};
-///
-/// let meta = SnapshotMeta {
-///     horizon_hlc: Hlc::new(1_000, 0),
-///     snapshot_sha256: [0xAB; 32],
-/// };
-/// let json = serde_json::to_string(&meta).unwrap();
-/// assert_eq!(serde_json::from_str::<SnapshotMeta>(&json).unwrap(), meta);
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SnapshotMeta {
-    /// **Stability Horizon** timestamp captured by this snapshot.
-    #[serde(with = "hex_hlc")]
-    pub horizon_hlc: Hlc,
-    /// Canonical SHA-256 digest of the **SnapshotBlock** wire payload.
-    #[serde(with = "hex_sha256")]
-    pub snapshot_sha256: [u8; 32],
+    /// Global maximal **EventBlock** **Cid**s at `horizon_hlc` for partial-node anchor retirement.
+    #[serde(default, with = "hex_cid_vec")]
+    pub horizon_frontier: Vec<Cid>,
 }
 
 #[derive(Deserialize)]
@@ -527,145 +502,14 @@ pub struct AuthorityStatusResponse {
     pub authority_id: String,
     /// Current two-stage **Stability Horizon** state.
     pub horizon: HorizonState,
-    /// Latest uploaded **SnapshotBlock** metadata, if any.
-    pub latest_snapshot: Option<SnapshotMeta>,
-    /// Highest assigned relay sequence number (`0` initially).
-    pub latest_relay_seq: u64,
-    /// Highest relay sequence number pruned behind a snapshot (`0` initially).
+    /// Highest assigned **Causal Sequence** number (`0` initially).
+    pub latest_causal_seq: u64,
+    /// Highest **Causal Sequence** number pruned behind the **Stability Horizon** (`0` initially).
     pub max_pruned_seq: u64,
     /// Current global monotonic revision across `_loam_authority`.
     pub kv_revision: u64,
     /// Optional future wall-clock skew limit in milliseconds.
     pub max_clock_skew_ms: Option<u64>,
-}
-
-/// Opaque **EventBlock** envelope exchanged with the **Authority** blind relay.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::BTreeMap;
-/// use loam_core::{DocOp, EventBlock, Hlc, Id, NodeId, RelayBlockEnvelope, Value};
-///
-/// let mut mutations = BTreeMap::new();
-/// mutations.insert(
-///     Id::raw("notes", "n1"),
-///     DocOp::Upsert(BTreeMap::from([("body".to_owned(), Value::Text("hi".to_owned()))])),
-/// );
-/// let block = EventBlock::new(vec![], mutations, Hlc::new(100, 0), NodeId([1u8; 32])).unwrap();
-/// let env = RelayBlockEnvelope::from_event_block(&block).unwrap();
-/// assert_eq!(env.decode_event_block().unwrap(), block);
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayBlockEnvelope {
-    /// Monotonic relay sequence assigned by the Authority (omitted on push requests).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_seq: Option<u64>,
-    /// SHA-256 content identifier of the encoded [`EventBlock`].
-    #[serde(with = "hex_cid")]
-    pub cid: Cid,
-    /// Logical timestamp of the encoded [`EventBlock`].
-    #[serde(with = "hex_hlc")]
-    pub hlc_ts: Hlc,
-    /// Standard RFC 4648 base64-encoded canonical [`encode_event_block`] wire bytes.
-    #[serde(with = "base64_bytes")]
-    pub payload: Vec<u8>,
-}
-
-impl RelayBlockEnvelope {
-    /// Encodes an [`EventBlock`] into an opaque [`RelayBlockEnvelope`] for relay push.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::InvalidEncoding`] if binary encoding fails.
-    pub fn from_event_block(block: &EventBlock) -> Result<Self, CoreError> {
-        Ok(Self {
-            relay_seq: None,
-            cid: block.cid,
-            hlc_ts: block.hlc_ts,
-            payload: encode_event_block(block)?,
-        })
-    }
-
-    /// Decodes and verifies the inner [`EventBlock`] against `self.cid` and `self.hlc_ts`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] if the payload is malformed, fails CID verification, or mismatches
-    /// envelope `cid` / `hlc_ts`.
-    pub fn decode_event_block(&self) -> Result<EventBlock, CoreError> {
-        let block = decode_event_block(&self.payload)?;
-        if block.cid != self.cid {
-            return Err(CoreError::CidMismatch);
-        }
-        if block.hlc_ts != self.hlc_ts {
-            return Err(CoreError::InvalidEncoding(
-                "RelayBlockEnvelope hlc_ts does not match decoded EventBlock".to_string(),
-            ));
-        }
-        Ok(block)
-    }
-}
-
-/// Request DTO for `POST /v1/authority/relay/blocks`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayPushRequest {
-    /// Pushing replica identifier.
-    #[serde(with = "hex_node_id")]
-    pub node_id: NodeId,
-    /// Non-empty batch of opaque **EventBlock** envelopes.
-    pub blocks: Vec<RelayBlockEnvelope>,
-}
-
-/// Response DTO for `POST /v1/authority/relay/blocks`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayPushResponse {
-    /// Number of newly stored blocks assigned a fresh `relay_seq`.
-    pub accepted_count: u64,
-    /// Number of blocks already present with identical `(hlc_ts, payload_sha256)`.
-    pub duplicate_count: u64,
-    /// Authority's latest `relay_seq` after this push.
-    pub latest_relay_seq: u64,
-    /// Current committed **Stability Horizon** timestamp.
-    #[serde(with = "hex_hlc")]
-    pub horizon_hlc: Hlc,
-}
-
-/// Response DTO for `GET /v1/authority/relay/blocks`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayPullResponse {
-    /// Relayed **EventBlock** envelopes with `relay_seq > after_seq`, ordered by `relay_seq`.
-    pub blocks: Vec<RelayBlockEnvelope>,
-    /// Cursor to pass as `after_seq` on the next incremental pull.
-    pub next_seq: u64,
-    /// Highest assigned `relay_seq` on the Authority.
-    pub latest_relay_seq: u64,
-    /// Highest pruned `relay_seq` on the Authority.
-    pub max_pruned_seq: u64,
-    /// `true` if additional blocks exist beyond `next_seq`.
-    pub has_more: bool,
-}
-
-/// Request DTO for `PUT /v1/authority/relay/snapshots/{horizon_hlc}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SnapshotUploadRequest {
-    /// Standard RFC 4648 base64-encoded opaque `SnapshotBlock` bytes.
-    #[serde(with = "base64_bytes")]
-    pub snapshot: Vec<u8>,
-}
-
-/// Response DTO for `GET /v1/authority/relay/snapshots/latest` and `.../snapshots/{horizon_hlc}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SnapshotResponse {
-    /// **Stability Horizon** timestamp of the snapshot.
-    #[serde(with = "hex_hlc")]
-    pub horizon_hlc: Hlc,
-    /// Canonical SHA-256 digest of `snapshot`.
-    #[serde(with = "hex_sha256")]
-    pub snapshot_sha256: [u8; 32],
-    /// Standard RFC 4648 base64-encoded opaque `SnapshotBlock` bytes.
-    #[serde(with = "base64_bytes")]
-    pub snapshot: Vec<u8>,
 }
 
 /// Request DTO for `PUT /v1/authority/consensus/nodes/{node_id}`.
@@ -676,13 +520,10 @@ pub struct JoinNodeRequest {
     /// Client's currently applied **Stability Horizon** timestamp.
     #[serde(with = "hex_hlc")]
     pub horizon_hlc: Hlc,
-    /// SHA-256 digest of the latest snapshot applied by the client, if any.
-    #[serde(default, with = "hex_sha256_opt")]
-    pub snapshot_sha256: Option<[u8; 32]>,
     /// Highest HLC pushed or locally sealed by this replica.
     #[serde(with = "hex_hlc")]
     pub pushed_hlc: Hlc,
-    /// Highest relay sequence number pulled and applied by this replica.
+    /// Highest **Causal Sequence** number pulled and applied by this replica.
     pub pulled_seq: u64,
 }
 
@@ -696,13 +537,11 @@ pub struct JoinNodeResponse {
     pub node_id: NodeId,
     /// Current two-stage **Stability Horizon** state.
     pub horizon: HorizonState,
-    /// Latest uploaded snapshot metadata, if any.
-    pub latest_snapshot: Option<SnapshotMeta>,
     /// Current global consensus KV revision.
     pub kv_revision: u64,
-    /// Current latest relay sequence number.
-    pub latest_relay_seq: u64,
-    /// Current highest pruned relay sequence number.
+    /// Current latest **Causal Sequence** number.
+    pub latest_causal_seq: u64,
+    /// Current highest pruned **Causal Sequence** number.
     pub max_pruned_seq: u64,
 }
 
@@ -715,7 +554,7 @@ pub struct ConsensusAckRequest {
     /// Replica's highest pushed/local HLC watermark.
     #[serde(with = "hex_hlc")]
     pub pushed_hlc: Hlc,
-    /// Replica's highest pulled relay sequence number.
+    /// Replica's highest pulled **Causal Sequence** number.
     pub pulled_seq: u64,
 }
 
@@ -726,9 +565,6 @@ pub struct ConsensusAckResponse {
     pub horizon: HorizonState,
     /// Current global consensus KV revision (for skipping idle KV polls).
     pub kv_revision: u64,
-    /// Non-null when `horizon.horizon_hlc > Hlc::ZERO` and no snapshot has been uploaded for it yet.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "hex_hlc_opt")]
-    pub needs_snapshot_hlc: Option<Hlc>,
 }
 
 /// Response DTO for `GET /v1/authority/consensus/kv`.
@@ -780,9 +616,6 @@ pub struct AuthorityErrorBody {
     /// Authority's `max_pruned_seq` on `join_state_mismatch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_pruned_seq: Option<u64>,
-    /// Authority's latest snapshot metadata when relevant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_snapshot: Option<SnapshotMeta>,
     /// Configured `max_clock_skew_ms` on `clock_skew_too_large`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_clock_skew_ms: Option<u64>,
@@ -830,7 +663,6 @@ impl AuthorityApiError {
                 conflicting_cids: None,
                 current_version: None,
                 max_pruned_seq: None,
-                latest_snapshot: None,
                 max_clock_skew_ms: None,
                 server_time_ms: None,
             }),
@@ -842,13 +674,12 @@ impl AuthorityApiError {
     pub fn http_status(&self) -> u16 {
         match self.error.code.as_str() {
             "invalid_request" | "clock_skew_too_large" | "causal_violation" => 400,
-            "node_not_registered" | "kv_not_found" | "snapshot_not_found" => 404,
+            "node_not_registered" | "kv_not_found" => 404,
             "node_evicted"
             | "stale_write_rejected"
             | "cid_conflict"
             | "version_conflict"
             | "join_state_mismatch"
-            | "snapshot_conflict"
             | "scope_conflict"
             | "checkpoint_conflict" => 409,
             "payload_too_large" => 413,
@@ -887,22 +718,11 @@ impl AuthorityApiError {
         Self::from_code("kv_not_found", message)
     }
 
-    /// Constructs a `404 Not Found` (`snapshot_not_found`) error.
-    #[must_use]
-    pub fn snapshot_not_found(message: impl Into<String>) -> Self {
-        Self::from_code("snapshot_not_found", message)
-    }
-
     /// Constructs a `409 Conflict` (`node_evicted`) error.
     #[must_use]
-    pub fn node_evicted(
-        message: impl Into<String>,
-        horizon_hlc: Hlc,
-        latest_snapshot: Option<SnapshotMeta>,
-    ) -> Self {
+    pub fn node_evicted(message: impl Into<String>, horizon_hlc: Hlc) -> Self {
         let mut err = Self::from_code("node_evicted", message);
         err.error.horizon_hlc = Some(horizon_hlc);
-        err.error.latest_snapshot = latest_snapshot;
         err
     }
 
@@ -941,23 +761,10 @@ impl AuthorityApiError {
         message: impl Into<String>,
         horizon_hlc: Hlc,
         max_pruned_seq: u64,
-        latest_snapshot: Option<SnapshotMeta>,
     ) -> Self {
         let mut err = Self::from_code("join_state_mismatch", message);
         err.error.horizon_hlc = Some(horizon_hlc);
         err.error.max_pruned_seq = Some(max_pruned_seq);
-        err.error.latest_snapshot = latest_snapshot;
-        err
-    }
-
-    /// Constructs a `409 Conflict` (`snapshot_conflict`) error.
-    #[must_use]
-    pub fn snapshot_conflict(
-        message: impl Into<String>,
-        latest_snapshot: Option<SnapshotMeta>,
-    ) -> Self {
-        let mut err = Self::from_code("snapshot_conflict", message);
-        err.error.latest_snapshot = latest_snapshot;
         err
     }
 
@@ -1009,8 +816,7 @@ mod tests {
             assert!(serde_json::from_str::<HorizonState>(&json).is_err());
         }
 
-        // Malformed Cid / NodeId / snapshot_sha256 lengths (63, 65) and uppercase hex must fail.
-        let valid_64 = "a".repeat(64);
+        // Malformed Cid / NodeId / sha256 lengths (63, 65) and uppercase hex must fail.
         let upper_64 = "A".repeat(64);
         let short_63 = "a".repeat(63);
         let long_65 = "a".repeat(65);
@@ -1019,22 +825,13 @@ mod tests {
             assert!(decode_node_id_hex(bad_64).is_err());
             assert!(decode_sha256_hex(bad_64).is_err());
 
-            let meta_json =
-                format!(r#"{{"horizon_hlc":"00000000000000000000","snapshot_sha256":"{bad_64}"}}"#);
-            assert!(serde_json::from_str::<SnapshotMeta>(&meta_json).is_err());
-        }
-
-        // Invalid base64 (non-base64 chars and missing `=` padding) must fail.
-        for bad_b64 in ["***", "AQAAAAE", "AQ==!"] {
-            let env_json = format!(
-                r#"{{"cid":"{valid_64}","hlc_ts":"00000000000000000000","payload":"{bad_b64}"}}"#
+            let horizon_json = format!(
+                r#"{{"horizon_hlc":"00000000000000000000","sealed_hlc":"00000000000000000000","sealed_seq":0,"horizon_frontier":["{bad_64}"]}}"#
             );
             assert!(
-                serde_json::from_str::<RelayBlockEnvelope>(&env_json).is_err(),
-                "must reject invalid base64 `{bad_b64}`"
+                serde_json::from_str::<HorizonState>(&horizon_json).is_err(),
+                "must reject malformed horizon_frontier cid `{bad_64}`"
             );
-            let snap_json = format!(r#"{{"snapshot":"{bad_b64}"}}"#);
-            assert!(serde_json::from_str::<SnapshotUploadRequest>(&snap_json).is_err());
         }
 
         // Invalid JSON text in ConsensusKvPutRequest and AuthorityRecord must fail.

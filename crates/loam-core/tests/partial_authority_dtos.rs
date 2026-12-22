@@ -4,14 +4,13 @@ use loam_core::codec::{BinaryReader, encode_map_key};
 use loam_core::{
     AuthorityApiError, BootstrapCursor, BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest,
     BootstrapResponse, Cid, CollectionFilter, CompactedDocCheckpointRequest, CoreError,
-    DOMAIN_TAG_CHECKPOINT, DOMAIN_TAG_DOC, DocOp, EncryptedRelayBlock, EncryptedRelayPullResponse,
-    EncryptedRelayPushRequest, EncryptedRelayPushResponse, EncryptionContext, EventBlock, Hlc, Id,
-    LwwStamp, MapDelta, MapKey, NodeId, PayloadCipher, RelayPullRequest, SlicedRelayBlock,
-    SyncFilter, SyncMode, Value, compute_checkpoint_cid, compute_payload_commitment,
-    decode_doc_op_meta, decode_event_block_meta, decode_hash16_hex, decode_merkle_proof,
-    decode_nonce_hex, encode_doc_op_bytes, encode_doc_op_meta, encode_event_block_meta,
-    encode_hash16_hex, encode_merkle_proof, encode_nonce_hex, generate_random_nonce,
-    seal_doc_payload,
+    DOMAIN_TAG_CHECKPOINT, DOMAIN_TAG_DOC, DocOp, EncryptedRelayBlock, EncryptionContext,
+    EventBlock, Hlc, Id, LwwStamp, MapDelta, MapKey, NodeId, PayloadCipher, RelayPullRequest,
+    RelayPullResponse, RelayPushRequest, RelayPushResponse, SlicedRelayBlock, SyncFilter, SyncMode,
+    Value, compute_checkpoint_cid, compute_payload_commitment, decode_doc_op_meta,
+    decode_event_block_meta, decode_hash16_hex, decode_merkle_proof, decode_nonce_hex,
+    encode_doc_op_bytes, encode_doc_op_meta, encode_event_block_meta, encode_hash16_hex,
+    encode_merkle_proof, encode_nonce_hex, generate_random_nonce, seal_doc_payload,
 };
 use sha2::{Digest, Sha256};
 
@@ -176,7 +175,7 @@ fn partial_authority_v1_dtos_round_trip_json_and_binary_codecs() {
     let block = sample_multi_doc_block();
     let block_nonce = generate_random_nonce();
 
-    // 1. EncryptedRelayBlock + EncryptedRelayPushRequest / Response.
+    // 1. EncryptedRelayBlock + RelayPushRequest / Response.
     let enc_block = EncryptedRelayBlock::from_event_block(&block, block_nonce, &cipher)
         .expect("encrypt relay block");
     let enc_json = serde_json::to_string(&enc_block).expect("serialize EncryptedRelayBlock");
@@ -201,17 +200,17 @@ fn partial_authority_v1_dtos_round_trip_json_and_binary_codecs() {
         );
     }
 
-    let push_req = EncryptedRelayPushRequest {
+    let push_req = RelayPushRequest {
         node_id: NodeId([0x11; 32]),
         blocks: vec![enc_block.clone()],
     };
     let push_req_json = serde_json::to_string(&push_req).expect("serialize push req");
     assert_eq!(
-        serde_json::from_str::<EncryptedRelayPushRequest>(&push_req_json).expect("deser push req"),
+        serde_json::from_str::<RelayPushRequest>(&push_req_json).expect("deser push req"),
         push_req
     );
 
-    let push_resp = EncryptedRelayPushResponse {
+    let push_resp = RelayPushResponse {
         accepted_count: 1,
         duplicate_count: 2,
         staged_count: 3,
@@ -220,12 +219,11 @@ fn partial_authority_v1_dtos_round_trip_json_and_binary_codecs() {
     };
     let push_resp_json = serde_json::to_string(&push_resp).expect("serialize push resp");
     assert_eq!(
-        serde_json::from_str::<EncryptedRelayPushResponse>(&push_resp_json)
-            .expect("deser push resp"),
+        serde_json::from_str::<RelayPushResponse>(&push_resp_json).expect("deser push resp"),
         push_resp
     );
 
-    // 2. RelayPullRequest, SlicedRelayBlock (unsliced & sliced), EncryptedRelayPullResponse.
+    // 2. RelayPullRequest, SlicedRelayBlock (unsliced & sliced), RelayPullResponse.
     let filter = SyncFilter::partial(vec![
         CollectionFilter::scoped("tasks", ["proj:A".to_string()]).expect("scoped filter"),
     ])
@@ -296,7 +294,7 @@ fn partial_authority_v1_dtos_round_trip_json_and_binary_codecs() {
         sliced_local
     );
 
-    let pull_resp = EncryptedRelayPullResponse {
+    let pull_resp = RelayPullResponse {
         blocks: vec![unsliced_rt, sliced_rt],
         next_seq: 7,
         latest_causal_seq: 9,
@@ -305,8 +303,7 @@ fn partial_authority_v1_dtos_round_trip_json_and_binary_codecs() {
     };
     let pull_resp_json = serde_json::to_string(&pull_resp).expect("serialize pull resp");
     assert_eq!(
-        serde_json::from_str::<EncryptedRelayPullResponse>(&pull_resp_json)
-            .expect("deser pull resp"),
+        serde_json::from_str::<RelayPullResponse>(&pull_resp_json).expect("deser pull resp"),
         pull_resp
     );
 
@@ -482,9 +479,9 @@ fn partial_authority_v1_dtos_reject_malformed_hex_and_base64() {
         assert!(serde_json::from_str::<EncryptedRelayBlock>(&json).is_err());
     }
 
-    // Bad node_id in EncryptedRelayPushRequest.
+    // Bad node_id in RelayPushRequest.
     let bad_push_node = format!(r#"{{"node_id":"{}","blocks":[]}}"#, "B".repeat(64));
-    assert!(serde_json::from_str::<EncryptedRelayPushRequest>(&bad_push_node).is_err());
+    assert!(serde_json::from_str::<RelayPushRequest>(&bad_push_node).is_err());
 
     let ok_meta = format!(
         r#"{{"cid":"{valid_cid}","hlc_ts":"{valid_hlc}","node_id":"{valid_node}","parents":[],"doc_count":1,"docs":[{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"Upsert":[{{"Scalar":{{"name":"x"}}}}]}},"payload_commitment":"{valid_commit}"}}]}}"#
