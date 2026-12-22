@@ -1,6 +1,6 @@
 # Authority Partial Sync and Encrypted Payloads Design
 
-> **Status:** Proposed (for review prior to implementation)  
+> **Status:** Implemented (v1)  
 > **Related ADR:** [ADR 0008](adr/0008-authority-partial-sync-and-encrypted-payloads.md)  
 > **Builds on:** [ADR 0001](adr/0001-transaction-scoped-immutable-event-blocks.md), [ADR 0002](adr/0002-per-column-lww-shadow-state-and-constraint-free-present-tables.md), [ADR 0003](adr/0003-snapshot-boundary-anchors-and-single-delta-mst.md), [ADR 0006](adr/0006-inline-present-table-crdt-metadata-and-compressed-history.md), [ADR 0007](adr/0007-recursive-loam-map-crdt-and-binary-projection.md)
 
@@ -17,9 +17,9 @@
 
 ---
 
-## 2. Proposed Domain Language (`GLOSSARY.md` updates)
+## 2. Domain Language (`GLOSSARY.md`)
 
-Once this design is approved, `GLOSSARY.md` will be updated with the following canonical terms and revisions:
+The following canonical terms and revisions are recorded in `GLOSSARY.md`:
 
 - **Scope** *(new)*: An immutable, plaintext routing partition value carried by a designated `NOT NULL TEXT` field on a **Document** in a scoped **Collection**, enabling partial-table synchronization and optional per-**Scope** encryption keys without extra SQLite columns.
   _Avoid_: Shard key, bucket ID, owner ID, tenant column
@@ -120,8 +120,10 @@ pub enum SyncMode {
 ```
 
 - `CollectionFilter` with `scopes: Some(_)` on an **unscoped** **Collection** is rejected (`LoamError::InvalidQuery` / `400 invalid_request`).
-- Local-only **Collection**s (`replicated = false`) are exempt from `SyncFilter` and remain freely readable/writable in both modes.
-- In `SyncMode::Partial`, `HookState` / `seal_local_mutations()` checks every touched replicated `(collection, doc_id, scope)` against `SyncFilter` before committing; any out-of-filter write aborts the transaction with `LoamError::OutsideSyncFilter`.
+- An empty `SyncFilter::Partial(vec![])` is valid (all replicated writes fail with `OutsideSyncFilter`, local-only writes work, and `expand_filter` can subscribe later).
+- Local-only **Collection**s (`replicated = false`) are exempt from `SyncFilter` and remain freely readable/writable in both modes, including before initial bootstrap.
+- In `SyncMode::Partial`, `partial_bootstrapped` is persisted in `_loam_meta` (set atomically by `cold_start_from_bootstrap` / `fast_forward_to_bootstrap`, including against an empty `cut_seq = 0` **Authority**, surviving reopen, and cleared by `leave_and_reset_to_full`). Replicated writes fail eagerly with `LoamError::PartialBootstrapRequired` until set.
+- `HookState` (`sqlite3_preupdate_hook`) performs eager per-statement validation for `PartialBootstrapRequired`, `OutsideSyncFilter`, and `ImmutableScope` so nested `tx.savepoint` calls roll back only rejected statements when caught, whereas uncaught errors abort the entire `db.tx` atomically (including local-only writes in the same transaction). `sql_exec` primary-key renames (`UPDATE ... SET _id = new_id`) validate as `Delete(old) + Insert(new)` against `SyncFilter` (requiring a non-empty new `scope` and recording `old_scope` on the `DeleteDoc` `DocOpMeta`).
 
 ---
 
@@ -400,26 +402,28 @@ A cold-starting, fast-forwarding, or subscription-expanding client calls `POST /
 2. It scans `crdt_docs` matching `SyncFilter` (using the `(collection_id, scope_id, doc_id)` index).
 3. For each matching **Document**, it streams the minimal deduplicated set of live `doc_chunks` referenced by `crdt_docs` (ordered by `(hlc_ts, cid_or_checkpoint)`), plus the **Document**'s surviving pre-horizon metadata stamps/tombstones (including any compacted doc tombstone watermarks if post-horizon edits exist).
 4. **Pagination:** Large bootstraps paginate cleanly by `(cut_seq, after_collection, after_doc_id)` so responses stay bounded in memory while anchored to the **exact same `cut_seq`** (post-cut events wait in incremental pull `after_seq = cut_seq`).
-5. **Client application:** On the client, chunks are decrypted, verified against `payload_commitment` and `aad`, replayed deterministically in `(hlc_ts, cid)` order into `DocState` / **Present Table**s / `_loam_dormant_state`, and `authority_last_pulled_seq` is set to `cut_seq`.
+5. **Cut HLC & boundary anchors:** `BootstrapResponse` returns `cut_hlc` (`>= max(hlc)` of all frontier blocks at `cut_seq`), `horizon_frontier` (global maximal **Cid**s at `horizon_hlc`), and `boundary_anchors` (compacted anchors unioned with in-scope `seq <= cut_seq` **Cid**s still in `causal_log` so subsequent sliced pulls materialize without parking in `PendingPool` and without leaking out-of-scope **Cid**s).
+6. **Client application:** On the client, chunks are decrypted, verified against `payload_commitment` and `aad`, replayed deterministically in `(hlc_ts, cid)` order into `DocState` / **Present Table**s / `_loam_dormant_state`, local `Hlc` advances to `max(local_hlc, cut_hlc, horizon_hlc)`, `partial_bootstrapped` is set to `true` in `SyncMode::Partial`, and `authority_last_pulled_seq` is set to `cut_seq`.
 
 ### 5.6. Two-Stage Stability Horizon Consensus (Updated for `causal_seq`)
 
 The existing two-stage barrier (`sealed_hlc` → `horizon_hlc`) stays intact, now driven by `causal_seq`:
-1. When a partial node pulls `GET /v1/authority/relay/blocks?after_seq=...` with its `SyncFilter`, even if every scanned block is filtered out, `next_seq` advances to the last scanned `causal_seq` (up to `latest_causal_seq`).
+1. When a partial node pulls `POST /v1/authority/relay/pull` with its `SyncFilter`, even if every scanned block is filtered out, `next_seq` advances to the last scanned `causal_seq` (up to `latest_causal_seq`).
 2. Therefore partial nodes advance `pulled_seq` monotonically right alongside full nodes and **never stall Stability Horizon consensus**.
+3. On Stage-2 commit, the **Authority** automatically compacts blind CRDT state to `horizon_hlc` and publishes `horizon_frontier` in `_loam/horizon` (`HorizonState`). While any unpushed locally originated block exists (`node_id == local_node_id AND hlc_ts > authority_last_pushed_hlc`), `prepare_ack()` holds `pushed_hlc` at the committed `horizon_hlc` so no parent referenced by an unpushed local block is compacted.
 
 ---
 
 ## 6. Authority REST API v1 Refactor Summary
 
-All routes keep base prefix `/v1/authority` and `protocol_version = 1` (update to `docs/authority-api.md` will happen during implementation):
+All routes keep base prefix `/v1/authority` and `protocol_version = 1` (see [docs/authority-api.md](authority-api.md)):
 
 | Route | Purpose | Key Changes from Current v1 |
 | :--- | :--- | :--- |
 | `GET /v1/authority/status` | Discovery & watermarks | Returns `horizon`, `latest_causal_seq`, `max_pruned_seq`, `kv_revision`, `max_clock_skew_ms` (Authority document payloads always use `PayloadCipher`). |
 | `POST /v1/authority/relay/blocks` | Push metadata + encrypted doc chunks | Accepts `EncryptedRelayBlock` (`EventBlockMeta`, `block_nonce`, `MapKeyOpMeta`s, per-doc ciphertexts); runs metadata DAG gate; returns `accepted_count`, `duplicate_count`, `staged_count`, `latest_causal_seq`, `horizon_hlc`. |
 | `POST /v1/authority/relay/pull` *(replaces GET query)* | Filtered causal pull | Accepts `{ after_seq, limit, filter: SyncFilter }`; returns sliced blocks with `projected_parents`, `next_seq`, `latest_causal_seq`, `max_pruned_seq`, `has_more`. |
-| `POST /v1/authority/bootstrap` *(replaces snapshot GETs)* | On-demand Causal-Cut Bootstrap | Accepts `{ filter, cut_seq?, cursor?, limit }`; returns live encrypted doc chunks, stamps, `cut_seq`, `horizon_hlc`, `frontier`, `boundary_anchors`, `next_cursor`. |
+| `POST /v1/authority/bootstrap` *(replaces snapshot GETs)* | On-demand Causal-Cut Bootstrap | Accepts `{ filter, cut_seq?, cursor?, limit }`; returns live encrypted doc chunks, stamps, `cut_seq`, `cut_hlc`, `horizon_hlc`, `horizon_frontier`, `frontier`, `boundary_anchors`, `next_cursor`. |
 | `PUT /v1/authority/relay/checkpoints/{horizon_hlc}` *(optional)* | Upload compacted doc checkpoint | Accepts single re-encrypted doc checkpoint replacing fragmented pre-horizon chunks at `horizon_hlc`. |
 | `PUT /v1/authority/consensus/nodes/{node_id}` | Join / re-join replica | Verifies `horizon_hlc`, `pushed_hlc`, `pulled_seq` (no `snapshot_sha256` required). |
 | `DELETE /v1/authority/consensus/nodes/{node_id}` | Evict / remove replica | Unchanged semantics. |
@@ -443,11 +447,15 @@ New error codes in `AuthorityApiError`:
 - Add `_loam_meta` keys:
   - `sync_mode` (`"full"` or `"partial"`)
   - `sync_filter` (serialized `SyncFilter`)
+  - `partial_bootstrapped` (`"1"` once `cold_start_from_bootstrap` or `fast_forward_to_bootstrap` completes; cleared by `leave_and_reset_to_full`)
+  - `last_cut_hlc` (upper-bound bootstrap `cut_hlc` for retaining post-horizon bootstrap anchors during compaction until `horizon_hlc >= last_cut_hlc`)
 - **In `SyncMode::Partial`:**
   - `_mst_nodes` is **not maintained** and `mst_meta` stays empty (`0` B-tree pages).
   - Calling `db.sync()` P2P RBSR methods (`initiate`, `initiate_with_config`, `responder`, `step`) returns `LoamError::PartialSyncRequiresAuthority`.
   - `_loam_history_log` stores only subscribed blocks (with sliced `docs` + compact Merkle multiproofs when sliced), plus a lightweight `projected_parents_blob` column (nullable; only used when `projected_parents != parents`).
+  - Unpushed locally originated blocks are tracked solely via `node_id == local_node_id AND hlc_ts > authority_last_pushed_hlc` (no extra `_loam_history_log` column), driving `prepare_push*`, `shrink_filter`, and `prepare_ack`.
   - `prepare_push()` / `prepare_push_batch()` only emit **locally originated** (`node_id == local_node_id`) **EventBlock**s; because partial local writes are restricted to `SyncFilter`, pushed blocks are always complete (unsliced), and partial nodes never re-push sliced remote blocks.
+  - Permanent push rejections (e.g., cross-scope `scope_conflict` from `put()`) surface the **Authority** error directly without silently discarding local state; callers recover via `fast_forward_to_bootstrap`, which archives conflicting/evicted local blocks into `_loam_rejected_log` and returns them in `FastForwardReport`.
 - **In `SyncMode::Full`:**
   - `_mst_nodes` and `db.sync()` work identically to today.
   - `db.sync().load_blocks()` / RBSR exchange plaintext `EventBlock`s (no cipher required).
@@ -466,9 +474,9 @@ New error codes in `AuthorityApiError`:
   - `cipher: Option<Arc<dyn PayloadCipher>>` (required when talking to an encrypted **Authority**; `None` allowed for offline/P2P full sync)
 - Opening an existing DB validates `sync_mode` matches persisted `_loam_meta['sync_mode']` (explicit transition APIs prevent accidental mode confusion).
 - **Explicit transitions:**
-  - `db.authority().expand_filter(added: SyncFilter)` — requests a Causal-Cut Bootstrap pinned to `cut_seq = latest_causal_seq` for only the newly added `(collection, scope)` slices (automatically recovering any previously stripped **Document**s from earlier multi-doc **EventBlock**s), pulls incremental events for existing slices up to `cut_seq`, merges both in one atomic SQLite transaction with the combined `projected_frontier`, and updates persisted `sync_filter` and `last_pulled_seq = cut_seq`.
-  - `db.authority().shrink_filter(removed: SyncFilter)` — deletes local rows and unreferenced history for the removed slices (no CRDT `DeleteDoc` emitted!), updates `sync_filter`, and runs cleanly offline.
-  - `db.authority().leave()` — succeeds in `SyncMode::Full`; in `SyncMode::Partial`, returns `LoamError::PartialSyncRequiresAuthority` unless the caller invokes `db.authority().leave_and_reset_to_full()`, which clears Authority state and resets local replicated tables cleanly to avoid pretending a partial slice is a full P2P replica.
+  - `db.authority().expand_filter(added, delta_bootstrap_pages, existing_slice_pulls)` — overlays a Causal-Cut Bootstrap pinned to `cut_seq` for only the newly added `(collection, scope)` slices (automatically recovering any previously stripped **Document**s from earlier multi-doc **EventBlock**s) together with incremental pulls for existing slices up to `cut_seq` in one atomic SQLite transaction as a non-destructive CRDT/LWW overlay, preserving unpushed local writes, combining the `cut_seq` frontier with unpushed local tips, and updating persisted `sync_filter` and `last_pulled_seq = cut_seq`.
+  - `db.authority().shrink_filter(removed: SyncFilter)` — fails fast with `LoamError::UnpushedLocalWrites` if any unpushed locally originated **EventBlock** touches a removed slice (including multi-doc blocks spanning kept and removed slices); otherwise deletes local rows and unreferenced history for the removed slices (no CRDT `DeleteDoc` emitted!), updates `sync_filter` (empty resulting filter is valid), and runs cleanly offline.
+  - `db.authority().leave()` — succeeds in `SyncMode::Full`; in `SyncMode::Partial`, returns `LoamError::PartialSyncRequiresAuthority` unless the caller invokes `db.authority().leave_and_reset_to_full()`, which clears Authority state (including `partial_bootstrapped`) and resets local replicated tables cleanly (preserving `replicated = false` **Collection**s) to avoid pretending a partial slice is a full P2P replica.
 
 ---
 

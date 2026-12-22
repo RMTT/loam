@@ -11,8 +11,12 @@ A key-addressed, typed CRDT entity within a **Collection** whose fields merge in
 _Avoid_: Model, row struct, schemaless JSON blob
 
 **Collection**:
-A named namespace of **Document**s sharing a field schema, secondary indexes, and a corresponding SQL **Present Table**, configured as replicated by default or marked local-only (`replicated = false`) to persist on the local replica without emitting **EventBlock**s.
+A named namespace of **Document**s sharing a field schema, secondary indexes, an optional immutable **Scope** field, and a corresponding SQL **Present Table**, configured as replicated by default or marked local-only (`replicated = false`) to persist on the local replica without emitting **EventBlock**s.
 _Avoid_: Bucket, user table
+
+**Scope**:
+An immutable, plaintext routing partition value carried by a designated non-null text field on a **Document** in a scoped **Collection**, enabling partial synchronization and per-**Scope** encryption keys.
+_Avoid_: Shard key, bucket ID, owner ID, tenant column
 
 **Present Table**:
 The relational SQL table projecting the current winning field values of live **Document**s in a **Collection** for native SQL queries, joins, and B-tree indexing, free of secondary uniqueness or foreign-key constraints that could abort concurrent merges.
@@ -21,7 +25,7 @@ _Avoid_: View, CRDT table
 ### Causal History and Replication
 
 **EventBlock**:
-An immutable, content-addressed causal unit recording all **Document** and field mutations produced by a single atomic transaction, linked to the **Materialized Frontier** observed when it was created.
+An immutable, content-addressed causal unit split into plaintext metadata (causal links, touched **Document**, **Scope**, and field metadata, and salted payload commitments) and per-**Document** payloads produced by a single atomic transaction under a key-independent Merkle-rooted identifier, linked to the **Materialized Frontier** observed when it was created.
 _Avoid_: Single-field event, op log entry, commit
 
 **Materialized Frontier**:
@@ -37,23 +41,47 @@ An **EventBlock** whose timestamp lies at or below the **Authority**'s **Stabili
 _Avoid_: Finalized op, confirmed block
 
 **MST**:
-A deterministic, history-independent search tree over uncompacted **EventBlock** keys ordered by logical timestamp, used to isolate missing events between peers in minimal round trips.
+A deterministic, history-independent search tree over uncompacted **EventBlock** keys ordered by logical timestamp, used for full-sync peer-to-peer reconciliation and omitted in partial **SyncMode**.
 _Avoid_: State tree, B-tree, event store
+
+**SyncMode**:
+A replica's synchronization topology—`Full` (retains all replicated **Collection**s and an **MST** for peer-to-peer or **Authority** sync) or `Partial` (requires an **Authority**, omits the **MST**, and syncs only a **SyncFilter**).
+_Avoid_: Light mode, thin client, sparse mode
+
+**SyncFilter**:
+A replica's replication subscription selecting either all replicated **Collection**s or a subset of replicated **Collection**s and optional **Scope** sets.
+_Avoid_: Shape query, SQL filter, WHERE clause
+
+**Causal Sequence**:
+A monotonic sequence number assigned by the **Authority** strictly after all causal parents of an **EventBlock** are present, preserving causal ordering across partial pulls.
+_Avoid_: Arrival sequence, relay offset, LSN
+
+**Projected Parents**:
+The delivery-envelope ancestor identifiers computed by the **Authority** for a partial pull by bridging skipped out-of-scope events to the nearest in-scope ancestors or **Compacted Boundary Anchor**s without altering the immutable **EventBlock**.
+_Avoid_: Rewritten parents, synthetic edges, virtual ancestors
 
 ### Stability and Compaction
 
 **Authority**:
-An optional, transport-agnostic service exposing two capabilities—a blind store-and-forward relay for opaque **EventBlock**s and **SnapshotBlock**s, and consensus data for **Stability Horizon** advancement and linearizable app KV—without impeding offline peer-to-peer operation.
+An optional, transport-agnostic service acting as a metadata-aware causal router, **Blind CRDT Metadata Engine**, **Stability Horizon** consensus coordinator, and linearizable CAS app KV store without impeding offline peer-to-peer full sync.
 _Avoid_: Master node, primary server, coordinator
+
+**Blind CRDT Metadata Engine**:
+The **Authority** subsystem that tracks plaintext per-**Document** LWW stamps, tombstones, and keyed map-path digests without decrypting payload values, enabling automatic horizon compaction and **Causal-Cut Bootstrap**.
+_Avoid_: Server database, plaintext mirror, master state
+
+**PayloadCipher**:
+An application-supplied cryptographic trait seam that transforms per-**Document** payloads with metadata-bound Associated Data and produces opaque map-path digests before **Authority** transit.
+_Avoid_: Transport TLS, disk encryption
 
 **Stability Horizon**:
 The logical-time cutoff (`horizon_hlc`) agreed through the **Authority**'s two-stage consensus barrier at or below which no new **Tentative Event** can be admitted, enabling safe local compaction of historical events and tombstones.
 _Avoid_: Watermark, GC threshold, checkpoint timestamp
 
-**SnapshotBlock**:
-An immutable baseline exported by a synced replica at a **Stability Horizon** (`horizon_hlc`), verified by SHA-256 (`snapshot_sha256`), and stored opaquely by the **Authority** blind relay, capturing live **Collection** state together with **Compacted Boundary Anchor**s for cold-starting or lagging replicas.
-_Avoid_: Backup dump, database image
+**Causal-Cut Bootstrap**:
+An **Authority**-assembled, paginated baseline at a consistent **Causal Sequence** delivering the minimal live encrypted **Document** chunks, surviving metadata watermarks, frontier, and **Compacted Boundary Anchor**s for a requested **SyncFilter**.
+_Avoid_: SnapshotBlock, backup dump, database image
 
 **Compacted Boundary Anchor**:
-A pre-horizon **EventBlock** identifier preserved inside a **SnapshotBlock** because surviving post-horizon **Causally Stable Event**s still reference it directly as a causal parent.
+A pre-horizon **EventBlock** identifier retained across horizon compaction and **Causal-Cut Bootstrap** so surviving or post-bootstrap events can satisfy compacted causal parents.
 _Avoid_: Ghost parent, dangling hash, stub event

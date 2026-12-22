@@ -14,7 +14,7 @@
 ## Capabilities
 
 - Guarantee Causal and Eventual consistency.
-- Sync database via peer-to-peer or blind relay server.
+- Sync database peer-to-peer (full sync) or via an optional Authority (full or partial sync with encrypted payloads).
 - Optional Authority for consensus.
 
 ## Quick start
