@@ -18,9 +18,12 @@ use loam_core::{
 };
 use sha2::{Digest, Sha256};
 
+/// Value-free Blind CRDT Metadata Engine, horizon GC, checkpoints, and Causal-Cut Bootstrap.
+pub mod blind_crdt;
 /// Metadata-only causal DAG router, slice indexes, and memoized `projected_parents` engine.
 pub mod causal_router;
 
+pub use blind_crdt::{BlindCrdtEngine, ChunkId, CompactionSummary, compute_chunk_set_hash};
 pub use causal_router::{CausalRouter, HorizonPruneSummary};
 
 /// Default maximum total decoded payload bytes accepted per `push_blocks` call (16 MiB).

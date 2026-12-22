@@ -55,6 +55,12 @@ struct StagedEntry {
     missing_parents: usize,
 }
 
+pub(crate) struct SequencedBlockParts<'a> {
+    pub(crate) meta: &'a EventBlockMeta,
+    pub(crate) block_nonce: [u8; 16],
+    pub(crate) ciphertexts: &'a [Vec<u8>],
+}
+
 /// Summary returned by [`CausalRouter::prune_up_to_horizon`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HorizonPruneSummary {
@@ -269,6 +275,98 @@ impl CausalRouter {
         self.staging.get(cid).map(|s| s.block.content_sha256)
     }
 
+    pub(crate) fn sequenced_block_parts(&self, seq: u64) -> Option<SequencedBlockParts<'_>> {
+        self.causal_log.get(&seq).map(|b| SequencedBlockParts {
+            meta: &b.meta,
+            block_nonce: b.block_nonce,
+            ciphertexts: b.ciphertexts.as_slice(),
+        })
+    }
+
+    pub(crate) fn sequenced_seqs_up_to(&self, cut_seq: u64) -> Vec<u64> {
+        self.causal_log
+            .range((Bound::Unbounded, Bound::Included(cut_seq)))
+            .map(|(&seq, _)| seq)
+            .collect()
+    }
+
+    pub(crate) fn frontier_and_cut_hlc_at_seq(&self, cut_seq: u64) -> (Vec<Cid>, Hlc) {
+        if cut_seq == 0 {
+            return (Vec::new(), self.horizon_hlc);
+        }
+        let mut candidates: BTreeSet<Cid> = self.compacted_frontier.clone();
+        let mut superseded: HashSet<Cid> = HashSet::new();
+        let mut tip_hlcs: HashMap<Cid, Hlc> = HashMap::new();
+
+        for stored in self.causal_log.range(..=cut_seq).map(|(_, s)| s) {
+            candidates.insert(stored.meta.cid);
+            tip_hlcs.insert(stored.meta.cid, stored.meta.hlc_ts);
+            for &parent_cid in &stored.meta.parents {
+                superseded.insert(parent_cid);
+            }
+        }
+
+        let frontier: Vec<Cid> = candidates
+            .into_iter()
+            .filter(|cid| !superseded.contains(cid))
+            .collect();
+        let mut cut_hlc = self.horizon_hlc;
+        for &cid in &frontier {
+            if let Some(&hlc) = tip_hlcs.get(&cid).or_else(|| self.known_hlcs.get(&cid)) {
+                cut_hlc = cut_hlc.max(hlc);
+            }
+        }
+        (frontier, cut_hlc)
+    }
+
+    pub(crate) fn validate_filter_against_collections(
+        &self,
+        filter: &SyncFilter,
+    ) -> Result<(), AuthorityApiError> {
+        if let SyncFilter::Partial(filters) = filter {
+            for col_filter in filters {
+                if col_filter.scopes.is_some()
+                    && let Some(&col_id) = self.collection_ids.get(&col_filter.collection)
+                    && self.collection_scoped.get(&col_id) == Some(&false)
+                {
+                    return Err(AuthorityApiError::invalid_request(format!(
+                        "CollectionFilter for unscoped Collection '{}' cannot specify scopes",
+                        col_filter.collection
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn collection_is_scoped(&self, collection: &str) -> Option<bool> {
+        let &col_id = self.collection_ids.get(collection)?;
+        self.collection_scoped.get(&col_id).copied()
+    }
+
+    pub(crate) fn doc_scope_matches(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        scope: Option<&str>,
+    ) -> Option<bool> {
+        let &col_id = self.collection_ids.get(collection)?;
+        let existing = self.doc_scopes.get(&(col_id, doc_id.to_owned()))?;
+        Some(match (existing, scope) {
+            (None, None) => true,
+            (Some(existing_id), Some(s)) => self.scope_ids.get(s) == Some(existing_id),
+            _ => false,
+        })
+    }
+
+    pub(crate) fn cached_horizon_frontier(&self) -> Vec<Cid> {
+        if self.horizon_hlc == Hlc::ZERO {
+            Vec::new()
+        } else {
+            self.compacted_frontier.iter().copied().collect()
+        }
+    }
+
     /// Validates an atomic batch of [`EncryptedRelayBlock`]s strictly from plaintext metadata,
     /// stages blocks missing causal ancestors, and drains causally ready blocks in ascending
     /// `(hlc_ts, cid)` order into monotonic `causal_seq` numbers.
@@ -289,6 +387,14 @@ impl CausalRouter {
         &mut self,
         req: &EncryptedRelayPushRequest,
     ) -> Result<EncryptedRelayPushResponse, AuthorityApiError> {
+        let (resp, _sequenced) = self.push_encrypted_blocks_with_sequenced(req)?;
+        Ok(resp)
+    }
+
+    pub(crate) fn push_encrypted_blocks_with_sequenced(
+        &mut self,
+        req: &EncryptedRelayPushRequest,
+    ) -> Result<(EncryptedRelayPushResponse, Vec<u64>), AuthorityApiError> {
         if req.blocks.is_empty() {
             return Err(AuthorityApiError::invalid_request(
                 "encrypted relay push batch must contain at least one block",
@@ -595,6 +701,7 @@ impl CausalRouter {
         }
 
         let mut accepted_count = 0u64;
+        let mut sequenced_seqs = Vec::new();
         while let Some((_, cid)) = ready_heap.pop_first() {
             let Some(stored) = ready_blocks.remove(&cid) else {
                 continue;
@@ -614,6 +721,7 @@ impl CausalRouter {
 
             self.cid_to_seq.insert(cid, seq);
             self.causal_log.insert(seq, stored);
+            sequenced_seqs.push(seq);
             accepted_count += 1;
 
             if let Some(waiters) = self.reverse_waiters.remove(&cid) {
@@ -638,13 +746,16 @@ impl CausalRouter {
             .filter(|cid| self.staging.contains_key(cid))
             .count() as u64;
 
-        Ok(EncryptedRelayPushResponse {
-            accepted_count,
-            duplicate_count,
-            staged_count,
-            latest_causal_seq: self.latest_causal_seq,
-            horizon_hlc: self.horizon_hlc,
-        })
+        Ok((
+            EncryptedRelayPushResponse {
+                accepted_count,
+                duplicate_count,
+                staged_count,
+                latest_causal_seq: self.latest_causal_seq,
+                horizon_hlc: self.horizon_hlc,
+            },
+            sequenced_seqs,
+        ))
     }
 
     /// Pulls up to `req.limit` matching (optionally sliced) [`SlicedRelayBlock`]s with
@@ -678,19 +789,7 @@ impl CausalRouter {
             AuthorityApiError::invalid_request(format!("invalid SyncFilter in pull request: {e}"))
         })?;
 
-        if let SyncFilter::Partial(filters) = &req.filter {
-            for col_filter in filters {
-                if col_filter.scopes.is_some()
-                    && let Some(&col_id) = self.collection_ids.get(&col_filter.collection)
-                    && self.collection_scoped.get(&col_id) == Some(&false)
-                {
-                    return Err(AuthorityApiError::invalid_request(format!(
-                        "CollectionFilter for unscoped Collection '{}' cannot specify scopes",
-                        col_filter.collection
-                    )));
-                }
-            }
-        }
+        self.validate_filter_against_collections(&req.filter)?;
 
         let cap = req.limit.min(MAX_PULL_LIMIT) as usize;
         let mut matched_seqs = self.collect_matching_seqs(req.after_seq, &req.filter, cap + 1);
