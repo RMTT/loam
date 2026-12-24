@@ -13,6 +13,7 @@ use crate::model::{Cid, DocOp, Id, Value};
 
 /// Operation kind for an opaque 16-byte keyed `LoamMap` delta key hash in [`MapKeyOpMeta`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MapKeyOpKind {
     /// Assigned a scalar (or `Null`) value.
     SetScalar,

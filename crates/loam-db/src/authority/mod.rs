@@ -1,4 +1,5 @@
 mod bootstrap;
+mod client;
 mod compaction;
 
 use std::collections::BTreeSet;
@@ -29,6 +30,10 @@ use crate::storage::{
 use crate::sync::IngestReport;
 
 pub use bootstrap::FastForwardReport;
+pub use client::{
+    AuthorityPushReport, AuthoritySyncReport, DEFAULT_AUTHORITY_PAGE_LIMIT,
+    DEFAULT_AUTHORITY_PUSH_BATCH_BLOCKS, DEFAULT_AUTHORITY_PUSH_BATCH_BYTES,
+};
 pub use compaction::CompactionReport;
 
 pub(super) const META_AUTHORITY_ID: &str = "authority_id";

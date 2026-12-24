@@ -24,14 +24,14 @@ pub mod sync;
 pub use authority::{
     AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SYSTEM_PREFIX, AuthorityApiError,
     AuthorityErrorBody, AuthorityRecord, AuthorityStatusResponse, BootstrapCursor,
-    BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest, BootstrapResponse, CollectionFilter,
-    CompactedDocCheckpointRequest, ConsensusAckRequest, ConsensusAckResponse,
-    ConsensusKvListResponse, ConsensusKvPutRequest, EncryptedRelayBlock, HorizonState,
-    JoinNodeRequest, JoinNodeResponse, RelayPullRequest, RelayPullResponse, RelayPushRequest,
-    RelayPushResponse, SlicedRelayBlock, SyncFilter, SyncMode, compute_checkpoint_cid,
-    decode_cid_hex, decode_hash16_hex, decode_hlc_hex, decode_node_id_hex, decode_nonce_hex,
-    decode_sha256_hex, encode_cid_hex, encode_hash16_hex, encode_hlc_hex, encode_node_id_hex,
-    encode_nonce_hex, encode_sha256_hex, validate_json_value,
+    BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest, BootstrapResponse, ChunkSetHashResponse,
+    CollectionFilter, CompactedDocCheckpointRequest, CompactedDocCheckpointResponse,
+    ConsensusAckRequest, ConsensusAckResponse, ConsensusKvListResponse, ConsensusKvPutRequest,
+    EncryptedRelayBlock, HorizonState, JoinNodeRequest, JoinNodeResponse, RelayPullRequest,
+    RelayPullResponse, RelayPushRequest, RelayPushResponse, SlicedRelayBlock, SyncFilter, SyncMode,
+    compute_checkpoint_cid, decode_cid_hex, decode_hash16_hex, decode_hlc_hex, decode_node_id_hex,
+    decode_nonce_hex, decode_sha256_hex, encode_cid_hex, encode_hash16_hex, encode_hlc_hex,
+    encode_node_id_hex, encode_nonce_hex, encode_sha256_hex, validate_json_value,
 };
 pub use cipher::{
     DOMAIN_TAG_CHECKPOINT, DOMAIN_TAG_DOC, EncryptionContext, PayloadCipher,

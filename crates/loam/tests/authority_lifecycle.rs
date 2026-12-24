@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use loam::{
-    AUTHORITY_HORIZON_KEY, AuthorityService, BootstrapRequest, BootstrapResponse, CollectionFilter,
+    AUTHORITY_HORIZON_KEY, Authority, BootstrapRequest, BootstrapResponse, CollectionFilter,
     CoreError, EncryptionContext, Fields, Hlc, Id, LoamConfig, LoamDb, LoamError, LoamMap,
-    ManualClock, MapKey, NodeId, PayloadCipher, RelayPullRequest, SyncFilter, SyncMode, Value,
-    collection,
+    ManualClock, MapKey, MemoryAuthority, NodeId, PayloadCipher, RelayPullRequest, SyncFilter,
+    SyncMode, Value, collection,
 };
 
 #[collection("projects")]
@@ -213,7 +213,7 @@ fn open_partial(
 }
 
 fn fetch_all_bootstrap(
-    svc: &mut AuthorityService,
+    svc: &dyn Authority,
     filter: SyncFilter,
     limit: u32,
 ) -> Vec<BootstrapResponse> {
@@ -239,18 +239,18 @@ fn fetch_all_bootstrap(
     pages
 }
 
-fn join_client(db: &mut LoamDb, svc: &mut AuthorityService) {
+fn join_client(db: &mut LoamDb, svc: &dyn Authority) {
     let node_id = db.config().node_id;
     let req = db.authority().prepare_join().expect("prepare join");
     let resp = svc.join_node(node_id, &req).expect("join node");
     db.authority().apply_join(&resp).expect("apply join");
-    let kv = svc.list_kv(None, None);
+    let kv = svc.list_kv(None, None).expect("list kv");
     db.authority()
         .apply_records(&kv.records)
         .expect("apply kv records");
 }
 
-fn push_client(db: &mut LoamDb, svc: &mut AuthorityService) -> bool {
+fn push_client(db: &mut LoamDb, svc: &dyn Authority) -> bool {
     let Some(req) = db.authority().prepare_push().expect("prepare push") else {
         return false;
     };
@@ -267,7 +267,7 @@ fn push_client(db: &mut LoamDb, svc: &mut AuthorityService) -> bool {
     true
 }
 
-fn pull_client(db: &mut LoamDb, svc: &AuthorityService, limit: u32) -> usize {
+fn pull_client(db: &mut LoamDb, svc: &dyn Authority, limit: u32) -> usize {
     let mut total_applied = 0usize;
     loop {
         let after_seq = db.authority().last_pulled_seq().expect("last pulled seq");
@@ -291,7 +291,7 @@ fn pull_client(db: &mut LoamDb, svc: &AuthorityService, limit: u32) -> usize {
     total_applied
 }
 
-fn ack_and_sync_horizon(db: &mut LoamDb, svc: &mut AuthorityService) {
+fn ack_and_sync_horizon(db: &mut LoamDb, svc: &dyn Authority) {
     let ack_req = db.authority().prepare_ack().expect("prepare ack");
     let ack_resp = svc.ack(&ack_req).expect("ack");
     db.authority()
@@ -361,15 +361,15 @@ fn scenario_1_offline_p2p_full_sync_then_attach_to_authority_preserving_cids() {
 
     // Later attach to an Authority with an application cipher; original EventBlock CIDs remain identical.
     let cipher = Arc::new(AppCipher::new(0x1234)) as Arc<dyn PayloadCipher>;
-    let mut svc = AuthorityService::new("auth-s1", None, Arc::clone(&clock) as _);
+    let svc = MemoryAuthority::new("auth-s1", None, Arc::clone(&clock) as _);
     let mut a_attached = open_full_with_cipher(1, Arc::clone(&clock), Arc::clone(&cipher));
     let blocks = a.sync().export_since(&[]).expect("export full");
     a_attached
         .sync()
         .load_blocks(blocks)
         .expect("load into attached");
-    join_client(&mut a_attached, &mut svc);
-    assert!(push_client(&mut a_attached, &mut svc));
+    join_client(&mut a_attached, &svc);
+    assert!(push_client(&mut a_attached, &svc));
 
     let pulled = svc
         .pull_blocks(&RelayPullRequest {
@@ -390,12 +390,12 @@ fn scenario_2_encrypted_full_sync_with_per_scope_keys_and_zero_plaintext_on_auth
             .with_scope_key("tasks", Some("proj:A"), 0xAAA1)
             .with_scope_key("tasks", Some("proj:B"), 0xBBB2),
     ) as Arc<dyn PayloadCipher>;
-    let mut svc = AuthorityService::new("auth-s2", None, Arc::clone(&clock) as _);
+    let svc = MemoryAuthority::new("auth-s2", None, Arc::clone(&clock) as _);
 
     let mut a = open_full_with_cipher(10, Arc::clone(&clock), Arc::clone(&cipher));
     let mut b = open_full_with_cipher(11, Arc::clone(&clock), Arc::clone(&cipher));
-    join_client(&mut a, &mut svc);
-    join_client(&mut b, &mut svc);
+    join_client(&mut a, &svc);
+    join_client(&mut b, &svc);
 
     let t_a = a
         .create(&Task {
@@ -426,7 +426,7 @@ fn scenario_2_encrypted_full_sync_with_per_scope_keys_and_zero_plaintext_on_auth
     )
     .expect("patch map delta");
 
-    assert!(push_client(&mut a, &mut svc));
+    assert!(push_client(&mut a, &svc));
     let pulled_raw = svc
         .pull_blocks(&RelayPullRequest {
             after_seq: 0,
@@ -471,10 +471,10 @@ fn scenario_2_encrypted_full_sync_with_per_scope_keys_and_zero_plaintext_on_auth
 fn scenario_3_partial_sync_causal_cut_bootstrap_sliced_pulls_zero_mst_and_sql_joins() {
     let clock = Arc::new(ManualClock::new(3_000));
     let cipher = Arc::new(AppCipher::new(0x3333)) as Arc<dyn PayloadCipher>;
-    let mut svc = AuthorityService::new("auth-s3", None, Arc::clone(&clock) as _);
+    let svc = MemoryAuthority::new("auth-s3", None, Arc::clone(&clock) as _);
 
     let mut full = open_full_with_cipher(20, Arc::clone(&clock), Arc::clone(&cipher));
-    join_client(&mut full, &mut svc);
+    join_client(&mut full, &svc);
 
     let proj_a = full.create(&Project { name: "A".into() }).unwrap();
     clock.advance_ms(5);
@@ -498,7 +498,7 @@ fn scenario_3_partial_sync_causal_cut_bootstrap_sliced_pulls_zero_mst_and_sql_jo
         summary: "Global secret audit".into(),
     })
     .unwrap();
-    assert!(push_client(&mut full, &mut svc));
+    assert!(push_client(&mut full, &svc));
 
     // Partial replica subscribes to all `projects` and `tasks` in `proj_a` only.
     let filter = SyncFilter::partial(vec![
@@ -507,12 +507,12 @@ fn scenario_3_partial_sync_causal_cut_bootstrap_sliced_pulls_zero_mst_and_sql_jo
     ])
     .unwrap();
     let mut partial = open_partial(21, Arc::clone(&clock), filter.clone(), Arc::clone(&cipher));
-    let pages = fetch_all_bootstrap(&mut svc, filter, 1);
+    let pages = fetch_all_bootstrap(&svc, filter, 1);
     partial
         .authority()
         .cold_start_from_bootstrap(&pages)
         .expect("bootstrap partial");
-    join_client(&mut partial, &mut svc);
+    join_client(&mut partial, &svc);
 
     // Zero _mst_nodes rows and P2P sync rejected.
     let mst_exists: i64 = partial
@@ -550,7 +550,7 @@ fn scenario_3_partial_sync_causal_cut_bootstrap_sliced_pulls_zero_mst_and_sql_jo
         meta: LoamMap::new(),
     })
     .unwrap();
-    assert!(push_client(&mut full, &mut svc));
+    assert!(push_client(&mut full, &svc));
     assert_eq!(pull_client(&mut partial, &svc, 10), 1);
 
     // Consistent cross-Collection SQL JOIN across subscribed slices; zero audit_logs or proj_b tasks.
@@ -579,7 +579,7 @@ fn scenario_3_partial_sync_causal_cut_bootstrap_sliced_pulls_zero_mst_and_sql_jo
 fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conflict_recovery() {
     let clock = Arc::new(ManualClock::new(4_000));
     let cipher = Arc::new(AppCipher::new(0x4444)) as Arc<dyn PayloadCipher>;
-    let mut svc = AuthorityService::new("auth-s4", None, Arc::clone(&clock) as _);
+    let svc = MemoryAuthority::new("auth-s4", None, Arc::clone(&clock) as _);
 
     let filter_a = SyncFilter::partial(vec![
         CollectionFilter::scoped("tasks", ["proj:A".into()]).unwrap(),
@@ -610,12 +610,12 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
     .expect("local-only write succeeds pre-bootstrap");
 
     // Empty cut_seq = 0 bootstrap unlocks replicated writes.
-    let empty_pages = fetch_all_bootstrap(&mut svc, filter_a.clone(), 10);
+    let empty_pages = fetch_all_bootstrap(&svc, filter_a.clone(), 10);
     assert_eq!(empty_pages[0].cut_seq, 0);
     p_a.authority()
         .cold_start_from_bootstrap(&empty_pages)
         .expect("empty bootstrap");
-    join_client(&mut p_a, &mut svc);
+    join_client(&mut p_a, &svc);
 
     // Out-of-filter write aborts whole transaction atomically (including local-only write).
     let tx_err = p_a.tx(|tx| {
@@ -651,7 +651,7 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
             })
         })
         .expect("mixed tx");
-    assert!(push_client(&mut p_a, &mut svc));
+    assert!(push_client(&mut p_a, &svc));
 
     // Scope mutation rejected with ImmutableScope.
     assert!(matches!(
@@ -661,7 +661,7 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
 
     // Full node and overlapping partial node (p_a2) both join and converge on p_a's writes.
     let mut full = open_full_with_cipher(31, Arc::clone(&clock), Arc::clone(&cipher));
-    join_client(&mut full, &mut svc);
+    join_client(&mut full, &svc);
     pull_client(&mut full, &svc, 10);
     let mut p_a2 = open_partial(
         32,
@@ -669,11 +669,11 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
         filter_a.clone(),
         Arc::clone(&cipher),
     );
-    let p_a2_pages = fetch_all_bootstrap(&mut svc, filter_a.clone(), 10);
+    let p_a2_pages = fetch_all_bootstrap(&svc, filter_a.clone(), 10);
     p_a2.authority()
         .cold_start_from_bootstrap(&p_a2_pages)
         .expect("bootstrap p_a2");
-    join_client(&mut p_a2, &mut svc);
+    join_client(&mut p_a2, &svc);
     assert_eq!(p_a2.get(&t1).unwrap().unwrap().title, "E1[A]");
 
     clock.advance_ms(50);
@@ -683,15 +683,15 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
         meta: LoamMap::new(),
     })
     .unwrap();
-    push_client(&mut full, &mut svc);
+    push_client(&mut full, &svc);
     pull_client(&mut p_a, &svc, 10);
     pull_client(&mut p_a2, &svc, 10);
     pull_client(&mut full, &svc, 10);
 
-    ack_and_sync_horizon(&mut full, &mut svc);
-    ack_and_sync_horizon(&mut p_a, &mut svc);
-    ack_and_sync_horizon(&mut p_a2, &mut svc);
-    ack_and_sync_horizon(&mut full, &mut svc);
+    ack_and_sync_horizon(&mut full, &svc);
+    ack_and_sync_horizon(&mut p_a, &svc);
+    ack_and_sync_horizon(&mut p_a2, &svc);
+    ack_and_sync_horizon(&mut full, &svc);
     full.authority().compact_to_horizon().expect("compact full");
 
     // Partial node writes after horizon retirement; full and overlapping partial nodes converge.
@@ -703,7 +703,7 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
             meta: LoamMap::new(),
         })
         .expect("write after compaction");
-    push_client(&mut p_a, &mut svc);
+    push_client(&mut p_a, &svc);
     pull_client(&mut full, &svc, 10);
     pull_client(&mut p_a2, &svc, 10);
     assert_eq!(
@@ -717,12 +717,12 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
 
     // Stabilize t_after before triggering the cross-scope conflict so only shared_id is evicted.
     pull_client(&mut p_a, &svc, 10);
-    ack_and_sync_horizon(&mut full, &mut svc);
-    ack_and_sync_horizon(&mut p_a, &mut svc);
-    ack_and_sync_horizon(&mut p_a2, &mut svc);
-    ack_and_sync_horizon(&mut full, &mut svc);
-    ack_and_sync_horizon(&mut p_a, &mut svc);
-    ack_and_sync_horizon(&mut p_a2, &mut svc);
+    ack_and_sync_horizon(&mut full, &svc);
+    ack_and_sync_horizon(&mut p_a, &svc);
+    ack_and_sync_horizon(&mut p_a2, &svc);
+    ack_and_sync_horizon(&mut full, &svc);
+    ack_and_sync_horizon(&mut p_a, &svc);
+    ack_and_sync_horizon(&mut p_a2, &svc);
 
     // Cross-scope put() collision -> Authority returns scope_conflict -> fast_forward_to_bootstrap recovers.
     let shared_id = Task::id("collide-1");
@@ -736,7 +736,7 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
         },
     )
     .unwrap();
-    push_client(&mut full, &mut svc);
+    push_client(&mut full, &svc);
 
     clock.advance_ms(50);
     p_a.put(
@@ -754,7 +754,7 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
         .expect_err("must reject scope conflict");
     assert_eq!(err.error.code, "scope_conflict");
 
-    let ff_pages = fetch_all_bootstrap(&mut svc, filter_a, 10);
+    let ff_pages = fetch_all_bootstrap(&svc, filter_a, 10);
     let ff = p_a
         .authority()
         .fast_forward_to_bootstrap(&ff_pages)
@@ -773,10 +773,10 @@ fn scenario_4_partial_local_writes_frontier_anchoring_convergence_and_scope_conf
 fn scenario_5_multi_doc_cross_filter_tx_with_zero_leakage_merkle_multiproofs() {
     let clock = Arc::new(ManualClock::new(5_000));
     let cipher = Arc::new(AppCipher::new(0x5555)) as Arc<dyn PayloadCipher>;
-    let mut svc = AuthorityService::new("auth-s5", None, Arc::clone(&clock) as _);
+    let svc = MemoryAuthority::new("auth-s5", None, Arc::clone(&clock) as _);
 
     let mut full = open_full_with_cipher(40, Arc::clone(&clock), Arc::clone(&cipher));
-    join_client(&mut full, &mut svc);
+    join_client(&mut full, &svc);
 
     let (id_a, id_b, id_audit) = full
         .tx(|tx| {
@@ -797,7 +797,7 @@ fn scenario_5_multi_doc_cross_filter_tx_with_zero_leakage_merkle_multiproofs() {
         })
         .expect("multi-doc cross-filter tx");
     let expected_cid = full.sync().frontier()[0];
-    push_client(&mut full, &mut svc);
+    push_client(&mut full, &svc);
 
     let filter_a = SyncFilter::partial(vec![
         CollectionFilter::scoped("tasks", ["proj:A".into()]).unwrap(),
@@ -862,7 +862,7 @@ fn scenario_5_multi_doc_cross_filter_tx_with_zero_leakage_merkle_multiproofs() {
 fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoint() {
     let clock = Arc::new(ManualClock::new(6_000));
     let cipher = Arc::new(AppCipher::new(0x6666)) as Arc<dyn PayloadCipher>;
-    let mut svc = AuthorityService::new("auth-s6", None, Arc::clone(&clock) as _);
+    let svc = MemoryAuthority::new("auth-s6", None, Arc::clone(&clock) as _);
 
     let mut full = open_full_with_cipher(50, Arc::clone(&clock), Arc::clone(&cipher));
     let filter_a = SyncFilter::partial(vec![
@@ -875,10 +875,10 @@ fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoi
         filter_a.clone(),
         Arc::clone(&cipher),
     );
-    let pages = fetch_all_bootstrap(&mut svc, filter_a.clone(), 10);
+    let pages = fetch_all_bootstrap(&svc, filter_a.clone(), 10);
     p_a.authority().cold_start_from_bootstrap(&pages).unwrap();
-    join_client(&mut full, &mut svc);
-    join_client(&mut p_a, &mut svc);
+    join_client(&mut full, &svc);
+    join_client(&mut p_a, &svc);
 
     // Hot doc receives multiple edits (MapFull + MapDelta remove + scalar overwrite).
     let hot = full
@@ -900,7 +900,7 @@ fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoi
         ),
     )
     .unwrap();
-    push_client(&mut full, &mut svc);
+    push_client(&mut full, &svc);
     pull_client(&mut p_a, &svc, 10);
 
     // Partial node writes unpushed local doc -> prepare_ack holds pushed_hlc at horizon_hlc (ZERO).
@@ -918,7 +918,7 @@ fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoi
 
     // Push offline write; full also pushes an out-of-scope proj:B write.
     // Partial node's 0-match pull advances pulled_seq past proj:B and unblocks Stage-2 consensus.
-    push_client(&mut p_a, &mut svc);
+    push_client(&mut p_a, &svc);
     clock.advance_ms(10);
     full.create(&Task {
         project_id: "proj:B".into(),
@@ -926,10 +926,10 @@ fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoi
         meta: LoamMap::new(),
     })
     .unwrap();
-    push_client(&mut full, &mut svc);
+    push_client(&mut full, &svc);
     pull_client(&mut full, &svc, 10);
     let seq_before_zero_pull = p_a.authority().last_pulled_seq().unwrap();
-    let latest_seq = svc.status().latest_causal_seq;
+    let latest_seq = svc.status().unwrap().latest_causal_seq;
     assert_eq!(pull_client(&mut p_a, &svc, 10), 0);
     assert!(p_a.authority().last_pulled_seq().unwrap() > seq_before_zero_pull);
     assert_eq!(p_a.authority().last_pulled_seq().unwrap(), latest_seq);
@@ -945,14 +945,14 @@ fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoi
 
     // Verify blind CRDT compaction alone (before checkpoint folding) retains the MapDelta Remove
     // tombstone over the live older MapFull chunk so `drop` stays absent on bootstrap.
-    let chunks_before_cp = svc.engine().live_chunk_count();
+    let chunks_before_cp = svc.with_service(|s| s.engine().live_chunk_count());
     let mut late_pre_cp = open_partial(
         53,
         Arc::clone(&clock),
         filter_a.clone(),
         Arc::clone(&cipher),
     );
-    let pre_cp_pages = fetch_all_bootstrap(&mut svc, filter_a.clone(), 10);
+    let pre_cp_pages = fetch_all_bootstrap(&svc, filter_a.clone(), 10);
     late_pre_cp
         .authority()
         .cold_start_from_bootstrap(&pre_cp_pages)
@@ -968,6 +968,8 @@ fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoi
     // Optional CompactedDocCheckpoint folds pre-horizon chunks for `hot` into 1 ciphertext.
     let expected_hash = svc
         .doc_pre_horizon_chunk_set_hash("tasks", hot.as_str(), horizon.horizon_hlc)
+        .unwrap()
+        .expected_chunk_set_hash
         .expect("hot has pre-horizon chunks");
     let cp = full
         .authority()
@@ -977,8 +979,13 @@ fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoi
             expected_hash,
         )
         .expect("prepare checkpoint");
-    assert!(svc.apply_checkpoint(&cp).expect("apply checkpoint") >= 1);
-    assert!(svc.engine().live_chunk_count() < chunks_before_cp);
+    assert!(
+        svc.apply_checkpoint(&cp)
+            .expect("apply checkpoint")
+            .replaced_chunks
+            >= 1
+    );
+    assert!(svc.with_service(|s| s.engine().live_chunk_count()) < chunks_before_cp);
 
     // Bootstrap from Authority yields the folded `hot` doc with `drop` absent and `keep == 2`.
     let mut late = open_partial(
@@ -987,7 +994,7 @@ fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoi
         filter_a.clone(),
         Arc::clone(&cipher),
     );
-    let late_pages = fetch_all_bootstrap(&mut svc, filter_a, 10);
+    let late_pages = fetch_all_bootstrap(&svc, filter_a, 10);
     late.authority()
         .cold_start_from_bootstrap(&late_pages)
         .unwrap();
@@ -1008,10 +1015,10 @@ fn scenario_6_two_stage_horizon_consensus_blind_crdt_compaction_and_doc_checkpoi
 fn scenario_7_dynamic_filter_expand_shrink_and_leave_vs_leave_and_reset_to_full() {
     let clock = Arc::new(ManualClock::new(7_000));
     let cipher = Arc::new(AppCipher::new(0x7777)) as Arc<dyn PayloadCipher>;
-    let mut svc = AuthorityService::new("auth-s7", None, Arc::clone(&clock) as _);
+    let svc = MemoryAuthority::new("auth-s7", None, Arc::clone(&clock) as _);
 
     let mut full = open_full_with_cipher(60, Arc::clone(&clock), Arc::clone(&cipher));
-    join_client(&mut full, &mut svc);
+    join_client(&mut full, &svc);
 
     // Bootstrap partial node at cut_seq 0 BEFORE full pushes the multi-doc tx so p pulls the
     // sliced block (with id_b stripped) into _loam_history_log prior to expand_filter.
@@ -1025,11 +1032,11 @@ fn scenario_7_dynamic_filter_expand_shrink_and_leave_vs_leave_and_reset_to_full(
         filter_a.clone(),
         Arc::clone(&cipher),
     );
-    let init_pages = fetch_all_bootstrap(&mut svc, filter_a.clone(), 10);
+    let init_pages = fetch_all_bootstrap(&svc, filter_a.clone(), 10);
     p.authority()
         .cold_start_from_bootstrap(&init_pages)
         .unwrap();
-    join_client(&mut p, &mut svc);
+    join_client(&mut p, &svc);
     p.put(
         &LocalNote::id("keep"),
         &LocalNote {
@@ -1053,7 +1060,7 @@ fn scenario_7_dynamic_filter_expand_shrink_and_leave_vs_leave_and_reset_to_full(
             Ok((a, b))
         })
         .unwrap();
-    push_client(&mut full, &mut svc);
+    push_client(&mut full, &svc);
     assert_eq!(pull_client(&mut p, &svc, 10), 1);
     assert_eq!(p.get(&id_a).unwrap().unwrap().title, "A-orig");
     assert!(p.get(&id_b).unwrap().is_none());
@@ -1067,7 +1074,7 @@ fn scenario_7_dynamic_filter_expand_shrink_and_leave_vs_leave_and_reset_to_full(
             meta: LoamMap::new(),
         })
         .unwrap();
-    push_client(&mut full, &mut svc);
+    push_client(&mut full, &svc);
 
     clock.advance_ms(10);
     p.patch(&id_a, Fields::new().set("title", "A-unpushed"))
@@ -1078,7 +1085,7 @@ fn scenario_7_dynamic_filter_expand_shrink_and_leave_vs_leave_and_reset_to_full(
         CollectionFilter::scoped("tasks", ["proj:B".into()]).unwrap(),
     ])
     .unwrap();
-    let delta_pages = fetch_all_bootstrap(&mut svc, add_b.clone(), 10);
+    let delta_pages = fetch_all_bootstrap(&svc, add_b.clone(), 10);
     let existing_after_seq = p.authority().last_pulled_seq().unwrap();
     let existing_pulls = svc
         .pull_blocks(&RelayPullRequest {
@@ -1099,7 +1106,7 @@ fn scenario_7_dynamic_filter_expand_shrink_and_leave_vs_leave_and_reset_to_full(
         p.authority().shrink_filter(filter_a.clone()),
         Err(LoamError::UnpushedLocalWrites(_))
     ));
-    assert!(push_client(&mut p, &mut svc));
+    assert!(push_client(&mut p, &svc));
     let after_shrink_a = p.authority().shrink_filter(filter_a).expect("shrink A");
     assert!(after_shrink_a.matches("tasks", Some("proj:B")));
     assert!(!after_shrink_a.matches("tasks", Some("proj:A")));
@@ -1125,4 +1132,265 @@ fn scenario_7_dynamic_filter_expand_shrink_and_leave_vs_leave_and_reset_to_full(
     assert!(p.get(&LocalNote::id("keep")).unwrap().is_some());
     assert!(p.get(&id_b).unwrap().is_none());
     assert!(p.authority().authority_id().unwrap().is_none());
+}
+
+#[test]
+fn scenario_8_bound_with_authority_full_and_partial_lifecycle() {
+    let clock = Arc::new(ManualClock::new(8_000));
+    let cipher = Arc::new(AppCipher::new(0x8888)) as Arc<dyn PayloadCipher>;
+    let auth = Arc::new(MemoryAuthority::new(
+        "auth-s8",
+        None,
+        Arc::clone(&clock) as _,
+    )) as Arc<dyn Authority>;
+
+    let mut full = LoamDb::open_in_memory_with_config(
+        LoamConfig::new(NodeId([80; 32]))
+            .with_clock(Arc::clone(&clock))
+            .with_cipher(Arc::clone(&cipher))
+            .with_authority(Arc::clone(&auth)),
+    )
+    .expect("open full bound");
+    register_app(&mut full);
+
+    let filter_a = SyncFilter::partial(vec![
+        CollectionFilter::scoped("tasks", ["proj:A".into()]).unwrap(),
+    ])
+    .unwrap();
+    let mut partial = LoamDb::open_in_memory_with_config(
+        LoamConfig::new(NodeId([81; 32]))
+            .with_clock(Arc::clone(&clock))
+            .with_sync_mode(SyncMode::partial(filter_a.clone()).expect("partial mode"))
+            .with_cipher(Arc::clone(&cipher))
+            .with_authority(Arc::clone(&auth)),
+    )
+    .expect("open partial bound");
+    register_app(&mut partial);
+
+    // Discovery, cold start, and join via bound Authority.
+    assert_eq!(full.authority().status().unwrap().authority_id, "auth-s8");
+    assert_eq!(full.authority().join().unwrap().authority_id, "auth-s8");
+    partial.authority().cold_start().expect("cold_start");
+    assert_eq!(partial.authority().join().unwrap().authority_id, "auth-s8");
+
+    partial
+        .put(
+            &LocalNote::id("local-s8"),
+            &LocalNote {
+                body: "keep me".into(),
+            },
+        )
+        .unwrap();
+
+    // Create documents on full and synchronize both replicas with one-call sync().
+    let t_a1 = full
+        .create(&Task {
+            project_id: "proj:A".into(),
+            title: "Bound A1".into(),
+            meta: LoamMap::from([(MapKey::from("k"), Value::from("v1"))]),
+        })
+        .unwrap();
+    clock.advance_ms(10);
+    let t_b1 = full
+        .create(&Task {
+            project_id: "proj:B".into(),
+            title: "Bound B1".into(),
+            meta: LoamMap::new(),
+        })
+        .unwrap();
+    clock.advance_ms(10);
+    full.patch(&t_a1, Fields::new().set("title", "Bound A1 v2"))
+        .unwrap();
+
+    let f_rep = full.authority().sync().expect("full sync");
+    assert_eq!(f_rep.push.blocks_pushed, 3);
+    let p_rep = partial.authority().sync().expect("partial sync");
+    assert_eq!(p_rep.pull.applied, 2);
+    assert_eq!(partial.get(&t_a1).unwrap().unwrap().title, "Bound A1 v2");
+    assert!(partial.get(&t_b1).unwrap().is_none());
+
+    // CAS consensus KV put/delete/sync_kv across both bound replicas.
+    // Note: partial's preceding sync().ack() may also bump `_loam/horizon` on the Authority,
+    // so sync_kv() fetches `_loam/horizon` + `app/mode` together.
+    let kv1 = full
+        .authority()
+        .put_kv("app/mode", 0, r#""normal""#)
+        .expect("put_kv");
+    assert!(partial.authority().sync_kv().unwrap() >= 1);
+    assert_eq!(partial.authority().sync_kv().unwrap(), 0);
+    assert_eq!(
+        partial
+            .authority()
+            .consensus_get("app/mode")
+            .unwrap()
+            .unwrap()
+            .value
+            .as_deref(),
+        Some(r#""normal""#)
+    );
+    let kv2 = partial
+        .authority()
+        .put_kv("app/partial_flag", 0, "true")
+        .expect("partial put_kv");
+    assert!(kv2.version > kv1.version);
+    full.authority()
+        .delete_kv("app/mode", kv1.version)
+        .expect("delete_kv");
+    assert_eq!(partial.authority().sync_kv().unwrap(), 1);
+    assert!(
+        partial
+            .authority()
+            .consensus_get("app/mode")
+            .unwrap()
+            .unwrap()
+            .deleted
+    );
+    assert!(
+        full.authority()
+            .consensus_get("app/partial_flag")
+            .unwrap()
+            .is_some()
+    );
+
+    // Advance two-stage Stability Horizon via bound sync() and upload a doc checkpoint.
+    let _ = full.authority().sync().unwrap();
+    let p_sync2 = partial.authority().sync().unwrap();
+    assert!(p_sync2.horizon.horizon_hlc > Hlc::ZERO);
+    let _ = full.authority().sync().expect("full sync horizon");
+    assert_eq!(
+        full.authority().horizon().unwrap().unwrap().horizon_hlc,
+        p_sync2.horizon.horizon_hlc
+    );
+    let cp_resp = full
+        .authority()
+        .upload_doc_checkpoint(&Id::raw("tasks", t_a1.as_str()))
+        .expect("upload_doc_checkpoint")
+        .expect("checkpoint uploaded");
+    assert!(cp_resp.replaced_chunks >= 1);
+
+    // Multi-doc tx + expand_filter_from_authority preserving unpushed local edit.
+    clock.advance_ms(10);
+    let (multi_a, multi_b) = full
+        .tx(|tx| {
+            let a = tx.create(&Task {
+                project_id: "proj:A".into(),
+                title: "Multi A".into(),
+                meta: LoamMap::new(),
+            })?;
+            let b = tx.create(&Task {
+                project_id: "proj:B".into(),
+                title: "Multi B".into(),
+                meta: LoamMap::new(),
+            })?;
+            Ok((a, b))
+        })
+        .unwrap();
+    full.authority().push().expect("push multi");
+    assert_eq!(partial.authority().pull().unwrap().applied, 1);
+    assert_eq!(partial.get(&multi_a).unwrap().unwrap().title, "Multi A");
+    assert!(partial.get(&multi_b).unwrap().is_none());
+
+    // Push one additional proj:A task after partial's pull so expand_filter_from_authority
+    // exercises both delta bootstrap and the existing-slice catch-up loop.
+    clock.advance_ms(10);
+    let catchup_a = full
+        .create(&Task {
+            project_id: "proj:A".into(),
+            title: "Catchup A".into(),
+            meta: LoamMap::new(),
+        })
+        .unwrap();
+    full.authority().push().expect("push catchup_a");
+
+    clock.advance_ms(10);
+    partial
+        .patch(&multi_a, Fields::new().set("title", "Multi A local"))
+        .unwrap();
+    let add_b = SyncFilter::partial(vec![
+        CollectionFilter::scoped("tasks", ["proj:B".into()]).unwrap(),
+    ])
+    .unwrap();
+    partial
+        .authority()
+        .expand_filter_from_authority(add_b)
+        .expect("expand_filter_from_authority");
+    assert_eq!(
+        partial.get(&multi_a).unwrap().unwrap().title,
+        "Multi A local"
+    );
+    assert_eq!(partial.get(&catchup_a).unwrap().unwrap().title, "Catchup A");
+    assert_eq!(partial.get(&multi_b).unwrap().unwrap().title, "Multi B");
+    assert_eq!(partial.get(&t_b1).unwrap().unwrap().title, "Bound B1");
+    partial.authority().push().expect("push local multi_a edit");
+
+    // Scope conflict surfaces as LoamError::AuthorityApi and recovers via fast_forward().
+    let mut partial2 = LoamDb::open_in_memory_with_config(
+        LoamConfig::new(NodeId([82; 32]))
+            .with_clock(Arc::clone(&clock))
+            .with_sync_mode(SyncMode::partial(filter_a).expect("partial mode"))
+            .with_cipher(Arc::clone(&cipher))
+            .with_authority(Arc::clone(&auth)),
+    )
+    .expect("open partial2 bound");
+    register_app(&mut partial2);
+    partial2.authority().cold_start().expect("cold_start p2");
+    partial2.authority().join().expect("join p2");
+
+    clock.advance_ms(10);
+    let shared_id = Task::id("shared-conflict-s8");
+    full.put(
+        &shared_id,
+        &Task {
+            project_id: "proj:B".into(),
+            title: "Winner B".into(),
+            meta: LoamMap::new(),
+        },
+    )
+    .unwrap();
+    full.authority().push().unwrap();
+
+    clock.advance_ms(10);
+    partial2
+        .put(
+            &shared_id,
+            &Task {
+                project_id: "proj:A".into(),
+                title: "Conflicting A".into(),
+                meta: LoamMap::new(),
+            },
+        )
+        .unwrap();
+    let push_err = partial2
+        .authority()
+        .push()
+        .expect_err("must reject scope_conflict");
+    match push_err {
+        LoamError::AuthorityApi(api_err) => {
+            assert_eq!(api_err.error.code, "scope_conflict");
+            assert_eq!(api_err.http_status(), 409);
+        }
+        other => panic!("expected AuthorityApi(scope_conflict), got {other:?}"),
+    }
+    let ff = partial2.authority().fast_forward().expect("fast_forward");
+    assert_eq!(ff.evicted_blocks.len(), 1);
+    assert!(partial2.get(&shared_id).unwrap().is_none());
+
+    // Remote deregister + local leave / leave_and_reset_to_full.
+    partial2.authority().leave_node().expect("leave_node p2");
+    partial2
+        .authority()
+        .leave_and_reset_to_full()
+        .expect("reset p2");
+    partial.authority().leave_node().expect("leave_node p");
+    partial
+        .authority()
+        .leave_and_reset_to_full()
+        .expect("reset p");
+    assert_eq!(partial.sync_mode(), &SyncMode::Full);
+    assert!(partial.get(&LocalNote::id("local-s8")).unwrap().is_some());
+    assert!(partial.authority().authority_id().unwrap().is_none());
+
+    full.authority().leave_node().expect("leave_node full");
+    full.authority().leave().expect("leave full");
+    assert!(full.authority().authority_id().unwrap().is_none());
 }

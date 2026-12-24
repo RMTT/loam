@@ -129,10 +129,18 @@ impl TryFrom<CollectionFilterWire> for CollectionFilter {
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SyncFilterWireRef<'a> {
+    Full,
+    Partial { collections: &'a [CollectionFilter] },
+}
+
 #[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum SyncFilterWire {
     Full,
-    Partial(Vec<CollectionFilter>),
+    Partial { collections: Vec<CollectionFilter> },
 }
 
 /// Filter describing which replicated **Collection**s and **Scope**s a replica or pull request
@@ -153,8 +161,12 @@ enum SyncFilterWire {
 /// let partial = SyncFilter::partial(vec![CollectionFilter::whole("projects").unwrap()]).unwrap();
 /// assert!(partial.matches("projects", None));
 /// assert!(!partial.matches("audit_logs", None));
+/// assert_eq!(
+///     serde_json::to_string(&SyncFilter::Full).unwrap(),
+///     r#"{"type":"full"}"#
+/// );
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "SyncFilterWire")]
 pub enum SyncFilter {
     /// Subscribes to every replicated **Collection** and **Scope**.
@@ -162,6 +174,16 @@ pub enum SyncFilter {
     Full,
     /// Subscribes only to **Document**s matching at least one [`CollectionFilter`].
     Partial(Vec<CollectionFilter>),
+}
+
+impl Serialize for SyncFilter {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::Full => SyncFilterWireRef::Full,
+            Self::Partial(collections) => SyncFilterWireRef::Partial { collections },
+        };
+        wire.serialize(serializer)
+    }
 }
 
 impl SyncFilter {
@@ -220,17 +242,25 @@ impl TryFrom<SyncFilterWire> for SyncFilter {
     fn try_from(wire: SyncFilterWire) -> Result<Self, Self::Error> {
         let filter = match wire {
             SyncFilterWire::Full => Self::Full,
-            SyncFilterWire::Partial(filters) => Self::Partial(filters),
+            SyncFilterWire::Partial { collections } => Self::Partial(collections),
         };
         filter.validate()?;
         Ok(filter)
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SyncModeWireRef<'a> {
+    Full,
+    Partial { filter: &'a SyncFilter },
+}
+
 #[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum SyncModeWire {
     Full,
-    Partial(SyncFilter),
+    Partial { filter: SyncFilter },
 }
 
 /// Replica synchronization topology mode.
@@ -249,8 +279,12 @@ enum SyncModeWire {
 /// let mode = SyncMode::from_collection_filters(vec![CollectionFilter::whole("projects").unwrap()]).unwrap();
 /// assert!(mode.is_partial());
 /// assert!(mode.filter().matches("projects", None));
+/// assert_eq!(
+///     serde_json::to_string(&SyncMode::Full).unwrap(),
+///     r#"{"type":"full"}"#
+/// );
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "SyncModeWire")]
 pub enum SyncMode {
     /// Full replication over the global **EventBlock** DAG (offline/P2P or **Authority**).
@@ -258,6 +292,16 @@ pub enum SyncMode {
     Full,
     /// **Authority**-only partial replication restricted to a [`SyncFilter::Partial`].
     Partial(SyncFilter),
+}
+
+impl Serialize for SyncMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::Full => SyncModeWireRef::Full,
+            Self::Partial(filter) => SyncModeWireRef::Partial { filter },
+        };
+        wire.serialize(serializer)
+    }
 }
 
 impl SyncMode {
@@ -328,7 +372,7 @@ impl TryFrom<SyncModeWire> for SyncMode {
     fn try_from(wire: SyncModeWire) -> Result<Self, Self::Error> {
         let mode = match wire {
             SyncModeWire::Full => Self::Full,
-            SyncModeWire::Partial(filter) => Self::Partial(filter),
+            SyncModeWire::Partial { filter } => Self::Partial(filter),
         };
         mode.validate()?;
         Ok(mode)
@@ -349,6 +393,10 @@ mod tests {
             SyncMode::Partial(SyncFilter::Full).validate(),
             Err(CoreError::InvalidEncoding(_))
         ));
+        assert!(
+            serde_json::from_str::<SyncMode>(r#"{"type":"partial","filter":{"type":"full"}}"#)
+                .is_err()
+        );
         assert!(serde_json::from_str::<SyncMode>(r#"{"Partial":"Full"}"#).is_err());
     }
 

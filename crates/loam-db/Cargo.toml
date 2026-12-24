@@ -6,6 +6,7 @@ license.workspace = true
 description = "Embedded SQLite engine, CRDT Document runtime, and C preupdate hooks for Loam"
 
 [dependencies]
+loam-authority = { path = "../loam-authority" }
 loam-core = { path = "../loam-core" }
 rusqlite.workspace = true
 serde.workspace = true

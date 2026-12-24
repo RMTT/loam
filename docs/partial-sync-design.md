@@ -416,7 +416,7 @@ The existing two-stage barrier (`sealed_hlc` → `horizon_hlc`) stays intact, no
 
 ## 6. Authority REST API v1 Refactor Summary
 
-All routes keep base prefix `/v1/authority` and `protocol_version = 1` (see [docs/authority-api.md](authority-api.md)):
+All routes keep base prefix `/v1/authority` and `protocol_version = 1` (see [crates/loam-authority/openapi.yaml](../crates/loam-authority/openapi.yaml) and [docs/authority-api.md](authority-api.md); enums use internally-tagged `{ "type": "..." }` JSON for OpenAPI compatibility):
 
 | Route | Purpose | Key Changes from Current v1 |
 | :--- | :--- | :--- |

@@ -20,12 +20,13 @@ loam/
 │   ├── loam-db/             # Embedded SQLite runtime, C hooks, CRDT state, causal reactor, sync, and Authority client
 │   │   ├── src/             # Engine, transactions, WAL reader, hooks, CRDT state, causal reactor, MST store, sync, Authority/bootstrap/compaction client, and SQL guard
 │   │   └── tests/           # Module spec tests for authority, authority_partial, compaction, loam_map, mst, partial_reactor, partial_writes, query_sql, reactor, schema, storage, sync, and transactions
-│   └── loam-authority/      # Optional transport-agnostic Authority causal router, Blind CRDT Metadata Engine, horizon consensus, and CAS KV service
-│       ├── src/             # AuthorityService, BlindCrdtEngine, and CausalRouter reference engine
-│       └── tests/           # Module spec tests for authority consensus/relay, blind CRDT compaction/bootstrap, and causal routing
+│   └── loam-authority/      # Client-to-Authority trait contract + generated OpenAPI 3.1 spec + optional `memory`/`server` features
+│       ├── openapi.yaml     # OpenAPI 3.1 (Swagger) spec generated from Axum routes (`loam-authority-server --print-openapi`)
+│       ├── src/             # Authority trait & OPENAPI_SPEC_YAML (default); MemoryAuthority/AuthorityService/BlindCrdtEngine/CausalRouter (`memory`); Axum server & bin (`server`)
+│       └── tests/           # Module spec tests for authority consensus/relay, blind CRDT compaction/bootstrap, causal routing, and Axum HTTP/OpenAPI drift
 ├── docs/
 │   ├── adr/                 # Architecture decision records 0001 through 0008
-│   ├── authority-api.md     # Authority REST API v1 specification
+│   ├── authority-api.md     # Authority REST API v1 semantics and cryptographic formats
 │   ├── partial-sync-design.md # Authority partial sync and encrypted payloads design
 │   └── testing.md           # Three-tier testing regulation for unit, module spec, and global integration tests
 ├── Cargo.toml               # Cargo workspace manifest for Rust Edition 2024
@@ -129,7 +130,7 @@ db.tx(|tx| ...)
 
 ### 3.1. Public facade (`loam`)
 
-The `loam` crate is the single entry point for applications. It re-exports core CRDT, sync, `PayloadCipher`, Merkle multiproof, `SyncFilter`/`SyncMode`, and Authority v1 DTO types from `loam-core`, SQLite engine types from `loam-db`, the optional `AuthorityService`, `BlindCrdtEngine`, and `CausalRouter` from `loam-authority`, the `#[collection]` macro from `loam-macros`, and the `rusqlite` parameter macros `params!` and `named_params!`. The crate uses Rust Edition 2024 and holds only re-exports and global integration tests.
+The `loam` crate is the single entry point for applications. It re-exports core CRDT, sync, `PayloadCipher`, Merkle multiproof, `SyncFilter`/`SyncMode`, and Authority v1 DTO types from `loam-core`, SQLite engine types from `loam-db`, the client-to-Authority `Authority` trait from `loam-authority` (with the in-memory `MemoryAuthority` / `AuthorityService` / `BlindCrdtEngine` / `CausalRouter` test engine gated behind the opt-in `authority-memory` feature), the `#[collection]` macro from `loam-macros`, and the `rusqlite` parameter macros `params!` and `named_params!`. The crate uses Rust Edition 2024 and holds only re-exports and global integration tests.
 
 ### 3.2. Schema macro (`loam-macros`)
 
@@ -153,7 +154,7 @@ Its internal modules divide into eight areas:
 - `doc_state.rs`, `map_state.rs`, `bitpack.rs`, and `storage.rs` manage inline `DocStamps`, value-free `MapStampNode` trees under `FLAG_HAS_MAP_META`, dormant `DocState` records for tombstones and incomplete `NOT NULL` Documents, `PeerCache` interning, and size-guarded zstd history framing.
 - `reactor/mod.rs`, `reactor/dag.rs`, and `reactor/materialize.rs` implement the Pipelined Causal Reactor. They handle `ingest_blocks`, `materialize_step`, `flush_reactor`, startup `PendingPool` rehydration, automatic re-admission of quarantined post-horizon blocks once missing parents arrive, per-column and recursive `LoamMap` LWW materialization, `NOT NULL`-safe delete and revival, and partial-root withholding so applications can schedule micro-batched materialization on their own writer loop.
 - `mst_store.rs` stores base-16 MST nodes in normal SQLite tables with a 512-node LRU cache, pinned right-spine ancestors, and linear startup verification and rebuild.
-- `authority/mod.rs`, `authority/bootstrap.rs`, and `authority/compaction.rs` implement `LoamAuthority` and `LoamAuthorityReader` (`db.authority()`, `reader.authority()`): `authority_id` pinning, encrypted relay `prepare_push*`/`apply_relay_blocks` (strictly filtering local-origin blocks and verifying Merkle/AAD/`payload_commitment`), two-stage Stability Horizon acks (`prepare_ack` holding `pushed_hlc` at `horizon_hlc` while unpushed local blocks exist) and `horizon_frontier` retirement, CAS consensus KV sync, `compact_to_horizon` (skipping `_mst_nodes` in `Partial` and retaining post-horizon bootstrap anchors until `horizon_hlc >= last_cut_hlc`), `cold_start_from_bootstrap`, `fast_forward_to_bootstrap` (archiving evicted/conflicting blocks in `_loam_rejected_log`), `prepare_doc_checkpoint`, `expand_filter`, `shrink_filter`, `leave`, and `leave_and_reset_to_full`.
+- `authority/mod.rs`, `authority/client.rs`, `authority/bootstrap.rs`, and `authority/compaction.rs` implement `LoamAuthority` and `LoamAuthorityReader` (`db.authority()`, `reader.authority()`): optional bound `Arc<dyn Authority>` orchestration via `LoamConfig::with_authority(...)` (`status`, `cold_start`, `join`, `push`, `pull`, `sync_kv`, `put_kv`, `delete_kv`, `ack`, `sync`, `upload_doc_checkpoint`, `expand_filter_from_authority`, `fast_forward`, `leave_node`) alongside the underlying sans-I/O methods (`authority_id` pinning, encrypted relay `prepare_push*`/`apply_relay_blocks` strictly filtering local-origin blocks and verifying Merkle/AAD/`payload_commitment`, two-stage Stability Horizon acks holding `pushed_hlc` at `horizon_hlc` while unpushed local blocks exist, `horizon_frontier` retirement, CAS consensus KV sync, `compact_to_horizon`, `cold_start_from_bootstrap`, `fast_forward_to_bootstrap`, `prepare_doc_checkpoint`, `expand_filter`, `shrink_filter`, `leave`, and `leave_and_reset_to_full`).
 - `query.rs` and `sql.rs` provide the typed and raw `Query` builder, a re-entrant `PRAGMA query_only = ON` guard, and defense-in-depth SQL protection combining a single-pass SQL tokenizer, a per-statement SQLite `authorizer` allowlist, and statement savepoint rollback to block mutations to `_loam_*` columns, internal tables, DDL/connection-state SQL, `OR ROLLBACK`/`OR FAIL`, and transaction-control statements.
 
 #### Operations to storage mapping
@@ -177,9 +178,9 @@ Its internal modules divide into eight areas:
 | `db.authority().apply_records`, `apply_horizon`, `apply_relay_blocks`, `leave` | Off | `_loam_authority`, `_loam_meta`, `<collection>` inline `_loam_flags`, `_loam_dormant_state`, `_loam_history_log`, `_loam_rejected_log`, and `_mst_nodes`. |
 | `compact_to_horizon`, `cold_start_from_bootstrap`, `fast_forward_to_bootstrap`, `prepare_doc_checkpoint`, `expand_filter`, `shrink_filter`, `leave_and_reset_to_full` | Off | `_loam_history_log`, `_mst_nodes` (`Full` only), `<collection>`, `_loam_dormant_state`, `_loam_rejected_log`, `_loam_authority`, and `_loam_meta`. |
 
-### 3.5. Optional Authority service (`loam-authority`)
+### 3.5. Authority trait contract (`loam-authority`)
 
-The `loam-authority` crate implements the optional, transport-agnostic `AuthorityService` reference engine—pairing `CausalRouter` (`causal_router.rs`) and `BlindCrdtEngine` (`blind_crdt.rs`)—using `loam-core`, `serde_json`, and `sha2`. Host servers wire its methods to HTTP/REST endpoints matching [docs/authority-api.md](docs/authority-api.md) to provide a metadata-aware causal DAG gate (`causal_seq` + `projected_parents`), `O(k log N)` slice-indexed filtered pulls with Merkle multiproofs, blind CRDT horizon compaction, optional `CompactedDocCheckpoint` CAS folding, on-demand Causal-Cut Bootstraps, state-checked node membership and eviction, a two-stage Stability Horizon consensus barrier publishing `horizon_frontier`, and linearizable CAS consensus KV without blocking offline peer-to-peer full sync.
+The `loam-authority` crate defaults to a pure client-to-Authority API trait (`Authority: Send + Sync`) and embedded OpenAPI 3.1 spec (`OPENAPI_SPEC_YAML`, from [crates/loam-authority/openapi.yaml](crates/loam-authority/openapi.yaml)) matching the 13 routes documented in [docs/authority-api.md](docs/authority-api.md), so applications supply their own HTTP/RPC client and durable server backend. Behind the opt-in `memory` feature (`serde_json` and `sha2`), it provides `MemoryAuthority` wrapping the in-memory `AuthorityService` reference engine (`CausalRouter` in `causal_router.rs` and `BlindCrdtEngine` in `blind_crdt.rs`). Behind `server` (`axum`, `tokio`, `utoipa`, `utoipa-axum`), it exposes `server::router`, `server::openapi`, `server::openapi_yaml`, live `/v1/authority/openapi.{json,yaml}` endpoints, and the `loam-authority-server` binary (`--print-openapi` regenerates `openapi.yaml`).
 
 ## 4. Data stores
 

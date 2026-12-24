@@ -3,14 +3,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use loam_core::codec::{BinaryReader, encode_map_key};
 use loam_core::{
     AuthorityApiError, BootstrapCursor, BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest,
-    BootstrapResponse, Cid, CollectionFilter, CompactedDocCheckpointRequest, CoreError,
-    DOMAIN_TAG_CHECKPOINT, DOMAIN_TAG_DOC, DocOp, EncryptedRelayBlock, EncryptionContext,
-    EventBlock, Hlc, Id, LwwStamp, MapDelta, MapKey, NodeId, PayloadCipher, RelayPullRequest,
-    RelayPullResponse, RelayPushRequest, RelayPushResponse, SlicedRelayBlock, SyncFilter, SyncMode,
-    Value, compute_checkpoint_cid, compute_payload_commitment, decode_doc_op_meta,
-    decode_event_block_meta, decode_hash16_hex, decode_merkle_proof, decode_nonce_hex,
-    encode_doc_op_bytes, encode_doc_op_meta, encode_event_block_meta, encode_hash16_hex,
-    encode_merkle_proof, encode_nonce_hex, generate_random_nonce, seal_doc_payload,
+    BootstrapResponse, ChunkSetHashResponse, Cid, CollectionFilter, CompactedDocCheckpointRequest,
+    CompactedDocCheckpointResponse, CoreError, DOMAIN_TAG_CHECKPOINT, DOMAIN_TAG_DOC, DocOp,
+    EncryptedRelayBlock, EncryptionContext, EventBlock, Hlc, Id, LwwStamp, MapDelta, MapKey,
+    NodeId, PayloadCipher, RelayPullRequest, RelayPullResponse, RelayPushRequest,
+    RelayPushResponse, SlicedRelayBlock, SyncFilter, SyncMode, Value, compute_checkpoint_cid,
+    compute_payload_commitment, decode_doc_op_meta, decode_event_block_meta, decode_hash16_hex,
+    decode_merkle_proof, decode_nonce_hex, encode_doc_op_bytes, encode_doc_op_meta,
+    encode_event_block_meta, encode_hash16_hex, encode_merkle_proof, encode_nonce_hex,
+    generate_random_nonce, seal_doc_payload,
 };
 use sha2::{Digest, Sha256};
 
@@ -133,6 +134,7 @@ fn sample_multi_doc_block() -> EventBlock {
     let labels = MapDelta::new()
         .with_ensure_map(true)
         .patch("meta", nested)
+        .set("submap", loam_core::LoamMap::<MapKey, Value>::new())
         .remove("old");
 
     let t1 = Id::raw("tasks", "t1");
@@ -179,6 +181,27 @@ fn partial_authority_v1_dtos_round_trip_json_and_binary_codecs() {
     let enc_block = EncryptedRelayBlock::from_event_block(&block, block_nonce, &cipher)
         .expect("encrypt relay block");
     let enc_json = serde_json::to_string(&enc_block).expect("serialize EncryptedRelayBlock");
+    let enc_val: serde_json::Value =
+        serde_json::from_str(&enc_json).expect("parse EncryptedRelayBlock JSON");
+    assert_eq!(enc_val["meta"]["docs"][0]["op_kind"]["type"], "upsert");
+    assert!(enc_val["meta"]["docs"][0]["op_kind"]["fields"].is_array());
+    assert_eq!(
+        enc_val["meta"]["docs"][0]["op_kind"]["fields"][0]["type"],
+        "scalar"
+    );
+    assert_eq!(enc_val["meta"]["docs"][1]["op_kind"]["type"], "patch");
+    let labels_meta = &enc_val["meta"]["docs"][1]["op_kind"]["fields"][0];
+    assert_eq!(labels_meta["type"], "map_delta");
+    let map_kinds: BTreeSet<&str> = labels_meta["ops"]
+        .as_array()
+        .expect("ops array")
+        .iter()
+        .map(|op| op["kind"].as_str().expect("kind string"))
+        .collect();
+    assert!(map_kinds.contains("set_scalar"));
+    assert!(map_kinds.contains("set_map"));
+    assert!(map_kinds.contains("remove"));
+    assert_eq!(enc_val["meta"]["docs"][2]["op_kind"]["type"], "delete_doc");
     let enc_rt: EncryptedRelayBlock =
         serde_json::from_str(&enc_json).expect("deserialize EncryptedRelayBlock");
     assert_eq!(enc_rt, enc_block);
@@ -234,6 +257,14 @@ fn partial_authority_v1_dtos_round_trip_json_and_binary_codecs() {
         filter: filter.clone(),
     };
     let pull_req_json = serde_json::to_string(&pull_req).expect("serialize pull req");
+    let pull_req_val: serde_json::Value =
+        serde_json::from_str(&pull_req_json).expect("parse pull req JSON");
+    assert_eq!(pull_req_val["filter"]["type"], "partial");
+    assert!(pull_req_val["filter"]["collections"].is_array());
+    assert_eq!(
+        serde_json::to_string(&SyncFilter::Full).unwrap(),
+        r#"{"type":"full"}"#
+    );
     assert_eq!(
         serde_json::from_str::<RelayPullRequest>(&pull_req_json).expect("deser pull req"),
         pull_req
@@ -410,6 +441,36 @@ fn partial_authority_v1_dtos_round_trip_json_and_binary_codecs() {
         serde_json::from_str::<CompactedDocCheckpointRequest>(&cp_json).expect("deser checkpoint"),
         cp_req
     );
+
+    // 5. CompactedDocCheckpointResponse & ChunkSetHashResponse.
+    let cp_resp = CompactedDocCheckpointResponse { replaced_chunks: 3 };
+    let cp_resp_json = serde_json::to_string(&cp_resp).expect("serialize cp resp");
+    assert_eq!(
+        serde_json::from_str::<CompactedDocCheckpointResponse>(&cp_resp_json)
+            .expect("deser cp resp"),
+        cp_resp
+    );
+
+    let hash_some = ChunkSetHashResponse {
+        expected_chunk_set_hash: Some([0x55; 32]),
+    };
+    let hash_some_json = serde_json::to_string(&hash_some).expect("serialize hash some");
+    assert_eq!(
+        serde_json::from_str::<ChunkSetHashResponse>(&hash_some_json).expect("deser hash some"),
+        hash_some
+    );
+
+    let hash_none = ChunkSetHashResponse {
+        expected_chunk_set_hash: None,
+    };
+    assert_eq!(
+        serde_json::to_string(&hash_none).expect("serialize hash none"),
+        "{}"
+    );
+    assert_eq!(
+        serde_json::from_str::<ChunkSetHashResponse>("{}").expect("deser hash none"),
+        hash_none
+    );
 }
 
 #[test]
@@ -440,13 +501,13 @@ fn partial_authority_v1_dtos_reject_malformed_hex_and_base64() {
     // Malformed nested MapKeyOpMeta key_hash / parent_hashes, payload_commitment, cid, hlc, node_id,
     // block_nonce, ciphertexts, and sibling_hashes.
     let bad_key_hash = format!(
-        r#"{{"cid":"{valid_cid}","hlc_ts":"{valid_hlc}","node_id":"{valid_node}","parents":[],"doc_count":1,"docs":[{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"Patch":[{{"MapDelta":{{"name":"m","ensure_map":false,"ops":[{{"key_hash":"{upper_32}","parent_hashes":[],"kind":"SetScalar"}}]}}}}]}},"payload_commitment":"{valid_commit}"}}]}}"#
+        r#"{{"cid":"{valid_cid}","hlc_ts":"{valid_hlc}","node_id":"{valid_node}","parents":[],"doc_count":1,"docs":[{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"patch","fields":[{{"type":"map_delta","name":"m","ensure_map":false,"ops":[{{"key_hash":"{upper_32}","parent_hashes":[],"kind":"set_scalar"}}]}}]}},"payload_commitment":"{valid_commit}"}}]}}"#
     );
     let bad_parent_hash = format!(
-        r#"{{"cid":"{valid_cid}","hlc_ts":"{valid_hlc}","node_id":"{valid_node}","parents":[],"doc_count":1,"docs":[{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"Patch":[{{"MapDelta":{{"name":"m","ensure_map":false,"ops":[{{"key_hash":"{valid_hash16}","parent_hashes":["{short_31}"],"kind":"SetScalar"}}]}}}}]}},"payload_commitment":"{valid_commit}"}}]}}"#
+        r#"{{"cid":"{valid_cid}","hlc_ts":"{valid_hlc}","node_id":"{valid_node}","parents":[],"doc_count":1,"docs":[{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"patch","fields":[{{"type":"map_delta","name":"m","ensure_map":false,"ops":[{{"key_hash":"{valid_hash16}","parent_hashes":["{short_31}"],"kind":"set_scalar"}}]}}]}},"payload_commitment":"{valid_commit}"}}]}}"#
     );
     let bad_commit = format!(
-        r#"{{"cid":"{valid_cid}","hlc_ts":"{valid_hlc}","node_id":"{valid_node}","parents":[],"doc_count":1,"docs":[{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"Upsert":[{{"Scalar":{{"name":"x"}}}}]}},"payload_commitment":"{}"}}]}}"#,
+        r#"{{"cid":"{valid_cid}","hlc_ts":"{valid_hlc}","node_id":"{valid_node}","parents":[],"doc_count":1,"docs":[{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"upsert","fields":[{{"type":"scalar","name":"x"}}]}},"payload_commitment":"{}"}}]}}"#,
         "D".repeat(64)
     );
     let bad_cid_meta = format!(
@@ -484,7 +545,7 @@ fn partial_authority_v1_dtos_reject_malformed_hex_and_base64() {
     assert!(serde_json::from_str::<RelayPushRequest>(&bad_push_node).is_err());
 
     let ok_meta = format!(
-        r#"{{"cid":"{valid_cid}","hlc_ts":"{valid_hlc}","node_id":"{valid_node}","parents":[],"doc_count":1,"docs":[{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"Upsert":[{{"Scalar":{{"name":"x"}}}}]}},"payload_commitment":"{valid_commit}"}}]}}"#
+        r#"{{"cid":"{valid_cid}","hlc_ts":"{valid_hlc}","node_id":"{valid_node}","parents":[],"doc_count":1,"docs":[{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"upsert","fields":[{{"type":"scalar","name":"x"}}]}},"payload_commitment":"{valid_commit}"}}]}}"#
     );
     // Bad nonce & unpadded base64 ciphertext.
     let bad_nonce_json =
@@ -513,7 +574,7 @@ fn partial_authority_v1_dtos_reject_malformed_hex_and_base64() {
 
     // Bad expected_chunk_set_hash in CompactedDocCheckpointRequest.
     let bad_cp_hash = format!(
-        r#"{{"checkpoint_cid":"{valid_cid}","horizon_hlc":"{valid_hlc}","node_id":"{valid_node}","expected_chunk_set_hash":"{}","block_nonce":"{valid_nonce}","doc_meta":{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"Upsert":[{{"Scalar":{{"name":"x"}}}}]}},"payload_commitment":"{valid_commit}"}},"ciphertext":"AQ=="}}"#,
+        r#"{{"checkpoint_cid":"{valid_cid}","horizon_hlc":"{valid_hlc}","node_id":"{valid_node}","expected_chunk_set_hash":"{}","block_nonce":"{valid_nonce}","doc_meta":{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"upsert","fields":[{{"type":"scalar","name":"x"}}]}},"payload_commitment":"{valid_commit}"}},"ciphertext":"AQ=="}}"#,
         "C".repeat(64)
     );
     assert!(serde_json::from_str::<CompactedDocCheckpointRequest>(&bad_cp_hash).is_err());
@@ -536,6 +597,11 @@ fn authority_api_error_maps_partial_sync_status_codes() {
             AuthorityApiError::checkpoint_conflict("stale chunk hash"),
             "checkpoint_conflict",
             409,
+        ),
+        (
+            AuthorityApiError::transport("connection refused"),
+            "transport_error",
+            503,
         ),
     ];
     for (err, expected_code, expected_status) in cases {

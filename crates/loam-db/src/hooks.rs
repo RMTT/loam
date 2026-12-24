@@ -679,6 +679,7 @@ fn latch_hook_error(err: &LoamError) -> LoamError {
         },
         LoamError::CausalViolation(s) => LoamError::CausalViolation(s.clone()),
         LoamError::Authority(s) => LoamError::Authority(s.clone()),
+        LoamError::AuthorityApi(e) => LoamError::AuthorityApi(e.clone()),
         LoamError::Internal(s) => LoamError::Internal(s.clone()),
         LoamError::OutsideSyncFilter(s) => LoamError::OutsideSyncFilter(s.clone()),
         LoamError::ImmutableScope(s) => LoamError::ImmutableScope(s.clone()),

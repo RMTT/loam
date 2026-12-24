@@ -1,5 +1,6 @@
 //! Embedded SQLite engine, CRDT **Document** runtime, and C preupdate hooks for Loam.
 
+pub use loam_authority::Authority;
 pub use loam_core::{
     CollectionName, DEFAULT_SYNC_CHUNK_BLOCKS, FieldType, Fields, Id, KeyInterval, LoamMap,
     MapDelta, MapKey, MapOp, RBSR_TRUNCATION_THRESHOLD, ReconcileItem, SubtreeSummary, SyncMessage,
@@ -39,7 +40,11 @@ pub mod sync;
 /// Transactional [`LoamTx`] handle supporting key-addressed CRUD, savepoints, and raw SQL.
 pub mod tx;
 
-pub use authority::{CompactionReport, FastForwardReport, LoamAuthority, LoamAuthorityReader};
+pub use authority::{
+    AuthorityPushReport, AuthoritySyncReport, CompactionReport, DEFAULT_AUTHORITY_PAGE_LIMIT,
+    DEFAULT_AUTHORITY_PUSH_BATCH_BLOCKS, DEFAULT_AUTHORITY_PUSH_BATCH_BYTES, FastForwardReport,
+    LoamAuthority, LoamAuthorityReader,
+};
 pub use doc_state::{DocMetaSummary, DocStamps, FieldStamp, InlineMetaRow, PeerId};
 pub use document::{Doc, Document, generate_uuid_v7};
 pub use engine::{

@@ -2,14 +2,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use loam_core::{
-    AuthorityRecord, BootstrapDocChunk, BootstrapResponse, CollectionFilter, CoreError,
+    AuthorityApiError, AuthorityRecord, AuthorityStatusResponse, BootstrapDocChunk,
+    BootstrapRequest, BootstrapResponse, ChunkSetHashResponse, CollectionFilter,
+    CompactedDocCheckpointRequest, CompactedDocCheckpointResponse, ConsensusAckRequest,
+    ConsensusAckResponse, ConsensusKvListResponse, ConsensusKvPutRequest, CoreError,
     DOMAIN_TAG_CHECKPOINT, DOMAIN_TAG_DOC, DocOp, DocOpKindMeta, DocOpMeta, EncryptionContext,
-    EventBlock, FieldType, Fields, Hlc, Id, ManualClock, MapKey, NodeId, PayloadCipher,
-    RelayPullResponse, SlicedRelayBlock, SyncFilter, SyncMode, Value, build_docs_merkle_proof,
-    compute_payload_commitment, encode_doc_op_bytes, generate_random_nonce, open_doc_payload,
-    seal_doc_payload,
+    EventBlock, FieldType, Fields, Hlc, HorizonState, Id, JoinNodeRequest, JoinNodeResponse,
+    ManualClock, MapKey, NodeId, PayloadCipher, RelayPullRequest, RelayPullResponse,
+    RelayPushRequest, RelayPushResponse, SlicedRelayBlock, SyncFilter, SyncMode, Value,
+    build_docs_merkle_proof, compute_payload_commitment, encode_doc_op_bytes,
+    generate_random_nonce, open_doc_payload, seal_doc_payload,
 };
-use loam_db::{CollectionSchema, FieldDef, LoamConfig, LoamDb, LoamError};
+use loam_db::{Authority, CollectionSchema, FieldDef, LoamConfig, LoamDb, LoamError};
 
 struct MockCipher {
     secret: u64,
@@ -1156,4 +1160,162 @@ fn leave_rejects_partial_while_leave_and_reset_to_full_preserves_local_only_coll
         .expect("re-pin in full mode");
     partial.authority().leave().expect("leave in full mode");
     assert!(partial.authority().authority_id().expect("id").is_none());
+}
+
+struct FailingAuthority {
+    err: AuthorityApiError,
+}
+
+impl Authority for FailingAuthority {
+    fn status(&self) -> Result<AuthorityStatusResponse, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn push_blocks(&self, _req: &RelayPushRequest) -> Result<RelayPushResponse, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn pull_blocks(&self, _req: &RelayPullRequest) -> Result<RelayPullResponse, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn bootstrap(&self, _req: &BootstrapRequest) -> Result<BootstrapResponse, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn apply_checkpoint(
+        &self,
+        _req: &CompactedDocCheckpointRequest,
+    ) -> Result<CompactedDocCheckpointResponse, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn doc_pre_horizon_chunk_set_hash(
+        &self,
+        _collection: &str,
+        _doc_id: &str,
+        _horizon_hlc: Hlc,
+    ) -> Result<ChunkSetHashResponse, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn join_node(
+        &self,
+        _node_id: NodeId,
+        _req: &JoinNodeRequest,
+    ) -> Result<JoinNodeResponse, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn remove_node(&self, _node_id: NodeId) -> Result<HorizonState, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn ack(&self, _req: &ConsensusAckRequest) -> Result<ConsensusAckResponse, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn list_kv(
+        &self,
+        _prefix: Option<&str>,
+        _since_version: Option<u64>,
+    ) -> Result<ConsensusKvListResponse, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn get_kv(&self, _key: &str) -> Result<AuthorityRecord, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn put_kv(
+        &self,
+        _key: &str,
+        _req: &ConsensusKvPutRequest,
+    ) -> Result<AuthorityRecord, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+
+    fn delete_kv(
+        &self,
+        _key: &str,
+        _expected_version: u64,
+    ) -> Result<AuthorityRecord, AuthorityApiError> {
+        Err(self.err.clone())
+    }
+}
+
+#[test]
+fn bound_authority_methods_require_configuration_and_preserve_api_errors() {
+    let mut unbound = LoamDb::open_in_memory(NodeId([90; 32])).expect("open unbound");
+    assert!(matches!(
+        unbound.authority().status(),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().join(),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().leave_node(),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().cold_start(),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().fast_forward(),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().push(),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().pull(),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().ack(),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().sync_kv(),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().put_kv("k", 0, "1"),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().delete_kv("k", 1),
+        Err(LoamError::Authority(_))
+    ));
+    assert!(matches!(
+        unbound.authority().sync(),
+        Err(LoamError::Authority(_))
+    ));
+
+    let auth = Arc::new(FailingAuthority {
+        err: AuthorityApiError::scope_conflict("immutable scope mismatch"),
+    });
+    let mut bound = LoamDb::open_in_memory_with_config(
+        LoamConfig::new(NodeId([91; 32]))
+            .with_authority(auth)
+            .with_cipher(Arc::new(MockCipher::new(91))),
+    )
+    .expect("open bound");
+    match bound.authority().status().expect_err("must surface error") {
+        LoamError::AuthorityApi(api_err) => {
+            assert_eq!(api_err.error.code, "scope_conflict");
+            assert_eq!(api_err.http_status(), 409);
+        }
+        other => panic!("expected AuthorityApi, got {other:?}"),
+    }
+    assert!(matches!(
+        bound
+            .authority()
+            .expand_filter_from_authority(SyncFilter::Partial(vec![])),
+        Err(LoamError::Authority(_))
+    ));
 }

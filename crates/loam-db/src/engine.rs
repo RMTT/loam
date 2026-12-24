@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use loam_authority::Authority;
 use loam_core::{
     Cid, Clock, CoreError, DocOp, EventBlock, Hlc, Id, LwwStamp, Mst, MstKey, MstRangeEntry,
     NodeId, PayloadCipher, SubtreeSummary, SyncMode, SystemClock,
@@ -150,6 +151,9 @@ pub struct LoamConfig {
     /// Optional application-supplied [`PayloadCipher`] required for **Authority** payload
     /// encryption/decryption (`None` allowed for offline/P2P full sync).
     pub cipher: Option<Arc<dyn PayloadCipher>>,
+    /// Optional bound [`Authority`] client used by high-level `db.authority()` operations
+    /// (`None` allowed for offline/P2P full sync or sans-I/O `prepare_*`/`apply_*` usage).
+    pub authority: Option<Arc<dyn Authority>>,
 }
 
 impl std::fmt::Debug for LoamConfig {
@@ -161,6 +165,7 @@ impl std::fmt::Debug for LoamConfig {
             .field("max_clock_drift_ms", &self.max_clock_drift_ms)
             .field("sync_mode", &self.sync_mode)
             .field("has_cipher", &self.cipher.is_some())
+            .field("has_authority", &self.authority.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -168,7 +173,7 @@ impl std::fmt::Debug for LoamConfig {
 impl LoamConfig {
     /// Creates a default configuration for `node_id` using [`SystemClock`],
     /// [`WalSynchronous::Normal`], [`DEFAULT_WAL_AUTOCHECKPOINT`], no max clock drift cap,
-    /// [`SyncMode::Full`], and no [`PayloadCipher`].
+    /// [`SyncMode::Full`], no [`PayloadCipher`], and no [`Authority`].
     #[must_use]
     pub fn new(node_id: NodeId) -> Self {
         Self {
@@ -179,6 +184,7 @@ impl LoamConfig {
             max_clock_drift_ms: None,
             sync_mode: SyncMode::Full,
             cipher: None,
+            authority: None,
         }
     }
 
@@ -193,6 +199,30 @@ impl LoamConfig {
     #[must_use]
     pub fn with_cipher(mut self, cipher: Arc<dyn PayloadCipher>) -> Self {
         self.cipher = Some(cipher);
+        self
+    }
+
+    /// Binds an [`Authority`] client implementation for high-level `db.authority()` operations
+    /// such as `cold_start`, `join`, `push`, `pull`, `ack`, `sync`, and `fast_forward`.
+    ///
+    /// Sans-I/O `prepare_*` / `apply_*` methods on `db.authority()` remain available whether or
+    /// not an [`Authority`] is bound.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use loam_authority::Authority;
+    /// use loam_core::NodeId;
+    /// use loam_db::LoamConfig;
+    ///
+    /// fn configure(node_id: NodeId, auth: Arc<dyn Authority>) -> LoamConfig {
+    ///     LoamConfig::new(node_id).with_authority(auth)
+    /// }
+    /// ```
+    #[must_use]
+    pub fn with_authority(mut self, authority: Arc<dyn Authority>) -> Self {
+        self.authority = Some(authority);
         self
     }
 
@@ -664,6 +694,15 @@ impl LoamDb {
         self.config.cipher.clone().ok_or_else(|| {
             LoamError::Authority(
                 "PayloadCipher is required for encrypted Authority operations".to_string(),
+            )
+        })
+    }
+
+    /// Returns the bound [`Authority`] client, failing fast when absent.
+    pub(crate) fn require_authority(&self) -> Result<Arc<dyn Authority>, LoamError> {
+        self.config.authority.clone().ok_or_else(|| {
+            LoamError::Authority(
+                "Authority client required (configure LoamConfig::with_authority)".to_string(),
             )
         })
     }

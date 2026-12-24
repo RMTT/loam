@@ -17,8 +17,9 @@ mod partial;
 pub use filter::{CollectionFilter, SyncFilter, SyncMode};
 pub use partial::{
     BootstrapCursor, BootstrapDocChunk, BootstrapDocMeta, BootstrapRequest, BootstrapResponse,
-    CompactedDocCheckpointRequest, EncryptedRelayBlock, RelayPullRequest, RelayPullResponse,
-    RelayPushRequest, RelayPushResponse, SlicedRelayBlock, compute_checkpoint_cid,
+    ChunkSetHashResponse, CompactedDocCheckpointRequest, CompactedDocCheckpointResponse,
+    EncryptedRelayBlock, RelayPullRequest, RelayPullResponse, RelayPushRequest, RelayPushResponse,
+    SlicedRelayBlock, compute_checkpoint_cid,
 };
 
 /// Wire protocol version for **Authority REST API v1**.
@@ -683,6 +684,7 @@ impl AuthorityApiError {
             | "scope_conflict"
             | "checkpoint_conflict" => 409,
             "payload_too_large" => 413,
+            "transport_error" => 503,
             _ => 500,
         }
     }
@@ -790,6 +792,13 @@ impl AuthorityApiError {
     #[must_use]
     pub fn payload_too_large(message: impl Into<String>) -> Self {
         Self::from_code("payload_too_large", message)
+    }
+
+    /// Constructs a `503 Service Unavailable` (`transport_error`) error for client-side transport
+    /// or serialization failures when communicating with an **Authority**.
+    #[must_use]
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self::from_code("transport_error", message)
     }
 }
 

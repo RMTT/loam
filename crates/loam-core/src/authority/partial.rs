@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 use super::filter::SyncFilter;
 use super::{
     BASE64_STANDARD, base64_bytes, decode_fixed_lowercase_hex, decode_hash16_hex, decode_nonce_hex,
-    deserialize_with_parser, encode_hash16_hex, encode_nonce_hex, hex_cid, hex_cid_vec, hex_hlc,
-    hex_node_id, hex_sha256,
+    decode_sha256_hex, deserialize_opt_with_parser, deserialize_with_parser, encode_hash16_hex,
+    encode_nonce_hex, encode_sha256_hex, hex_cid, hex_cid_vec, hex_hlc, hex_node_id, hex_sha256,
 };
 use base64::Engine as _;
 
@@ -180,7 +180,28 @@ impl From<MapKeyOpMetaWire> for MapKeyOpMeta {
     }
 }
 
+mod hex_sha256_opt {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(
+        digest: &Option<[u8; 32]>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match digest {
+            Some(v) => s.serialize_some(&encode_sha256_hex(*v)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        deserialize_opt_with_parser(d, decode_sha256_hex)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum FieldOpMetaWire {
     Scalar {
         name: String,
@@ -232,22 +253,23 @@ impl From<FieldOpMetaWire> for FieldOpMeta {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum DocOpKindMetaWire {
     DeleteDoc,
-    Upsert(Vec<FieldOpMetaWire>),
-    Patch(Vec<FieldOpMetaWire>),
+    Upsert { fields: Vec<FieldOpMetaWire> },
+    Patch { fields: Vec<FieldOpMetaWire> },
 }
 
 impl From<&DocOpKindMeta> for DocOpKindMetaWire {
     fn from(kind: &DocOpKindMeta) -> Self {
         match kind {
             DocOpKindMeta::DeleteDoc => Self::DeleteDoc,
-            DocOpKindMeta::Upsert(fields) => {
-                Self::Upsert(fields.iter().map(FieldOpMetaWire::from).collect())
-            }
-            DocOpKindMeta::Patch(fields) => {
-                Self::Patch(fields.iter().map(FieldOpMetaWire::from).collect())
-            }
+            DocOpKindMeta::Upsert(fields) => Self::Upsert {
+                fields: fields.iter().map(FieldOpMetaWire::from).collect(),
+            },
+            DocOpKindMeta::Patch(fields) => Self::Patch {
+                fields: fields.iter().map(FieldOpMetaWire::from).collect(),
+            },
         }
     }
 }
@@ -256,10 +278,10 @@ impl From<DocOpKindMetaWire> for DocOpKindMeta {
     fn from(wire: DocOpKindMetaWire) -> Self {
         match wire {
             DocOpKindMetaWire::DeleteDoc => Self::DeleteDoc,
-            DocOpKindMetaWire::Upsert(fields) => {
+            DocOpKindMetaWire::Upsert { fields } => {
                 Self::Upsert(fields.into_iter().map(FieldOpMeta::from).collect())
             }
-            DocOpKindMetaWire::Patch(fields) => {
+            DocOpKindMetaWire::Patch { fields } => {
                 Self::Patch(fields.into_iter().map(FieldOpMeta::from).collect())
             }
         }
@@ -913,6 +935,50 @@ impl TryFrom<CompactedDocCheckpointRequestWire> for CompactedDocCheckpointReques
     }
 }
 
+/// Response DTO for `PUT /v1/authority/relay/checkpoints/{horizon_hlc}`.
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::CompactedDocCheckpointResponse;
+///
+/// let resp = CompactedDocCheckpointResponse { replaced_chunks: 4 };
+/// let json = serde_json::to_string(&resp).unwrap();
+/// assert_eq!(
+///     serde_json::from_str::<CompactedDocCheckpointResponse>(&json).unwrap(),
+///     resp
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactedDocCheckpointResponse {
+    /// Number of fragmented pre-horizon chunks replaced by this checkpoint.
+    pub replaced_chunks: u64,
+}
+
+/// Response DTO for `GET /v1/authority/relay/checkpoints/{horizon_hlc}/hash`.
+///
+/// # Examples
+///
+/// ```
+/// use loam_core::ChunkSetHashResponse;
+///
+/// let empty = ChunkSetHashResponse {
+///     expected_chunk_set_hash: None,
+/// };
+/// assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkSetHashResponse {
+    /// Optimistic CAS digest over all live pre-horizon chunks for `(collection, doc_id)`, or
+    /// `None` (omitted in JSON) when no such chunks remain.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "hex_sha256_opt"
+    )]
+    pub expected_chunk_set_hash: Option<[u8; 32]>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,20 +1025,20 @@ mod tests {
 
         // Invalid domain_tag (3).
         let bad_tag = format!(
-            r#"{{"cid":"{cid}","hlc_ts":"{hlc}","node_id":"{node}","block_nonce":"{nonce}","doc_index":0,"domain_tag":3,"doc_meta":{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"Upsert":[{{"Scalar":{{"name":"title"}}}}]}},"payload_commitment":"{commit}"}},"ciphertext":"AQ=="}}"#
+            r#"{{"cid":"{cid}","hlc_ts":"{hlc}","node_id":"{node}","block_nonce":"{nonce}","doc_index":0,"domain_tag":3,"doc_meta":{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"upsert","fields":[{{"type":"scalar","name":"title"}}]}},"payload_commitment":"{commit}"}},"ciphertext":"AQ=="}}"#
         );
         assert!(serde_json::from_str::<BootstrapDocChunk>(&bad_tag).is_err());
 
         // Invalid base64 ciphertext.
         let bad_b64 = format!(
-            r#"{{"cid":"{cid}","hlc_ts":"{hlc}","node_id":"{node}","block_nonce":"{nonce}","doc_index":0,"domain_tag":1,"doc_meta":{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"Upsert":[{{"Scalar":{{"name":"title"}}}}]}},"payload_commitment":"{commit}"}},"ciphertext":"AQ"}}"#
+            r#"{{"cid":"{cid}","hlc_ts":"{hlc}","node_id":"{node}","block_nonce":"{nonce}","doc_index":0,"domain_tag":1,"doc_meta":{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"upsert","fields":[{{"type":"scalar","name":"title"}}]}},"payload_commitment":"{commit}"}},"ciphertext":"AQ"}}"#
         );
         assert!(serde_json::from_str::<BootstrapDocChunk>(&bad_b64).is_err());
 
         // DeleteDoc is invalid in BootstrapDocChunk (tombstones live in BootstrapDocMeta).
         let zero_commit = "0".repeat(64);
         let delete_chunk = format!(
-            r#"{{"cid":"{cid}","hlc_ts":"{hlc}","node_id":"{node}","block_nonce":"{nonce}","doc_index":0,"domain_tag":1,"doc_meta":{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":"DeleteDoc","payload_commitment":"{zero_commit}"}},"ciphertext":"AQ=="}}"#
+            r#"{{"cid":"{cid}","hlc_ts":"{hlc}","node_id":"{node}","block_nonce":"{nonce}","doc_index":0,"domain_tag":1,"doc_meta":{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"delete_doc"}},"payload_commitment":"{zero_commit}"}},"ciphertext":"AQ=="}}"#
         );
         assert!(serde_json::from_str::<BootstrapDocChunk>(&delete_chunk).is_err());
 
@@ -998,7 +1064,7 @@ mod tests {
         let nonce = "4".repeat(32);
         let commit = "5".repeat(64);
         let doc_meta = format!(
-            r#"{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"Upsert":[{{"Scalar":{{"name":"title"}}}}]}},"payload_commitment":"{commit}"}}"#
+            r#"{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"upsert","fields":[{{"type":"scalar","name":"title"}}]}},"payload_commitment":"{commit}"}}"#
         );
 
         let cases = [
@@ -1062,7 +1128,7 @@ mod tests {
 
         // DeleteDoc is invalid in CompactedDocCheckpointRequest.
         let delete_meta = format!(
-            r#"{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":"DeleteDoc","payload_commitment":"{}"}}"#,
+            r#"{{"collection":"tasks","doc_id":"t1","scope":"proj:A","op_kind":{{"type":"delete_doc"}},"payload_commitment":"{}"}}"#,
             "0".repeat(64)
         );
         let delete_cp = format!(

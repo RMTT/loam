@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Local-first Document database based on SQLite"
 
+[features]
+default = []
+authority-memory = ["loam-authority/memory"]
+
 [dependencies]
 loam-authority = { path = "../loam-authority" }
 loam-core = { path = "../loam-core" }
@@ -13,4 +17,5 @@ loam-macros = { path = "../loam-macros" }
 rusqlite.workspace = true
 
 [dev-dependencies]
+loam = { path = ".", features = ["authority-memory"] }
 tempfile.workspace = true

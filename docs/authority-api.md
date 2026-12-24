@@ -1,6 +1,6 @@
 # Authority REST API v1
 
-Normative HTTP and JSON contract for an external **Authority** backend serving embedded `LoamDb` replicas.
+Normative HTTP and JSON contract for an external **Authority** backend serving embedded `LoamDb` replicas. The machine-readable OpenAPI 3.1 (Swagger) schema lives in [crates/loam-authority/openapi.yaml](../crates/loam-authority/openapi.yaml) (also embedded as `loam_authority::OPENAPI_SPEC_YAML`).
 
 ## 1. Overview
 
@@ -11,8 +11,8 @@ Loam runs as an embedded SQLite CRDT **Document** database inside client applica
 
 Document payload encryption is always mandatory on **Authority** transit via an application-supplied `PayloadCipher` trait seam. Loam crates embed no HTTP client/server runtime, no built-in encryption algorithm, and no key provider:
 
-- `loam-core` provides canonical binary wire codecs, key-independent `docs_merkle_root` `Cid` hashing, `canonical_doc_aad`, `PayloadCipher`, and `serde` JSON Data Transfer Objects (DTOs) matching this specification.
-- `loam-authority` provides an optional, transport-agnostic Rust reference engine (`AuthorityService`) implementing all 12 endpoints for host applications that choose to wrap it.
+- `loam-core` provides canonical binary wire codecs, key-independent `docs_merkle_root` `Cid` hashing, `canonical_doc_aad`, `PayloadCipher`, and `serde` JSON Data Transfer Objects (DTOs) matching [crates/loam-authority/openapi.yaml](../crates/loam-authority/openapi.yaml) (using internally-tagged `{ "type": "..." }` enums for `SyncFilter`, `SyncMode`, `DocOpKindMeta`, and `FieldOpMeta`, and `snake_case` `MapKeyOpKind`).
+- `loam-authority` defines the client-to-**Authority** `Authority` trait covering all 13 endpoints (re-exported by `loam`). Behind opt-in features, `memory` provides the in-memory `MemoryAuthority` / `AuthorityService` engine and `server` exposes the Axum reference HTTP server (`loam_authority::server::router`), live `/v1/authority/openapi.{json,yaml}` endpoints, and the `loam-authority-server --print-openapi` generator that produces [crates/loam-authority/openapi.yaml](../crates/loam-authority/openapi.yaml).
 
 When no **Authority** is configured or reachable, `SyncMode::Full` replicas continue reading, writing, and synchronizing peer-to-peer over **MST** and `SyncSession` as **Tentative Event**s (`is_stable = 0`) without interruption and without requiring a `PayloadCipher`. Authority consensus state syncs exclusively through this REST API and is never relayed inside P2P `SyncSession` messages.
 
@@ -20,7 +20,7 @@ When no **Authority** is configured or reachable, `SyncMode::Full` replicas cont
 
 ### Base path and mounting
 
-All 12 routes live under `/v1/authority`. Host applications may mount them under any application prefix, such as `/tenants/{tenant_id}/v1/authority`.
+All 13 routes live under `/v1/authority`. Host applications may mount them under any application prefix, such as `/tenants/{tenant_id}/v1/authority`.
 
 ### Content type
 
@@ -88,7 +88,7 @@ Example `409 Conflict` (`stale_write_rejected`):
 }
 ```
 
-## 3. Endpoints (12 routes)
+## 3. Endpoints (13 routes)
 
 ### Discovery (1 endpoint)
 
@@ -127,7 +127,7 @@ Returns the Authority's immutable `authority_id`, `protocol_version`, current tw
 
 ---
 
-### Encrypted Causal Relay, Bootstrap, and Checkpoints (4 endpoints)
+### Encrypted Causal Relay, Bootstrap, and Checkpoints (5 endpoints)
 
 #### 3.2. `POST /v1/authority/relay/blocks`
 
@@ -151,7 +151,7 @@ Accepts an atomic batch of encrypted, unsliced **EventBlock** envelopes (`Encryp
             "collection": "tasks",
             "doc_id": "task-1",
             "scope": "proj:A",
-            "op_kind": { "Upsert": [{ "Scalar": { "name": "title" } }] },
+            "op_kind": { "type": "upsert", "fields": [{ "type": "scalar", "name": "title" }] },
             "payload_commitment": "9f4c2b8e1a73d6045e82c1f9b03d4a76e51c8f2049ab37d6e0f1c2b8a4d95371"
           }
         ]
@@ -203,7 +203,8 @@ Fetches up to `limit` matching (full or sliced) encrypted **EventBlock**s with `
   "after_seq": 40,
   "limit": 256,
   "filter": {
-    "Partial": [
+    "type": "partial",
+    "collections": [
       {
         "collection": "tasks",
         "scopes": ["proj:A"]
@@ -215,7 +216,7 @@ Fetches up to `limit` matching (full or sliced) encrypted **EventBlock**s with `
 
 - `after_seq`: must not exceed `latest_causal_seq` (`400 invalid_request`).
 - `limit`: `>= 1` (capped at `1024`).
-- `filter`: `SyncFilter::Full` or `SyncFilter::Partial(Vec<CollectionFilter>)`. `CollectionFilter` with `scopes: Some(_)` targeting a known unscoped **Collection** is rejected (`400 invalid_request`).
+- `filter`: `{"type":"full"}` or `{"type":"partial","collections":[...]}`. `CollectionFilter` with `scopes: Some(_)` targeting a known unscoped **Collection** is rejected (`400 invalid_request`).
 
 ##### Response `200 OK` (`RelayPullResponse`)
 
@@ -235,7 +236,7 @@ Fetches up to `limit` matching (full or sliced) encrypted **EventBlock**s with `
             "collection": "tasks",
             "doc_id": "task-1",
             "scope": "proj:A",
-            "op_kind": { "Upsert": [{ "Scalar": { "name": "title" } }] },
+            "op_kind": { "type": "upsert", "fields": [{ "type": "scalar", "name": "title" }] },
             "payload_commitment": "9f4c2b8e1a73d6045e82c1f9b03d4a76e51c8f2049ab37d6e0f1c2b8a4d95371"
           }
         ]
@@ -270,7 +271,8 @@ Streams one paginated page of a **Causal-Cut Bootstrap** anchored to a single co
 ```json
 {
   "filter": {
-    "Partial": [
+    "type": "partial",
+    "collections": [
       {
         "collection": "tasks",
         "scopes": ["proj:A"]
@@ -309,7 +311,7 @@ Streams one paginated page of a **Causal-Cut Bootstrap** anchored to a single co
         "collection": "tasks",
         "doc_id": "task-1",
         "scope": "proj:A",
-        "op_kind": { "Upsert": [{ "Scalar": { "name": "title" } }] },
+        "op_kind": { "type": "upsert", "fields": [{ "type": "scalar", "name": "title" }] },
         "payload_commitment": "9f4c2b8e1a73d6045e82c1f9b03d4a76e51c8f2049ab37d6e0f1c2b8a4d95371"
       },
       "ciphertext": "<base64 ciphertext>"
@@ -347,7 +349,7 @@ Optional optimization endpoint that atomically replaces fragmented pre-horizon c
     "collection": "tasks",
     "doc_id": "task-1",
     "scope": "proj:A",
-    "op_kind": { "Upsert": [{ "Scalar": { "name": "title" } }] },
+    "op_kind": { "type": "upsert", "fields": [{ "type": "scalar", "name": "title" }] },
     "payload_commitment": "9f4c2b8e1a73d6045e82c1f9b03d4a76e51c8f2049ab37d6e0f1c2b8a4d95371"
   },
   "ciphertext": "<base64 ciphertext>"
@@ -357,7 +359,11 @@ Optional optimization endpoint that atomically replaces fragmented pre-horizon c
 - Validates `horizon_hlc > Hlc::ZERO`, non-empty `ciphertext`, non-`DeleteDoc` `doc_meta`, and computed `checkpoint_cid` (`400 invalid_request`).
 - Rejects `horizon_hlc > current_horizon` or mismatched/empty `expected_chunk_set_hash` (`409 checkpoint_conflict`).
 - Rejects mismatched **Collection** scopedness or immutable **Scope** (`409 scope_conflict`).
-- Returns the count of replaced pre-horizon chunks.
+- Returns `CompactedDocCheckpointResponse` (`{ "replaced_chunks": <u64> }`).
+
+#### 3.5a. `GET /v1/authority/relay/checkpoints/{horizon_hlc}/hash?collection=<str>&doc_id=<str>`
+
+Returns `ChunkSetHashResponse` (`{ "expected_chunk_set_hash": "<64-char hex>" }`, or `{}` when no live pre-horizon chunks remain for `(collection, doc_id)`).
 
 ---
 
@@ -577,30 +583,32 @@ checkpoint_cid := SHA-256(
 
 ## 5. Client-authority flows
 
+Clients can bind any `Arc<dyn Authority>` implementation directly onto `LoamConfig` via `LoamConfig::with_authority(...)` and use the high-level methods on `db.authority()` (`status()`, `cold_start()`, `join()`, `push()`, `pull()`, `sync_kv()`, `put_kv()`, `delete_kv()`, `ack()`, `sync()`, `upload_doc_checkpoint()`, `expand_filter_from_authority()`, `fast_forward()`, and `leave_node()`). The underlying sans-I/O `prepare_*` / `apply_*` methods remain available for custom or async transports.
+
 1. **Offline and P2P-only operation (`SyncMode::Full`).** Replicas operate with or without an **Authority** or `PayloadCipher`. Local writes and peer-to-peer `SyncSession` exchanges run uninterrupted as **Tentative Event**s (`is_stable = 0`).
-2. **Initial bootstrap (`cold_start_from_bootstrap`).** Clean **Full** or **Partial** replicas fetch paginated `POST /v1/authority/bootstrap` responses (including empty `cut_seq = 0`), decrypt and verify chunks, project live **Present Table** rows and dormant tombstones atomically, advance local `Hlc` to `max(local_hlc, cut_hlc, horizon_hlc)`, seed anchors, and set `partial_bootstrapped = true` in `SyncMode::Partial` (unlocking replicated writes; local-only `replicated = false` **Collection**s remain writable pre-bootstrap).
-3. **Discovery, pinning, and join.** A replica fetches `GET /v1/authority/status`, pins `authority_id` in `_loam_meta`, and joins via `db.authority().prepare_join()` -> `PUT /v1/authority/consensus/nodes/{node_id}` -> `db.authority().apply_join(&resp)`.
-4. **Encrypted push/pull & two-stage horizon consensus.** Replicas push unpushed locally originated (`node_id == local_node_id AND hlc_ts > authority_last_pushed_hlc`) **EventBlock**s via `prepare_push()` / `prepare_push_batch(...)` -> `POST /v1/authority/relay/blocks` (paired with `record_pushed_hlc`), pull filtered blocks via `POST /v1/authority/relay/pull` -> `apply_relay_blocks(&resp)`, and heartbeat via `prepare_ack()` -> `POST /v1/authority/consensus/ack` -> `apply_horizon(resp.horizon)`. `prepare_ack()` holds `pushed_hlc` at `horizon_hlc` while any unpushed local block exists. Advancing `horizon_hlc` projects `is_stable = 1`, retires superseded pre-horizon tips, and anchors `horizon_frontier`.
-5. **Blind compaction & optional checkpoints.** On Stage-2 commit, the **Authority** automatically compacts blind CRDT state while clients run local `compact_to_horizon()` (skipping `_mst_nodes` in `SyncMode::Partial`). Any synced client holding a slice's key may optionally fold fragmented pre-horizon chunks via `prepare_doc_checkpoint` -> `PUT /v1/authority/relay/checkpoints/{horizon_hlc}`.
-6. **Consensus KV delta sync.** Replicas poll `GET /v1/authority/consensus/kv?since_version=...` whenever `kv_revision` advances and commit records via `db.authority().apply_records(&records)` into `_loam_authority`.
-7. **Subscription changes & recovery.** Partial replicas call `expand_filter(added, delta_bootstrap_pages, existing_slice_pulls)` to overlay newly added slices and recover stripped multi-doc entries atomically while preserving unpushed local writes, `shrink_filter(removed)` to drop pushed slices offline without CRDT tombstones (blocked by `UnpushedLocalWrites` while unpushed local blocks touch removed slices), and `fast_forward_to_bootstrap` to recover from eviction or permanent push rejections (e.g., `scope_conflict`), archiving evicted blocks into `_loam_rejected_log`.
-8. **Leave.** `SyncMode::Full` replicas call `DELETE /v1/authority/consensus/nodes/{node_id}` followed by `db.authority().leave()`. `SyncMode::Partial` replicas must call `db.authority().leave_and_reset_to_full()`, clearing **Authority** metadata (including `partial_bootstrapped`) and resetting replicated tables while preserving local-only **Collection**s.
+2. **Initial bootstrap (`cold_start` / `cold_start_from_bootstrap`).** Clean **Full** or **Partial** replicas fetch paginated `POST /v1/authority/bootstrap` responses (including empty `cut_seq = 0`), decrypt and verify chunks, project live **Present Table** rows and dormant tombstones atomically, advance local `Hlc` to `max(local_hlc, cut_hlc, horizon_hlc)`, seed anchors, and set `partial_bootstrapped = true` in `SyncMode::Partial` (unlocking replicated writes; local-only `replicated = false` **Collection**s remain writable pre-bootstrap).
+3. **Discovery, pinning, and join.** A replica fetches `GET /v1/authority/status`, pins `authority_id` in `_loam_meta`, and joins via `db.authority().join()` (or `prepare_join()` -> `PUT /v1/authority/consensus/nodes/{node_id}` -> `apply_join(&resp)`).
+4. **Encrypted push/pull & two-stage horizon consensus.** Replicas push unpushed locally originated (`node_id == local_node_id AND hlc_ts > authority_last_pushed_hlc`) **EventBlock**s via `push()` (or `prepare_push()` / `prepare_push_batch(...)` -> `POST /v1/authority/relay/blocks` paired with `record_pushed_hlc`), pull filtered blocks via `pull()` (or `POST /v1/authority/relay/pull` -> `apply_relay_blocks(&resp)`), and heartbeat via `ack()` (or `prepare_ack()` -> `POST /v1/authority/consensus/ack` -> `apply_horizon(resp.horizon)`). `prepare_ack()` holds `pushed_hlc` at `horizon_hlc` while any unpushed local block exists. Advancing `horizon_hlc` projects `is_stable = 1`, retires superseded pre-horizon tips, and anchors `horizon_frontier`.
+5. **Blind compaction & optional checkpoints.** On Stage-2 commit, the **Authority** automatically compacts blind CRDT state while clients run local `compact_to_horizon()` (skipping `_mst_nodes` in `SyncMode::Partial`). Any synced client holding a slice's key may optionally fold fragmented pre-horizon chunks via `upload_doc_checkpoint(&id)` (or `prepare_doc_checkpoint` -> `PUT /v1/authority/relay/checkpoints/{horizon_hlc}`).
+6. **Consensus KV delta sync.** Replicas call `sync_kv()` (or poll `GET /v1/authority/consensus/kv?since_version=...` and commit via `db.authority().apply_records(&records)`) into `_loam_authority`. Bound `put_kv` / `delete_kv` apply contiguous versions locally without an extra round-trip and fall back to `sync_kv()` when another peer interleaved a revision.
+7. **Subscription changes & recovery.** Partial replicas call `expand_filter_from_authority(added)` (or `expand_filter(added, delta_bootstrap_pages, existing_slice_pulls)`) to overlay newly added slices and recover stripped multi-doc entries atomically while preserving unpushed local writes, `shrink_filter(removed)` to drop pushed slices offline without CRDT tombstones (blocked by `UnpushedLocalWrites` while unpushed local blocks touch removed slices), and `fast_forward()` (or `fast_forward_to_bootstrap`) to recover from eviction or permanent push rejections (e.g., `scope_conflict`), archiving evicted blocks into `_loam_rejected_log`.
+8. **Leave.** `SyncMode::Full` replicas call `leave_node()` (or `DELETE /v1/authority/consensus/nodes/{node_id}`) followed by `db.authority().leave()`. `SyncMode::Partial` replicas must call `db.authority().leave_and_reset_to_full()`, clearing **Authority** metadata (including `partial_bootstrapped`) and resetting replicated tables while preserving local-only **Collection**s.
 
 ## 6. Rust reference types
 
-| REST endpoint / payload | `loam-core` DTO / type | `loam-authority` reference method |
+| REST endpoint / payload | `loam-core` DTO / type | `loam-authority::Authority` method |
 | :--- | :--- | :--- |
-| `GET /v1/authority/status` (`200`) | `AuthorityStatusResponse` | `AuthorityService::status(&self)` |
-| `POST /v1/authority/relay/blocks` | `RelayPushRequest` / `RelayPushResponse` | `AuthorityService::push_blocks(&mut self, &RelayPushRequest)` |
-| `POST /v1/authority/relay/pull` | `RelayPullRequest` / `RelayPullResponse` | `AuthorityService::pull_blocks(&self, &RelayPullRequest)` |
-| `POST /v1/authority/bootstrap` | `BootstrapRequest` / `BootstrapResponse` | `AuthorityService::bootstrap(&mut self, &BootstrapRequest)` |
-| `PUT /v1/authority/relay/checkpoints/{horizon_hlc}` | `CompactedDocCheckpointRequest` | `AuthorityService::apply_checkpoint(&mut self, &CompactedDocCheckpointRequest)` |
-| Pre-horizon checkpoint CAS hash helper | — | `AuthorityService::doc_pre_horizon_chunk_set_hash(&self, col, doc_id, horizon_hlc)` |
-| `PUT /v1/authority/consensus/nodes/{node_id}` | `JoinNodeRequest` / `JoinNodeResponse` | `AuthorityService::join_node(&mut self, node_id, &JoinNodeRequest)` |
-| `DELETE /v1/authority/consensus/nodes/{node_id}` | `HorizonState` | `AuthorityService::remove_node(&mut self, node_id)` |
-| `POST /v1/authority/consensus/ack` | `ConsensusAckRequest` / `ConsensusAckResponse` | `AuthorityService::ack(&mut self, &ConsensusAckRequest)` |
-| `GET /v1/authority/consensus/kv` | `ConsensusKvListResponse` | `AuthorityService::list_kv(&self, prefix, since_version)` |
-| `GET /v1/authority/consensus/kv/{key}` | `AuthorityRecord` | `AuthorityService::get_kv(&self, key)` |
-| `PUT /v1/authority/consensus/kv/{key}` | `ConsensusKvPutRequest` / `AuthorityRecord` | `AuthorityService::put_kv(&mut self, key, &ConsensusKvPutRequest)` |
-| `DELETE /v1/authority/consensus/kv/{key}` | `AuthorityRecord` | `AuthorityService::delete_kv(&mut self, key, expected_version)` |
-| `4xx` / `5xx` error envelope | `AuthorityApiError` / `AuthorityErrorBody` | Returned by `AuthorityService` methods |
+| `GET /v1/authority/status` (`200`) | `AuthorityStatusResponse` | `Authority::status(&self)` |
+| `POST /v1/authority/relay/blocks` | `RelayPushRequest` / `RelayPushResponse` | `Authority::push_blocks(&self, &RelayPushRequest)` |
+| `POST /v1/authority/relay/pull` | `RelayPullRequest` / `RelayPullResponse` | `Authority::pull_blocks(&self, &RelayPullRequest)` |
+| `POST /v1/authority/bootstrap` | `BootstrapRequest` / `BootstrapResponse` | `Authority::bootstrap(&self, &BootstrapRequest)` |
+| `PUT /v1/authority/relay/checkpoints/{horizon_hlc}` | `CompactedDocCheckpointRequest` / `CompactedDocCheckpointResponse` | `Authority::apply_checkpoint(&self, &CompactedDocCheckpointRequest)` |
+| `GET /v1/authority/relay/checkpoints/{horizon_hlc}/hash` | `ChunkSetHashResponse` | `Authority::doc_pre_horizon_chunk_set_hash(&self, col, doc_id, horizon_hlc)` |
+| `PUT /v1/authority/consensus/nodes/{node_id}` | `JoinNodeRequest` / `JoinNodeResponse` | `Authority::join_node(&self, node_id, &JoinNodeRequest)` |
+| `DELETE /v1/authority/consensus/nodes/{node_id}` | `HorizonState` | `Authority::remove_node(&self, node_id)` |
+| `POST /v1/authority/consensus/ack` | `ConsensusAckRequest` / `ConsensusAckResponse` | `Authority::ack(&self, &ConsensusAckRequest)` |
+| `GET /v1/authority/consensus/kv` | `ConsensusKvListResponse` | `Authority::list_kv(&self, prefix, since_version)` |
+| `GET /v1/authority/consensus/kv/{key}` | `AuthorityRecord` | `Authority::get_kv(&self, key)` |
+| `PUT /v1/authority/consensus/kv/{key}` | `ConsensusKvPutRequest` / `AuthorityRecord` | `Authority::put_kv(&self, key, &ConsensusKvPutRequest)` |
+| `DELETE /v1/authority/consensus/kv/{key}` | `AuthorityRecord` | `Authority::delete_kv(&self, key, expected_version)` |
+| `4xx` / `5xx` error envelope | `AuthorityApiError` / `AuthorityErrorBody` | Returned by `Authority` methods |

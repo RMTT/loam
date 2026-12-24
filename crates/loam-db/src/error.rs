@@ -1,4 +1,4 @@
-use loam_core::{CoreError, NodeId};
+use loam_core::{AuthorityApiError, CoreError, NodeId};
 use thiserror::Error;
 
 /// Errors returned by `loam-db` operations.
@@ -57,6 +57,10 @@ pub enum LoamError {
     /// Authority configuration, identity pinning, or consensus state error.
     #[error("authority error: {0}")]
     Authority(String),
+
+    /// Structured protocol or transport error returned by a bound **Authority** implementation.
+    #[error("authority api error: {0}")]
+    AuthorityApi(#[from] AuthorityApiError),
 
     /// Internal synchronization primitive was poisoned or internal invariant failed.
     #[error("internal state error: {0}")]

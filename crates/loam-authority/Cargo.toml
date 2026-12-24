@@ -3,9 +3,39 @@ name = "loam-authority"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Optional transport-agnostic Authority blind relay and Stability Horizon consensus engine for Loam"
+description = "Client-to-Authority API trait contract, OpenAPI 3.1 spec, and optional Axum/in-memory reference server for Loam"
+
+[features]
+default = []
+memory = ["dep:serde_json", "dep:sha2"]
+server = [
+    "memory",
+    "dep:axum",
+    "dep:serde",
+    "dep:tokio",
+    "dep:utoipa",
+    "dep:utoipa-axum",
+]
+
+[[bin]]
+name = "loam-authority-server"
+path = "src/bin/loam-authority-server.rs"
+required-features = ["server"]
 
 [dependencies]
+axum = { workspace = true, optional = true }
 loam-core = { path = "../loam-core" }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+utoipa = { workspace = true, optional = true }
+utoipa-axum = { workspace = true, optional = true }
+
+[dev-dependencies]
+http-body-util.workspace = true
+loam-authority = { path = ".", features = ["server"] }
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
+tower.workspace = true
