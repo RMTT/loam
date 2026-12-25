@@ -1344,6 +1344,7 @@ pub(crate) fn load_history_blocks_since(
         let raw = item?;
         let cid = Cid::from_slice(&raw.cid_vec)?;
         if !known_ancestors.contains(&cid) {
+            // TODO: Do we really need decode here?
             let (block, _) = decode_history_row(raw)?;
             blocks.push(block);
         }
