@@ -1,6 +1,6 @@
 # Authority REST API v1
 
-Normative HTTP and JSON contract for an external **Authority** backend serving embedded `LoamDb` replicas. The machine-readable OpenAPI 3.1 (Swagger) schema lives in [crates/loam-authority/openapi.yaml](../crates/loam-authority/openapi.yaml) (also embedded as `loam_authority::OPENAPI_SPEC_YAML`).
+Normative HTTP and JSON contract for an external **Authority** backend serving embedded `LoamDb` replicas. The machine-readable OpenAPI 3.2 schema is authored in TypeSpec ([crates/loam-authority/typespec/](../crates/loam-authority/typespec/)) and compiled via `npm run build` to [crates/loam-authority/openapi.yaml](../crates/loam-authority/openapi.yaml) (embedded as `loam_authority::OPENAPI_SPEC_YAML`).
 
 ## 1. Overview
 
@@ -12,7 +12,7 @@ Loam runs as an embedded SQLite CRDT **Document** database inside client applica
 Document payload encryption is always mandatory on **Authority** transit via an application-supplied `PayloadCipher` trait seam. Loam crates embed no HTTP client/server runtime, no built-in encryption algorithm, and no key provider:
 
 - `loam-core` provides canonical binary wire codecs, key-independent `docs_merkle_root` `Cid` hashing, `canonical_doc_aad`, `PayloadCipher`, and `serde` JSON Data Transfer Objects (DTOs) matching [crates/loam-authority/openapi.yaml](../crates/loam-authority/openapi.yaml) (using internally-tagged `{ "type": "..." }` enums for `SyncFilter`, `SyncMode`, `DocOpKindMeta`, and `FieldOpMeta`, and `snake_case` `MapKeyOpKind`).
-- `loam-authority` defines only the client-to-**Authority** `Authority` trait covering all 13 endpoints and embeds `OPENAPI_SPEC_YAML` (re-exported by `loam`). The `loam` crate hosts the opt-in in-memory `MemoryAuthority` / `AuthorityService` example engine (`authority-memory`) and the Axum reference HTTP server (`authority-server`: `loam::server::router`, live `/v1/authority/openapi.{json,yaml}` endpoints, and the `loam-authority-server --print-openapi` generator that produces [crates/loam-authority/openapi.yaml](../crates/loam-authority/openapi.yaml)).
+- `loam-authority` defines only the client-to-**Authority** `Authority` trait covering all 13 endpoints and embeds `OPENAPI_SPEC_YAML` (re-exported by `loam`), compiled from TypeSpec in [crates/loam-authority/typespec/](../crates/loam-authority/typespec/). The `loam` crate hosts the opt-in in-memory `MemoryAuthority` / `AuthorityService` example engine (`authority-memory`) and the Axum reference HTTP server (`authority-server`: `loam::server::router`, live `/v1/authority/openapi.yaml` endpoint serving the TypeSpec-compiled spec, and the `loam-authority-server` binary).
 
 When no **Authority** is configured or reachable, `SyncMode::Full` replicas continue reading, writing, and synchronizing peer-to-peer over **MST** and `SyncSession` as **Tentative Event**s (`is_stable = 0`) without interruption and without requiring a `PayloadCipher`. Authority consensus state syncs exclusively through this REST API and is never relayed inside P2P `SyncSession` messages.
 

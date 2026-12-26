@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use loam::server::{DEFAULT_HTTP_BODY_LIMIT_BYTES, openapi_yaml, router};
+use loam::server::{DEFAULT_HTTP_BODY_LIMIT_BYTES, router};
 use loam::{Authority, MemoryAuthority, OPENAPI_SPEC_YAML};
 use loam_core::{
     AUTHORITY_PROTOCOL_VERSION, Cid, CompactedDocCheckpointRequest, ConsensusAckRequest,
@@ -139,11 +139,52 @@ fn make_encrypted_block(
 }
 
 #[tokio::test]
-async fn openapi_yaml_matches_generated_axum_spec_and_docs_endpoints_serve_it() {
-    let generated = openapi_yaml();
+async fn openapi_spec_is_valid_3_2_and_docs_endpoints_serve_it() {
+    assert!(OPENAPI_SPEC_YAML.starts_with("openapi: 3.2.0"));
+
+    let expected_paths = [
+        "/v1/authority/status",
+        "/v1/authority/relay/blocks",
+        "/v1/authority/relay/pull",
+        "/v1/authority/bootstrap",
+        "/v1/authority/relay/checkpoints/{horizon_hlc}",
+        "/v1/authority/relay/checkpoints/{horizon_hlc}/hash",
+        "/v1/authority/consensus/nodes/{node_id}",
+        "/v1/authority/consensus/ack",
+        "/v1/authority/consensus/kv",
+        "/v1/authority/consensus/kv/{key}",
+    ];
+    for path in expected_paths {
+        assert!(
+            OPENAPI_SPEC_YAML.contains(&format!("\n  {path}:\n")),
+            "missing OpenAPI path {path}"
+        );
+    }
+
+    let expected_ops = [
+        "getAuthorityStatus",
+        "pushRelayBlocks",
+        "pullRelayBlocks",
+        "fetchBootstrapPage",
+        "applyDocCheckpoint",
+        "getDocPreHorizonChunkSetHash",
+        "joinNode",
+        "removeNode",
+        "ackConsensus",
+        "listConsensusKv",
+        "getConsensusKv",
+        "putConsensusKv",
+        "deleteConsensusKv",
+    ];
+    for op in expected_ops {
+        assert!(
+            OPENAPI_SPEC_YAML.contains(&format!("operationId: {op}\n")),
+            "missing OpenAPI operationId {op}"
+        );
+    }
     assert_eq!(
-        generated, OPENAPI_SPEC_YAML,
-        "crates/loam-authority/openapi.yaml drifted from Axum utoipa spec; regenerate with `cargo run -p loam --features authority-server --bin loam-authority-server -- --print-openapi > crates/loam-authority/openapi.yaml`"
+        OPENAPI_SPEC_YAML.matches("      operationId: ").count(),
+        expected_ops.len()
     );
 
     let auth: Arc<dyn Authority> = Arc::new(MemoryAuthority::new(
@@ -153,16 +194,10 @@ async fn openapi_yaml_matches_generated_axum_spec_and_docs_endpoints_serve_it() 
     ));
     let app = router(auth);
 
-    let (json_status, json_doc) =
-        send_json(&app, Method::GET, "/v1/authority/openapi.json", None).await;
-    assert_eq!(json_status, StatusCode::OK);
-    assert_eq!(json_doc["openapi"], "3.1.0");
-    assert_eq!(json_doc["paths"].as_object().expect("paths").len(), 10);
-
     let (yaml_status, yaml_body) =
         send_raw(&app, Method::GET, "/v1/authority/openapi.yaml", "").await;
     assert_eq!(yaml_status, StatusCode::OK);
-    assert_eq!(yaml_body, generated);
+    assert_eq!(yaml_body, OPENAPI_SPEC_YAML);
 }
 
 #[tokio::test]

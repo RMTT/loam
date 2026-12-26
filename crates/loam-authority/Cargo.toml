@@ -3,7 +3,7 @@ name = "loam-authority"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Client-to-Authority API trait contract and OpenAPI 3.1 spec for Loam"
+description = "Client-to-Authority API trait contract and OpenAPI 3.2 spec for Loam"
 
 [dependencies]
 loam-core = { path = "../loam-core" }

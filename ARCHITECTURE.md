@@ -20,8 +20,9 @@ loam/
 │   ├── loam-db/             # Embedded SQLite runtime, C hooks, CRDT state, causal reactor, sync, and Authority client
 │   │   ├── src/             # Engine, transactions, WAL reader, hooks, CRDT state, causal reactor, MST store, sync, Authority/bootstrap/compaction client, and SQL guard
 │   │   └── tests/           # Module spec tests for authority, authority_partial, compaction, loam_map, mst, partial_reactor, partial_writes, query_sql, reactor, schema, storage, sync, and transactions
-│   └── loam-authority/      # Client-to-Authority trait contract + generated OpenAPI 3.1 spec
-│       ├── openapi.yaml     # OpenAPI 3.1 (Swagger) spec generated from Axum routes (`loam-authority-server --print-openapi`)
+│   └── loam-authority/      # Client-to-Authority trait contract + TypeSpec-compiled OpenAPI 3.2 spec
+│       ├── typespec/        # TypeSpec source (`main.tsp`, `models.tsp`, `tspconfig.yaml`) compiling OpenAPI 3.2
+│       ├── openapi.yaml     # OpenAPI 3.2 YAML spec compiled from TypeSpec (`npm run build` in `typespec/`)
 │       └── src/             # Authority trait & OPENAPI_SPEC_YAML
 ├── docs/
 │   ├── adr/                 # Architecture decision records 0001 through 0008
@@ -179,7 +180,7 @@ Its internal modules divide into eight areas:
 
 ### 3.5. Authority trait contract (`loam-authority`)
 
-The `loam-authority` crate provides only the pure client-to-Authority API trait (`Authority: Send + Sync`) and embedded OpenAPI 3.1 spec (`OPENAPI_SPEC_YAML`, from [crates/loam-authority/openapi.yaml](crates/loam-authority/openapi.yaml)) matching the 13 routes documented in [docs/authority-api.md](docs/authority-api.md), with zero optional features, so applications supply their own HTTP/RPC client and durable server backend. The example in-memory engine (`MemoryAuthority` wrapping `AuthorityService` in `crates/loam/src/example-implementation/memory.rs`, `CausalRouter` in `causal_router.rs`, and `BlindCrdtEngine` in `blind_crdt.rs`) lives in `loam` behind `authority-memory`. The Axum reference HTTP server (`server::router`, `server::openapi`, `server::openapi_yaml`, live `/v1/authority/openapi.{json,yaml}` endpoints in `crates/loam/src/example-implementation/server/`) and `loam-authority-server` binary (`--print-openapi` regenerates `openapi.yaml`) live in `loam` behind `authority-server`.
+The `loam-authority` crate provides only the pure client-to-Authority API trait (`Authority: Send + Sync`) and embedded OpenAPI 3.2 specification (`OPENAPI_SPEC_YAML`, compiled from TypeSpec in [crates/loam-authority/typespec/](crates/loam-authority/typespec/) into `openapi.yaml`) matching the 13 routes documented in [docs/authority-api.md](docs/authority-api.md), with zero optional features, so applications supply their own HTTP/RPC client and durable server backend. The example in-memory engine (`MemoryAuthority` wrapping `AuthorityService` in `crates/loam/src/example-implementation/memory.rs`, `CausalRouter` in `causal_router.rs`, and `BlindCrdtEngine` in `blind_crdt.rs`) lives in `loam` behind `authority-memory`. The Axum reference HTTP server (`server::router`, `server::openapi_yaml`, and live `/v1/authority/openapi.yaml` endpoint in `crates/loam/src/example-implementation/server/`) and `loam-authority-server` binary live in `loam` behind `authority-server`.
 
 ## 4. Data stores
 

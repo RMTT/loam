@@ -1,559 +1,576 @@
-openapi: 3.1.0
+openapi: 3.2.0
 info:
   title: Loam Authority REST API
-  description: Normative HTTP+JSON contract for an optional Loam Authority backend serving embedded LoamDb replicas (`protocol_version = 1`). Generated directly from the Axum reference server routes.
+  version: 1.0.0
   license:
     name: MIT
-    identifier: MIT
-  version: 1.0.0
+    url: https://opensource.org/licenses/MIT
+  description: Normative HTTP+JSON contract for an optional Loam Authority backend serving embedded LoamDb replicas (`protocol_version = 1`). Compiled from TypeSpec (`crates/loam-authority/typespec/`).
+tags:
+  - name: KV
+    description: Linearizable CAS consensus key-value store
+  - name: Consensus
+    description: Node membership and two-stage Stability Horizon barrier
+  - name: Checkpoints
+    description: Optional per-Document compacted checkpoints
+  - name: Bootstrap
+    description: On-demand paginated Causal-Cut Bootstrap
+  - name: Relay
+    description: Metadata-only causal DAG relay push/pull
+  - name: Discovery
+    description: Authority discovery and watermarks
 paths:
-  /v1/authority/status:
-    get:
-      tags:
-      - Discovery
-      summary: Fetch Authority discovery metadata and watermarks
-      operationId: getAuthorityStatus
-      responses:
-        '200':
-          description: Current Authority status
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityStatusResponse'
-  /v1/authority/relay/blocks:
-    post:
-      tags:
-      - Relay
-      summary: Push an atomic batch of encrypted unsliced EventBlocks
-      operationId: pushRelayBlocks
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RelayPushRequest'
-        required: true
-      responses:
-        '200':
-          description: Batch validated and accepted (or deduplicated / staged)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RelayPushResponse'
-        '400':
-          description: Bad request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-        '404':
-          description: Node not registered
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-        '409':
-          description: Conflict
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-        '413':
-          description: Payload too large
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-  /v1/authority/relay/pull:
-    post:
-      tags:
-      - Relay
-      summary: Pull filtered (full or sliced) encrypted EventBlocks after a causal cursor
-      operationId: pullRelayBlocks
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RelayPullRequest'
-        required: true
-      responses:
-        '200':
-          description: Matching EventBlocks ordered by causal_seq
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RelayPullResponse'
-        '400':
-          description: Bad request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
   /v1/authority/bootstrap:
     post:
-      tags:
-      - Bootstrap
-      summary: Stream one paginated Causal-Cut Bootstrap page anchored to cut_seq
       operationId: fetchBootstrapPage
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/BootstrapRequest'
-        required: true
+      summary: Stream one paginated Causal-Cut Bootstrap page anchored to cut_seq
+      parameters: []
       responses:
         '200':
-          description: Paginated bootstrap response
+          description: Paginated bootstrap response.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/BootstrapResponse'
         '400':
-          description: Bad request
+          description: The server could not understand the request due to invalid syntax.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
         '409':
-          description: Cut compacted away
+          description: The request conflicts with the current state of the server.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
-  /v1/authority/relay/checkpoints/{horizon_hlc}:
-    put:
       tags:
-      - Checkpoints
-      summary: Replace fragmented pre-horizon chunks for one Document via CAS
-      operationId: applyDocCheckpoint
-      parameters:
-      - name: horizon_hlc
-        in: path
-        description: 20-character lowercase hex HLC timestamp
-        required: true
-        schema:
-          $ref: '#/components/schemas/Hlc'
+        - Bootstrap
       requestBody:
+        required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CompactedDocCheckpointRequest'
-        required: true
-      responses:
-        '200':
-          description: Checkpoint applied
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CompactedDocCheckpointResponse'
-        '400':
-          description: Bad request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-        '409':
-          description: Conflict
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-  /v1/authority/relay/checkpoints/{horizon_hlc}/hash:
-    get:
-      tags:
-      - Checkpoints
-      summary: Fetch optimistic CAS expected_chunk_set_hash for a Document's pre-horizon chunks
-      operationId: getDocPreHorizonChunkSetHash
-      parameters:
-      - name: horizon_hlc
-        in: path
-        description: 20-character lowercase hex HLC timestamp
-        required: true
-        schema:
-          $ref: '#/components/schemas/Hlc'
-      - name: collection
-        in: query
-        description: Target Collection name
-        required: true
-        schema:
-          type: string
-      - name: doc_id
-        in: query
-        description: Target Document primary key (_id)
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Current pre-horizon chunk-set hash (omitted if none remain)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChunkSetHashResponse'
-        '400':
-          description: Bad request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-  /v1/authority/consensus/nodes/{node_id}:
-    put:
-      tags:
-      - Consensus
-      summary: Register or re-join an active replica after validating state readiness
-      operationId: joinNode
-      parameters:
-      - name: node_id
-        in: path
-        description: 64-character lowercase hex replica identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/NodeId'
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/JoinNodeRequest'
-        required: true
-      responses:
-        '200':
-          description: Replica registered in active consensus quorum
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/JoinNodeResponse'
-        '400':
-          description: Bad request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-        '409':
-          description: Join state mismatch
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-    delete:
-      tags:
-      - Consensus
-      summary: Remove or evict a replica and re-evaluate the two-stage horizon barrier
-      operationId: removeNode
-      parameters:
-      - name: node_id
-        in: path
-        description: 64-character lowercase hex replica identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/NodeId'
-      responses:
-        '200':
-          description: Replica removed; returns resulting HorizonState
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HorizonState'
-        '400':
-          description: Bad request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
-        '404':
-          description: Node not registered
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorityApiError'
+              $ref: '#/components/schemas/BootstrapRequest'
   /v1/authority/consensus/ack:
     post:
-      tags:
-      - Consensus
-      summary: Report replica watermarks to advance the two-stage Stability Horizon barrier
       operationId: ackConsensus
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ConsensusAckRequest'
-        required: true
+      summary: Report replica watermarks to advance the two-stage Stability Horizon barrier
+      parameters: []
       responses:
         '200':
-          description: Updated HorizonState and global kv_revision
+          description: Updated HorizonState and global kv_revision.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ConsensusAckResponse'
         '400':
-          description: Bad request
+          description: The server could not understand the request due to invalid syntax.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
         '404':
-          description: Node not registered
+          description: The server cannot find the requested resource.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
         '409':
-          description: Conflict
+          description: The request conflicts with the current state of the server.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
+      tags:
+        - Consensus
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConsensusAckRequest'
   /v1/authority/consensus/kv:
     get:
-      tags:
-      - KV
-      summary: List consensus KV records with optional prefix and delta cursor
       operationId: listConsensusKv
+      summary: List consensus KV records with optional prefix and delta cursor
       parameters:
-      - name: prefix
-        in: query
-        description: Optional key prefix filter
-        required: false
-        schema:
-          type: string
-      - name: since_version
-        in: query
-        description: Optional exclusive lower revision cursor
-        required: false
-        schema:
-          type: integer
-          format: int64
-          minimum: 0
+        - name: prefix
+          in: query
+          required: false
+          description: Optional key prefix filter
+          schema:
+            type: string
+          explode: false
+        - name: since_version
+          in: query
+          required: false
+          description: Optional exclusive lower revision cursor
+          schema:
+            type: integer
+            format: uint64
+          explode: false
       responses:
         '200':
-          description: Matching records (including tombstones on delta sync)
+          description: Matching records (including tombstones on delta sync).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ConsensusKvListResponse'
         '400':
-          description: Bad request
+          description: The server could not understand the request due to invalid syntax.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
+      tags:
+        - KV
   /v1/authority/consensus/kv/{key}:
     get:
-      tags:
-      - KV
-      summary: Fetch a single consensus KV record
       operationId: getConsensusKv
+      summary: Fetch a single consensus KV record
       parameters:
-      - name: key
-        in: path
-        description: Non-empty consensus KV key
-        required: true
-        schema:
-          type: string
+        - name: key
+          in: path
+          required: true
+          description: Non-empty consensus KV key
+          schema:
+            type: string
       responses:
         '200':
-          description: Consensus KV record
+          description: Consensus KV record.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityRecord'
         '400':
-          description: Bad request
+          description: The server could not understand the request due to invalid syntax.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
         '404':
-          description: KV key not found
+          description: The server cannot find the requested resource.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
-    put:
       tags:
-      - KV
-      summary: Perform a linearizable CAS write on an application KV key
+        - KV
+    put:
       operationId: putConsensusKv
+      summary: Perform a linearizable CAS write on an application KV key
       parameters:
-      - name: key
-        in: path
-        description: Non-empty application KV key (forbids `_loam/` prefix)
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ConsensusKvPutRequest'
-        required: true
+        - name: key
+          in: path
+          required: true
+          description: Non-empty application KV key (forbids `_loam/` prefix)
+          schema:
+            type: string
       responses:
         '200':
-          description: Written AuthorityRecord
+          description: Consensus KV record.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityRecord'
         '400':
-          description: Bad request
+          description: The server could not understand the request due to invalid syntax.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
         '409':
-          description: Version conflict
+          description: The request conflicts with the current state of the server.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
         '413':
-          description: Payload too large
+          description: Client error
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
-    delete:
       tags:
-      - KV
-      summary: Perform a linearizable CAS delete on an application KV key
+        - KV
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConsensusKvPutRequest'
+    delete:
       operationId: deleteConsensusKv
+      summary: Perform a linearizable CAS delete on an application KV key
       parameters:
-      - name: key
-        in: path
-        description: Non-empty application KV key (forbids `_loam/` prefix)
-        required: true
-        schema:
-          type: string
-      - name: expected_version
-        in: query
-        description: Expected current record version
-        required: true
-        schema:
-          type: integer
-          format: int64
-          minimum: 0
+        - name: key
+          in: path
+          required: true
+          description: Non-empty application KV key (forbids `_loam/` prefix)
+          schema:
+            type: string
+        - name: expected_version
+          in: query
+          required: true
+          description: Expected current record version
+          schema:
+            type: integer
+            format: uint64
+          explode: false
       responses:
         '200':
-          description: Versioned tombstone AuthorityRecord
+          description: Consensus KV record.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityRecord'
         '400':
-          description: Bad request
+          description: The server could not understand the request due to invalid syntax.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
         '404':
-          description: KV key not found
+          description: The server cannot find the requested resource.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
         '409':
-          description: Version conflict
+          description: The request conflicts with the current state of the server.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthorityApiError'
+      tags:
+        - KV
+  /v1/authority/consensus/nodes/{node_id}:
+    put:
+      operationId: joinNode
+      summary: Register or re-join an active replica after validating state readiness
+      parameters:
+        - name: node_id
+          in: path
+          required: true
+          description: 64-character lowercase hex replica identifier
+          schema:
+            $ref: '#/components/schemas/NodeId'
+      responses:
+        '200':
+          description: Replica registered in active consensus quorum.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JoinNodeResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+      tags:
+        - Consensus
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JoinNodeRequest'
+    delete:
+      operationId: removeNode
+      summary: Remove or evict a replica and re-evaluate the two-stage horizon barrier
+      parameters:
+        - name: node_id
+          in: path
+          required: true
+          description: 64-character lowercase hex replica identifier
+          schema:
+            $ref: '#/components/schemas/NodeId'
+      responses:
+        '200':
+          description: Replica removed; returns resulting HorizonState.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HorizonState'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+      tags:
+        - Consensus
+  /v1/authority/relay/blocks:
+    post:
+      operationId: pushRelayBlocks
+      summary: Push an atomic batch of encrypted unsliced EventBlocks
+      parameters: []
+      responses:
+        '200':
+          description: Batch validated and accepted (or deduplicated / staged).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RelayPushResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+        '413':
+          description: Client error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+      tags:
+        - Relay
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RelayPushRequest'
+  /v1/authority/relay/checkpoints/{horizon_hlc}:
+    put:
+      operationId: applyDocCheckpoint
+      summary: Replace fragmented pre-horizon chunks for one Document via CAS
+      parameters:
+        - name: horizon_hlc
+          in: path
+          required: true
+          description: 20-character lowercase hex HLC timestamp
+          schema:
+            $ref: '#/components/schemas/Hlc'
+      responses:
+        '200':
+          description: Checkpoint applied.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompactedDocCheckpointResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+      tags:
+        - Checkpoints
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompactedDocCheckpointRequest'
+  /v1/authority/relay/checkpoints/{horizon_hlc}/hash:
+    get:
+      operationId: getDocPreHorizonChunkSetHash
+      summary: Fetch optimistic CAS expected_chunk_set_hash for a Document's pre-horizon chunks
+      parameters:
+        - name: horizon_hlc
+          in: path
+          required: true
+          description: 20-character lowercase hex HLC timestamp
+          schema:
+            $ref: '#/components/schemas/Hlc'
+        - name: collection
+          in: query
+          required: true
+          description: Target Collection name
+          schema:
+            type: string
+          explode: false
+        - name: doc_id
+          in: query
+          required: true
+          description: Target Document primary key (_id)
+          schema:
+            type: string
+          explode: false
+      responses:
+        '200':
+          description: Current pre-horizon chunk-set hash (omitted if none remain).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChunkSetHashResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+      tags:
+        - Checkpoints
+  /v1/authority/relay/pull:
+    post:
+      operationId: pullRelayBlocks
+      summary: Pull filtered (full or sliced) encrypted EventBlocks after a causal cursor
+      parameters: []
+      responses:
+        '200':
+          description: Matching EventBlocks ordered by causal_seq.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RelayPullResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityApiError'
+      tags:
+        - Relay
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RelayPullRequest'
+  /v1/authority/status:
+    get:
+      operationId: getAuthorityStatus
+      summary: Fetch Authority discovery metadata and watermarks
+      parameters: []
+      responses:
+        '200':
+          description: Current Authority status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorityStatusResponse'
+      tags:
+        - Discovery
 components:
   schemas:
     AuthorityApiError:
       type: object
-      description: Normative JSON error envelope returned by Authority REST API v1 endpoints.
       required:
-      - error
+        - error
       properties:
         error:
           $ref: '#/components/schemas/AuthorityErrorBody'
+      description: Normative JSON error envelope returned by Authority REST API v1 endpoints.
     AuthorityErrorBody:
       type: object
-      description: Structured error body nested under `AuthorityApiError.error`.
       required:
-      - code
-      - message
+        - code
+        - message
       properties:
         code:
           type: string
         message:
           type: string
         horizon_hlc:
-          oneOf:
-          - $ref: '#/components/schemas/Hlc'
-          - type: 'null'
+          anyOf:
+            - $ref: '#/components/schemas/Hlc'
+            - type: 'null'
         stale_cids:
-          type:
-          - array
-          - 'null'
-          items:
-            $ref: '#/components/schemas/Cid'
+          anyOf:
+            - type: array
+              items:
+                $ref: '#/components/schemas/Cid'
+            - type: 'null'
         conflicting_cids:
-          type:
-          - array
-          - 'null'
-          items:
-            $ref: '#/components/schemas/Cid'
+          anyOf:
+            - type: array
+              items:
+                $ref: '#/components/schemas/Cid'
+            - type: 'null'
         current_version:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
+          anyOf:
+            - type: integer
+              format: uint64
+            - type: 'null'
         max_pruned_seq:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
+          anyOf:
+            - type: integer
+              format: uint64
+            - type: 'null'
         max_clock_skew_ms:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
+          anyOf:
+            - type: integer
+              format: uint64
+            - type: 'null'
         server_time_ms:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
+          anyOf:
+            - type: integer
+              format: uint64
+            - type: 'null'
+      description: Structured error body nested under `AuthorityApiError.error`.
     AuthorityRecord:
       type: object
-      description: Consensus record stored in `_loam_authority` (system records and CAS app KV).
       required:
-      - key
-      - version
-      - deleted
+        - key
+        - version
+        - deleted
+        - value
       properties:
         key:
           type: string
           minLength: 1
         version:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         deleted:
           type: boolean
         value:
-          type:
-          - string
-          - 'null'
+          anyOf:
+            - type: string
+            - type: 'null'
           description: Validated UTF-8 JSON document string when `deleted` is `false`; `null` when `deleted` is `true`.
+      description: Consensus record stored in `_loam_authority` (system records and CAS app KV).
     AuthorityStatusResponse:
       type: object
-      description: Response body for `GET /v1/authority/status`.
       required:
-      - protocol_version
-      - authority_id
-      - horizon
-      - latest_causal_seq
-      - max_pruned_seq
-      - kv_revision
+        - protocol_version
+        - authority_id
+        - horizon
+        - latest_causal_seq
+        - max_pruned_seq
+        - kv_revision
+        - max_clock_skew_ms
       properties:
         protocol_version:
           type: integer
-          format: int32
-          example: 1
-          minimum: 0
+          format: uint32
+          examples:
+            - 1
         authority_id:
           type: string
           minLength: 1
@@ -561,49 +578,45 @@ components:
           $ref: '#/components/schemas/HorizonState'
         latest_causal_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         max_pruned_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         kv_revision:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         max_clock_skew_ms:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
+          anyOf:
+            - type: integer
+              format: uint64
+            - type: 'null'
+      description: Response body for `GET /v1/authority/status`.
     Base64Bytes:
       type: string
-      format: byte
+      contentEncoding: base64
       description: Standard padded RFC 4648 base64 bytes.
     BootstrapCursor:
       type: object
-      description: Pagination cursor for Causal-Cut Bootstrap responses.
       required:
-      - after_collection
-      - after_doc_id
+        - after_collection
+        - after_doc_id
       properties:
         after_collection:
           type: string
         after_doc_id:
           type: string
+      description: Pagination cursor for Causal-Cut Bootstrap responses.
     BootstrapDocChunk:
       type: object
-      description: Live encrypted Document chunk streamed during Causal-Cut Bootstrap.
       required:
-      - cid
-      - hlc_ts
-      - node_id
-      - block_nonce
-      - doc_index
-      - domain_tag
-      - doc_meta
-      - ciphertext
+        - cid
+        - hlc_ts
+        - node_id
+        - block_nonce
+        - doc_index
+        - domain_tag
+        - doc_meta
+        - ciphertext
       properties:
         cid:
           $ref: '#/components/schemas/Cid'
@@ -615,23 +628,21 @@ components:
           $ref: '#/components/schemas/Hash16Hex'
         doc_index:
           type: integer
-          format: int32
-          minimum: 0
+          format: uint32
         domain_tag:
           type: integer
-          format: int32
+          format: uint32
           description: '`1` (`DOMAIN_TAG_DOC`) or `2` (`DOMAIN_TAG_CHECKPOINT`).'
-          minimum: 0
         doc_meta:
           $ref: '#/components/schemas/DocOpMeta'
         ciphertext:
           $ref: '#/components/schemas/Base64Bytes'
+      description: Live encrypted Document chunk streamed during Causal-Cut Bootstrap.
     BootstrapDocMeta:
       type: object
-      description: Surviving per-Document metadata watermark streamed during Causal-Cut Bootstrap.
       required:
-      - collection
-      - doc_id
+        - collection
+        - doc_id
       properties:
         collection:
           type: string
@@ -640,55 +651,53 @@ components:
           type: string
           minLength: 1
         scope:
-          type:
-          - string
-          - 'null'
+          anyOf:
+            - type: string
+            - type: 'null'
           minLength: 1
         tombstone:
-          oneOf:
-          - $ref: '#/components/schemas/LwwStamp'
-          - type: 'null'
+          anyOf:
+            - $ref: '#/components/schemas/LwwStamp'
+            - type: 'null'
+      description: Surviving per-Document metadata watermark streamed during Causal-Cut Bootstrap.
     BootstrapRequest:
       type: object
-      description: Request body for `POST /v1/authority/bootstrap`.
       required:
-      - filter
-      - limit
+        - filter
+        - limit
       properties:
         filter:
           $ref: '#/components/schemas/SyncFilter'
         cut_seq:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
+          anyOf:
+            - type: integer
+              format: uint64
+            - type: 'null'
         cursor:
-          oneOf:
-          - $ref: '#/components/schemas/BootstrapCursor'
-          - type: 'null'
+          anyOf:
+            - $ref: '#/components/schemas/BootstrapCursor'
+            - type: 'null'
         limit:
           type: integer
-          format: int32
-          maximum: 1024
+          format: uint32
           minimum: 1
+          maximum: 1024
+      description: Request body for `POST /v1/authority/bootstrap`.
     BootstrapResponse:
       type: object
-      description: Response body for `POST /v1/authority/bootstrap`.
       required:
-      - cut_seq
-      - cut_hlc
-      - horizon_hlc
-      - horizon_frontier
-      - frontier
-      - boundary_anchors
-      - chunks
-      - docs
+        - cut_seq
+        - cut_hlc
+        - horizon_hlc
+        - horizon_frontier
+        - frontier
+        - boundary_anchors
+        - chunks
+        - docs
       properties:
         cut_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         cut_hlc:
           $ref: '#/components/schemas/Hlc'
         horizon_hlc:
@@ -714,48 +723,48 @@ components:
           items:
             $ref: '#/components/schemas/BootstrapDocMeta'
         next_cursor:
-          oneOf:
-          - $ref: '#/components/schemas/BootstrapCursor'
-          - type: 'null'
+          anyOf:
+            - $ref: '#/components/schemas/BootstrapCursor'
+            - type: 'null'
+      description: Response body for `POST /v1/authority/bootstrap`.
     ChunkSetHashResponse:
       type: object
-      description: Response body for `GET /v1/authority/relay/checkpoints/{horizon_hlc}/hash`.
       properties:
         expected_chunk_set_hash:
-          oneOf:
-          - $ref: '#/components/schemas/Sha256Hex'
-          - type: 'null'
+          anyOf:
+            - $ref: '#/components/schemas/Sha256Hex'
+            - type: 'null'
+      description: Response body for `GET /v1/authority/relay/checkpoints/{horizon_hlc}/hash`.
     Cid:
       type: string
-      description: 32-byte SHA-256 EventBlock or checkpoint identifier in lowercase hex.
       pattern: ^[0-9a-f]{64}$
+      description: 32-byte SHA-256 EventBlock or checkpoint identifier in lowercase hex.
     CollectionFilter:
       type: object
-      description: Subscription rule targeting one replicated Collection and an optional set of immutable Scopes.
       required:
-      - collection
+        - collection
       properties:
         collection:
           type: string
           minLength: 1
         scopes:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
+          anyOf:
+            - type: array
+              items:
+                type: string
+            - type: 'null'
           description: '`null` or omitted subscribes to the whole Collection; an empty array matches zero Documents.'
+      description: Subscription rule targeting one replicated Collection and an optional set of immutable Scopes.
     CompactedDocCheckpointRequest:
       type: object
-      description: Request body for `PUT /v1/authority/relay/checkpoints/{horizon_hlc}`.
       required:
-      - checkpoint_cid
-      - horizon_hlc
-      - node_id
-      - expected_chunk_set_hash
-      - block_nonce
-      - doc_meta
-      - ciphertext
+        - checkpoint_cid
+        - horizon_hlc
+        - node_id
+        - expected_chunk_set_hash
+        - block_nonce
+        - doc_meta
+        - ciphertext
       properties:
         checkpoint_cid:
           $ref: '#/components/schemas/Cid'
@@ -771,23 +780,22 @@ components:
           $ref: '#/components/schemas/DocOpMeta'
         ciphertext:
           $ref: '#/components/schemas/Base64Bytes'
+      description: Request body for `PUT /v1/authority/relay/checkpoints/{horizon_hlc}`.
     CompactedDocCheckpointResponse:
       type: object
-      description: Response body for `PUT /v1/authority/relay/checkpoints/{horizon_hlc}`.
       required:
-      - replaced_chunks
+        - replaced_chunks
       properties:
         replaced_chunks:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
+      description: Response body for `PUT /v1/authority/relay/checkpoints/{horizon_hlc}`.
     ConsensusAckRequest:
       type: object
-      description: Request body for `POST /v1/authority/consensus/ack`.
       required:
-      - node_id
-      - pushed_hlc
-      - pulled_seq
+        - node_id
+        - pushed_hlc
+        - pulled_seq
       properties:
         node_id:
           $ref: '#/components/schemas/NodeId'
@@ -795,95 +803,107 @@ components:
           $ref: '#/components/schemas/Hlc'
         pulled_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
+      description: Request body for `POST /v1/authority/consensus/ack`.
     ConsensusAckResponse:
       type: object
-      description: Response body for `POST /v1/authority/consensus/ack`.
       required:
-      - horizon
-      - kv_revision
+        - horizon
+        - kv_revision
       properties:
         horizon:
           $ref: '#/components/schemas/HorizonState'
         kv_revision:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
+      description: Response body for `POST /v1/authority/consensus/ack`.
     ConsensusKvListResponse:
       type: object
-      description: Response body for `GET /v1/authority/consensus/kv`.
       required:
-      - kv_revision
-      - records
+        - kv_revision
+        - records
       properties:
         kv_revision:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         records:
           type: array
           items:
             $ref: '#/components/schemas/AuthorityRecord'
+      description: Response body for `GET /v1/authority/consensus/kv`.
     ConsensusKvPutRequest:
       type: object
-      description: Request body for `PUT /v1/authority/consensus/kv/{key}`.
       required:
-      - expected_version
-      - value
+        - expected_version
+        - value
       properties:
         expected_version:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         value:
           type: string
           description: Validated UTF-8 JSON document string.
+      description: Request body for `PUT /v1/authority/consensus/kv/{key}`.
     DocOpKindMeta:
+      type: object
       oneOf:
-      - type: object
-        required:
-        - type
-        properties:
-          type:
-            type: string
-            enum:
-            - delete_doc
-      - type: object
-        required:
-        - fields
-        - type
-        properties:
-          fields:
-            type: array
-            items:
-              $ref: '#/components/schemas/FieldOpMeta'
-          type:
-            type: string
-            enum:
-            - upsert
-      - type: object
-        required:
-        - fields
-        - type
-        properties:
-          fields:
-            type: array
-            items:
-              $ref: '#/components/schemas/FieldOpMeta'
-          type:
-            type: string
-            enum:
-            - patch
+        - $ref: '#/components/schemas/DocOpKindMetaDeleteDoc'
+        - $ref: '#/components/schemas/DocOpKindMetaUpsert'
+        - $ref: '#/components/schemas/DocOpKindMetaPatch'
+      discriminator:
+        propertyName: type
+        mapping:
+          delete_doc: '#/components/schemas/DocOpKindMetaDeleteDoc'
+          upsert: '#/components/schemas/DocOpKindMetaUpsert'
+          patch: '#/components/schemas/DocOpKindMetaPatch'
       description: Internally-tagged document operation summary carried inside `DocOpMeta`.
+    DocOpKindMetaDeleteDoc:
+      type: object
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum:
+            - delete_doc
+      description: Full Document deletion tombstone operation variant.
+    DocOpKindMetaPatch:
+      type: object
+      required:
+        - type
+        - fields
+      properties:
+        type:
+          type: string
+          enum:
+            - patch
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldOpMeta'
+      description: Field patch operation variant.
+    DocOpKindMetaUpsert:
+      type: object
+      required:
+        - type
+        - fields
+      properties:
+        type:
+          type: string
+          enum:
+            - upsert
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldOpMeta'
+      description: Field upsert operation variant.
     DocOpMeta:
       type: object
-      description: Plaintext per-Document metadata shared with the Authority and hashed into `docs_merkle_root`.
       required:
-      - collection
-      - doc_id
-      - op_kind
-      - payload_commitment
+        - collection
+        - doc_id
+        - op_kind
+        - payload_commitment
       properties:
         collection:
           type: string
@@ -892,38 +912,37 @@ components:
           type: string
           minLength: 1
         scope:
-          type:
-          - string
-          - 'null'
+          anyOf:
+            - type: string
+            - type: 'null'
           minLength: 1
         op_kind:
           $ref: '#/components/schemas/DocOpKindMeta'
         payload_commitment:
           $ref: '#/components/schemas/Sha256Hex'
+      description: Plaintext per-Document metadata shared with the Authority and hashed into `docs_merkle_root`.
     DocsMerkleProof:
       type: object
-      description: Compact `O(log m)` Merkle multiproof for sliced multi-document EventBlocks.
       required:
-      - leaf_indices
-      - sibling_hashes
+        - leaf_indices
+        - sibling_hashes
       properties:
         leaf_indices:
           type: array
           items:
             type: integer
-            format: int32
-            minimum: 0
+            format: uint32
         sibling_hashes:
           type: array
           items:
             $ref: '#/components/schemas/Sha256Hex'
+      description: Compact `O(log m)` Merkle multiproof for sliced multi-document EventBlocks.
     EncryptedRelayBlock:
       type: object
-      description: Encrypted unsliced EventBlock envelope pushed to `POST /v1/authority/relay/blocks`.
       required:
-      - meta
-      - block_nonce
-      - ciphertexts
+        - meta
+        - block_nonce
+        - ciphertexts
       properties:
         meta:
           $ref: '#/components/schemas/EventBlockMeta'
@@ -933,16 +952,16 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Base64Bytes'
+      description: Encrypted unsliced EventBlock envelope pushed to `POST /v1/authority/relay/blocks`.
     EventBlockMeta:
       type: object
-      description: Plaintext causal, routing, and per-Document metadata header of an EventBlock.
       required:
-      - cid
-      - hlc_ts
-      - node_id
-      - parents
-      - doc_count
-      - docs
+        - cid
+        - hlc_ts
+        - node_id
+        - parents
+        - doc_count
+        - docs
       properties:
         cid:
           $ref: '#/components/schemas/Cid'
@@ -956,75 +975,90 @@ components:
             $ref: '#/components/schemas/Cid'
         doc_count:
           type: integer
-          format: int32
-          minimum: 0
+          format: uint32
         docs:
           type: array
           items:
             $ref: '#/components/schemas/DocOpMeta'
+      description: Plaintext causal, routing, and per-Document metadata header of an EventBlock.
     FieldOpMeta:
+      type: object
       oneOf:
-      - type: object
-        required:
-        - name
+        - $ref: '#/components/schemas/FieldOpMetaScalar'
+        - $ref: '#/components/schemas/FieldOpMetaMapFull'
+        - $ref: '#/components/schemas/FieldOpMetaMapDelta'
+      discriminator:
+        propertyName: type
+        mapping:
+          scalar: '#/components/schemas/FieldOpMetaScalar'
+          map_full: '#/components/schemas/FieldOpMetaMapFull'
+          map_delta: '#/components/schemas/FieldOpMetaMapDelta'
+      description: Internally-tagged field-level metadata carried inside `DocOpMeta`.
+    FieldOpMetaMapDelta:
+      type: object
+      required:
         - type
-        properties:
-          name:
-            type: string
-            minLength: 1
-          type:
-            type: string
-            enum:
-            - scalar
-      - type: object
-        required:
-        - name
-        - type
-        properties:
-          name:
-            type: string
-            minLength: 1
-          type:
-            type: string
-            enum:
-            - map_full
-      - type: object
-        required:
         - name
         - ensure_map
         - ops
-        - type
-        properties:
-          name:
-            type: string
-            minLength: 1
-          ensure_map:
-            type: boolean
-          ops:
-            type: array
-            items:
-              $ref: '#/components/schemas/MapKeyOpMeta'
-          type:
-            type: string
-            enum:
+      properties:
+        type:
+          type: string
+          enum:
             - map_delta
-      description: Internally-tagged field-level metadata carried inside `DocOpMeta`.
+        name:
+          type: string
+          minLength: 1
+        ensure_map:
+          type: boolean
+        ops:
+          type: array
+          items:
+            $ref: '#/components/schemas/MapKeyOpMeta'
+      description: Incremental `LoamMap` delta metadata variant.
+    FieldOpMetaMapFull:
+      type: object
+      required:
+        - type
+        - name
+      properties:
+        type:
+          type: string
+          enum:
+            - map_full
+        name:
+          type: string
+          minLength: 1
+      description: Full `LoamMap` replacement metadata variant (zero per-key metadata exposed).
+    FieldOpMetaScalar:
+      type: object
+      required:
+        - type
+        - name
+      properties:
+        type:
+          type: string
+          enum:
+            - scalar
+        name:
+          type: string
+          minLength: 1
+      description: Scalar field metadata variant.
     Hash16Hex:
       type: string
-      description: 16-byte nonce or keyed map-path digest in lowercase hex.
       pattern: ^[0-9a-f]{32}$
+      description: 16-byte nonce or keyed map-path digest in lowercase hex.
     Hlc:
       type: string
-      description: 10-byte big-endian Hybrid Logical Clock (`u64 physical_ms || u16 counter`) in lowercase hex.
       pattern: ^[0-9a-f]{20}$
+      description: 10-byte big-endian Hybrid Logical Clock (`u64 physical_ms || u16 counter`) in lowercase hex.
     HorizonState:
       type: object
-      description: Two-stage Stability Horizon state agreed by Authority consensus (`_loam/horizon`).
       required:
-      - horizon_hlc
-      - sealed_hlc
-      - sealed_seq
-      - horizon_frontier
+        - horizon_hlc
+        - sealed_hlc
+        - sealed_seq
+        - horizon_frontier
       properties:
         horizon_hlc:
           $ref: '#/components/schemas/Hlc'
@@ -1032,44 +1066,42 @@ components:
           $ref: '#/components/schemas/Hlc'
         sealed_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         horizon_frontier:
           type: array
           items:
             $ref: '#/components/schemas/Cid'
+      description: Two-stage Stability Horizon state agreed by Authority consensus (`_loam/horizon`).
     JoinNodeRequest:
       type: object
-      description: Request body for `PUT /v1/authority/consensus/nodes/{node_id}`.
       required:
-      - protocol_version
-      - horizon_hlc
-      - pushed_hlc
-      - pulled_seq
+        - protocol_version
+        - horizon_hlc
+        - pushed_hlc
+        - pulled_seq
       properties:
         protocol_version:
           type: integer
-          format: int32
-          example: 1
-          minimum: 0
+          format: uint32
+          examples:
+            - 1
         horizon_hlc:
           $ref: '#/components/schemas/Hlc'
         pushed_hlc:
           $ref: '#/components/schemas/Hlc'
         pulled_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
+      description: Request body for `PUT /v1/authority/consensus/nodes/{node_id}`.
     JoinNodeResponse:
       type: object
-      description: Response body for `PUT /v1/authority/consensus/nodes/{node_id}`.
       required:
-      - authority_id
-      - node_id
-      - horizon
-      - kv_revision
-      - latest_causal_seq
-      - max_pruned_seq
+        - authority_id
+        - node_id
+        - horizon
+        - kv_revision
+        - latest_causal_seq
+        - max_pruned_seq
       properties:
         authority_id:
           type: string
@@ -1080,41 +1112,38 @@ components:
           $ref: '#/components/schemas/HorizonState'
         kv_revision:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         latest_causal_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         max_pruned_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
+      description: Response body for `PUT /v1/authority/consensus/nodes/{node_id}`.
     LwwStamp:
       type: object
-      description: Last-Write-Wins causal stamp `(hlc_ts, node_id)`.
       required:
-      - hlc_ts
-      - node_id
+        - hlc_ts
+        - node_id
       properties:
         hlc_ts:
           $ref: '#/components/schemas/Hlc'
         node_id:
           $ref: '#/components/schemas/NodeId'
+      description: Last-Write-Wins causal stamp `(hlc_ts, node_id)`.
     MapKeyOpKind:
       type: string
-      description: Mutation kind for an opaque 16-byte keyed `LoamMap` delta path digest.
       enum:
-      - set_scalar
-      - set_map
-      - remove
+        - set_scalar
+        - set_map
+        - remove
+      description: Mutation kind for an opaque 16-byte keyed `LoamMap` delta path digest.
     MapKeyOpMeta:
       type: object
-      description: Plaintext keyed-hash metadata for a single mutated key path inside a `LoamMap` delta.
       required:
-      - key_hash
-      - parent_hashes
-      - kind
+        - key_hash
+        - parent_hashes
+        - kind
       properties:
         key_hash:
           $ref: '#/components/schemas/Hash16Hex'
@@ -1124,38 +1153,37 @@ components:
             $ref: '#/components/schemas/Hash16Hex'
         kind:
           $ref: '#/components/schemas/MapKeyOpKind'
+      description: Plaintext keyed-hash metadata for a single mutated key path inside a `LoamMap` delta.
     NodeId:
       type: string
-      description: 32-byte replica identifier in lowercase hex.
       pattern: ^[0-9a-f]{64}$
+      description: 32-byte replica identifier in lowercase hex.
     RelayPullRequest:
       type: object
-      description: Request body for `POST /v1/authority/relay/pull`.
       required:
-      - after_seq
-      - limit
-      - filter
+        - after_seq
+        - limit
+        - filter
       properties:
         after_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         limit:
           type: integer
-          format: int32
-          maximum: 1024
+          format: uint32
           minimum: 1
+          maximum: 1024
         filter:
           $ref: '#/components/schemas/SyncFilter'
+      description: Request body for `POST /v1/authority/relay/pull`.
     RelayPullResponse:
       type: object
-      description: Response body for `POST /v1/authority/relay/pull`.
       required:
-      - blocks
-      - next_seq
-      - latest_causal_seq
-      - max_pruned_seq
-      - has_more
+        - blocks
+        - next_seq
+        - latest_causal_seq
+        - max_pruned_seq
+        - has_more
       properties:
         blocks:
           type: array
@@ -1163,24 +1191,21 @@ components:
             $ref: '#/components/schemas/SlicedRelayBlock'
         next_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         latest_causal_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         max_pruned_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         has_more:
           type: boolean
+      description: Response body for `POST /v1/authority/relay/pull`.
     RelayPushRequest:
       type: object
-      description: Request body for `POST /v1/authority/relay/blocks`.
       required:
-      - node_id
-      - blocks
+        - node_id
+        - blocks
       properties:
         node_id:
           $ref: '#/components/schemas/NodeId'
@@ -1189,52 +1214,48 @@ components:
           items:
             $ref: '#/components/schemas/EncryptedRelayBlock'
           minItems: 1
+      description: Request body for `POST /v1/authority/relay/blocks`.
     RelayPushResponse:
       type: object
-      description: Response body for `POST /v1/authority/relay/blocks`.
       required:
-      - accepted_count
-      - duplicate_count
-      - staged_count
-      - latest_causal_seq
-      - horizon_hlc
+        - accepted_count
+        - duplicate_count
+        - staged_count
+        - latest_causal_seq
+        - horizon_hlc
       properties:
         accepted_count:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         duplicate_count:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         staged_count:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         latest_causal_seq:
           type: integer
-          format: int64
-          minimum: 0
+          format: uint64
         horizon_hlc:
           $ref: '#/components/schemas/Hlc'
+      description: Response body for `POST /v1/authority/relay/blocks`.
     Sha256Hex:
       type: string
-      description: 32-byte SHA-256 digest in lowercase hex.
       pattern: ^[0-9a-f]{64}$
+      description: 32-byte SHA-256 digest in lowercase hex.
     SlicedRelayBlock:
       type: object
-      description: Filtered, optionally sliced EventBlock returned by `POST /v1/authority/relay/pull`.
       required:
-      - causal_seq
-      - meta
-      - block_nonce
-      - ciphertexts
-      - projected_parents
-      - compacted_anchors
+        - causal_seq
+        - meta
+        - block_nonce
+        - ciphertexts
+        - projected_parents
+        - compacted_anchors
       properties:
         causal_seq:
           type: integer
-          format: int64
+          format: uint64
           minimum: 1
         meta:
           $ref: '#/components/schemas/EventBlockMeta'
@@ -1245,9 +1266,9 @@ components:
           items:
             $ref: '#/components/schemas/Base64Bytes'
         merkle_proof:
-          oneOf:
-          - $ref: '#/components/schemas/DocsMerkleProof'
-          - type: 'null'
+          anyOf:
+            - $ref: '#/components/schemas/DocsMerkleProof'
+            - type: 'null'
         projected_parents:
           type: array
           items:
@@ -1256,40 +1277,40 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Cid'
+      description: Filtered, optionally sliced EventBlock returned by `POST /v1/authority/relay/pull`.
     SyncFilter:
+      type: object
       oneOf:
-      - type: object
-        required:
-        - type
-        properties:
-          type:
-            type: string
-            enum:
-            - full
-      - type: object
-        required:
-        - collections
-        - type
-        properties:
-          collections:
-            type: array
-            items:
-              $ref: '#/components/schemas/CollectionFilter'
-          type:
-            type: string
-            enum:
-            - partial
+        - $ref: '#/components/schemas/SyncFilterFull'
+        - $ref: '#/components/schemas/SyncFilterPartial'
+      discriminator:
+        propertyName: type
+        mapping:
+          full: '#/components/schemas/SyncFilterFull'
+          partial: '#/components/schemas/SyncFilterPartial'
       description: Internally-tagged subscription filter selecting Full or Partial replication.
-tags:
-- name: Discovery
-  description: Authority discovery and watermarks
-- name: Relay
-  description: Metadata-only causal DAG relay push/pull
-- name: Bootstrap
-  description: On-demand paginated Causal-Cut Bootstrap
-- name: Checkpoints
-  description: Optional per-Document compacted checkpoints
-- name: Consensus
-  description: Node membership and two-stage Stability Horizon barrier
-- name: KV
-  description: Linearizable CAS consensus key-value store
+    SyncFilterFull:
+      type: object
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum:
+            - full
+      description: Full replication subscription filter variant.
+    SyncFilterPartial:
+      type: object
+      required:
+        - type
+        - collections
+      properties:
+        type:
+          type: string
+          enum:
+            - partial
+        collections:
+          type: array
+          items:
+            $ref: '#/components/schemas/CollectionFilter'
+      description: Partial replication subscription filter variant.

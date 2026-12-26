@@ -13,8 +13,6 @@ authority-server = [
     "dep:axum",
     "dep:serde",
     "dep:tokio",
-    "dep:utoipa",
-    "dep:utoipa-axum",
 ]
 
 [[bin]]
@@ -33,8 +31,6 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-utoipa = { workspace = true, optional = true }
-utoipa-axum = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true

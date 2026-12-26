@@ -1,4 +1,4 @@
-//! Standalone in-memory Axum reference **Authority** server and OpenAPI generator CLI.
+//! Standalone in-memory Axum reference **Authority** server.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -7,14 +7,12 @@ use loam::{MemoryAuthority, SystemClock, server};
 
 #[derive(Debug)]
 struct CliArgs {
-    print_openapi: bool,
     bind: SocketAddr,
     authority_id: String,
     max_clock_skew_ms: Option<u64>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut print_openapi = false;
     let mut bind: SocketAddr = "127.0.0.1:8080"
         .parse()
         .expect("default bind address is valid");
@@ -24,7 +22,6 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--print-openapi" => print_openapi = true,
             "--bind" => {
                 let raw = args
                     .next()
@@ -53,7 +50,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: loam-authority-server [--print-openapi] [--bind ADDR] [--authority-id ID] [--max-clock-skew-ms MS]"
+                    "Usage: loam-authority-server [--bind ADDR] [--authority-id ID] [--max-clock-skew-ms MS]"
                 );
                 std::process::exit(0);
             }
@@ -62,7 +59,6 @@ fn parse_args() -> Result<CliArgs, String> {
     }
 
     Ok(CliArgs {
-        print_openapi,
         bind,
         authority_id,
         max_clock_skew_ms,
@@ -75,11 +71,6 @@ async fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
-
-    if args.print_openapi {
-        print!("{}", server::openapi_yaml());
-        return;
-    }
 
     let authority = Arc::new(MemoryAuthority::new(
         args.authority_id.clone(),

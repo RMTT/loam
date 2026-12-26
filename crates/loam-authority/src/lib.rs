@@ -1,15 +1,15 @@
 //! Client-to-**Authority** API trait contract matching **Authority REST API v1**
-//! (`crates/loam-authority/openapi.yaml`).
+//! (`crates/loam-authority/typespec/`, compiled to `openapi.yaml`).
 
-/// Embedded OpenAPI 3.1 (Swagger) specification for **Authority REST API v1**
-/// (`crates/loam-authority/openapi.yaml`).
+/// Embedded OpenAPI 3.2 YAML specification for **Authority REST API v1**, compiled from TypeSpec
+/// (`crates/loam-authority/typespec/`).
 ///
 /// # Examples
 ///
 /// ```
 /// use loam_authority::OPENAPI_SPEC_YAML;
 ///
-/// assert!(OPENAPI_SPEC_YAML.starts_with("openapi: 3.1.0"));
+/// assert!(OPENAPI_SPEC_YAML.starts_with("openapi: 3.2.0"));
 /// ```
 pub const OPENAPI_SPEC_YAML: &str = include_str!("../openapi.yaml");
 

@@ -22,6 +22,7 @@
             sqlite
             pkg-config
             libiconv
+            nodejs
           ];
         };
       }

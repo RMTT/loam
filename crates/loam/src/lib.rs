@@ -55,7 +55,7 @@ pub mod causal_router;
 #[path = "example-implementation/memory.rs"]
 mod memory;
 #[cfg(feature = "authority-server")]
-/// Optional Axum HTTP reference server and `utoipa`-generated OpenAPI 3.1 specification.
+/// Optional Axum HTTP reference server serving the TypeSpec-compiled OpenAPI 3.2 specification.
 #[path = "example-implementation/server/mod.rs"]
 pub mod server;
 
