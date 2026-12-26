@@ -61,7 +61,7 @@ struct ActiveNodeState {
 ///
 /// ```
 /// use std::sync::Arc;
-/// use loam_authority::AuthorityService;
+/// use loam::AuthorityService;
 /// use loam_core::{Hlc, JoinNodeRequest, ManualClock, NodeId, AUTHORITY_PROTOCOL_VERSION};
 ///
 /// let clock = Arc::new(ManualClock::new(1_000));
@@ -712,7 +712,7 @@ fn validate_app_kv_key(key: &str) -> Result<(), AuthorityApiError> {
 ///
 /// ```
 /// use std::sync::Arc;
-/// use loam_authority::{Authority, MemoryAuthority};
+/// use loam::{Authority, MemoryAuthority};
 /// use loam_core::ManualClock;
 ///
 /// let auth = MemoryAuthority::new("auth-1", Some(30_000), Arc::new(ManualClock::new(1_000)));

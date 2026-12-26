@@ -36,7 +36,7 @@ pub struct ChunkId {
 /// # Examples
 ///
 /// ```
-/// use loam_authority::{ChunkId, compute_chunk_set_hash};
+/// use loam::{ChunkId, compute_chunk_set_hash};
 /// use loam_core::Cid;
 ///
 /// let a = ChunkId { cid: Cid([1u8; 32]), doc_index: 0 };
@@ -748,7 +748,7 @@ fn merge_cut_boundary_anchors(
 ///
 /// ```
 /// use std::sync::Arc;
-/// use loam_authority::BlindCrdtEngine;
+/// use loam::BlindCrdtEngine;
 /// use loam_core::{BootstrapRequest, ManualClock, SyncFilter};
 ///
 /// let mut engine = BlindCrdtEngine::new(Some(30_000), Arc::new(ManualClock::new(1_000)));

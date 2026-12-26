@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use loam_authority::AuthorityService;
+use loam::AuthorityService;
 use loam_core::{
     AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, Cid, ConsensusAckRequest,
     ConsensusKvPutRequest, CoreError, DocOp, EncryptedRelayBlock, EncryptionContext, EventBlock,

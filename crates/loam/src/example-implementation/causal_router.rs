@@ -95,7 +95,7 @@ pub struct HorizonPruneSummary {
 ///
 /// ```
 /// use std::sync::Arc;
-/// use loam_authority::CausalRouter;
+/// use loam::CausalRouter;
 /// use loam_core::{ManualClock, RelayPullRequest, SyncFilter};
 ///
 /// let router = CausalRouter::new(Some(30_000), Arc::new(ManualClock::new(1_000)));

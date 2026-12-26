@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use loam_authority::CausalRouter;
+use loam::CausalRouter;
 use loam_core::{
     Cid, CollectionFilter, CoreError, DocOp, EncryptedRelayBlock, EncryptionContext, EventBlock,
     Hlc, Id, ManualClock, MapKey, NodeId, PayloadCipher, RelayPullRequest, RelayPushRequest,

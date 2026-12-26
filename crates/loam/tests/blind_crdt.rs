@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use loam_authority::{BlindCrdtEngine, ChunkId, compute_chunk_set_hash};
+use loam::{BlindCrdtEngine, ChunkId, compute_chunk_set_hash};
 use loam_core::{
     BootstrapRequest, Cid, CollectionFilter, CompactedDocCheckpointRequest, CoreError,
     DOMAIN_TAG_CHECKPOINT, DocOp, DocOpMeta, EncryptedRelayBlock, EncryptionContext, EventBlock,

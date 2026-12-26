@@ -19,7 +19,7 @@ Leave normal module behavior and happy paths to module spec tests.
 Place module spec tests in each implementation crate's own `tests/` directory:
 
 - `crates/loam-core/tests/` tests pure CRDT types, clocks, `EventBlock`, `LoamMap`, binary codecs, `PayloadCipher`/Merkle multiproofs, Authority v1 DTOs, and the MST.
-- `crates/loam-authority/tests/` tests `AuthorityService` causal router endpoints, blind CRDT compaction/bootstrap, two-stage consensus barrier, and consensus KV CAS.
+- `crates/loam/tests/` also tests the example `AuthorityService` causal router endpoints, blind CRDT compaction/bootstrap, two-stage consensus barrier, consensus KV CAS, and Axum HTTP/OpenAPI server drift alongside the end-to-end integration tests.
 - `crates/loam-db/tests/` tests transactions, schema evolution, queries and SQL guards, MST persistence, compact storage and WAL, `LoamMap` state, causal reactor, partial writes/reactor, compaction, and the Authority client (including bootstrap and filter lifecycle).
 
 Write several focused tests per module to cover the main contract and primary error paths. Avoid duplicating cases across files or testing redundant micro-variants.

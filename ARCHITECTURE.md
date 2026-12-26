@@ -9,9 +9,9 @@ Loam is a local-first CRDT Document database and relational projection engine bu
 ```text
 loam/
 ├── crates/
-│   ├── loam/                # Public facade crate for all public APIs and rusqlite
-│   │   ├── src/             # Public crate exports
-│   │   └── tests/           # Global integration tests via the public loam API
+│   ├── loam/                # Public facade crate for all public APIs, rusqlite, and example Authority server
+│   │   ├── src/             # Public crate exports, example in-memory Authority (`authority-memory`), and server bin (`authority-server`)
+│   │   └── tests/           # Global integration tests and example Authority/server spec tests
 │   ├── loam-macros/         # Procedural macro crate for #[collection(...)]
 │   │   └── src/             # Document code generation and compile-time schema validation
 │   ├── loam-core/           # Pure CRDT, causal, MST, cipher/merkle, and Authority DTO types (no SQLite)
@@ -20,10 +20,9 @@ loam/
 │   ├── loam-db/             # Embedded SQLite runtime, C hooks, CRDT state, causal reactor, sync, and Authority client
 │   │   ├── src/             # Engine, transactions, WAL reader, hooks, CRDT state, causal reactor, MST store, sync, Authority/bootstrap/compaction client, and SQL guard
 │   │   └── tests/           # Module spec tests for authority, authority_partial, compaction, loam_map, mst, partial_reactor, partial_writes, query_sql, reactor, schema, storage, sync, and transactions
-│   └── loam-authority/      # Client-to-Authority trait contract + generated OpenAPI 3.1 spec + optional `memory`/`server` features
+│   └── loam-authority/      # Client-to-Authority trait contract + generated OpenAPI 3.1 spec
 │       ├── openapi.yaml     # OpenAPI 3.1 (Swagger) spec generated from Axum routes (`loam-authority-server --print-openapi`)
-│       ├── src/             # Authority trait & OPENAPI_SPEC_YAML (default); MemoryAuthority/AuthorityService/BlindCrdtEngine/CausalRouter (`memory`); Axum server & bin (`server`)
-│       └── tests/           # Module spec tests for authority consensus/relay, blind CRDT compaction/bootstrap, causal routing, and Axum HTTP/OpenAPI drift
+│       └── src/             # Authority trait & OPENAPI_SPEC_YAML
 ├── docs/
 │   ├── adr/                 # Architecture decision records 0001 through 0008
 │   ├── authority-api.md     # Authority REST API v1 semantics and cryptographic formats
@@ -130,7 +129,7 @@ db.tx(|tx| ...)
 
 ### 3.1. Public facade (`loam`)
 
-The `loam` crate is the single entry point for applications. It re-exports core CRDT, sync, `PayloadCipher`, Merkle multiproof, `SyncFilter`/`SyncMode`, and Authority v1 DTO types from `loam-core`, SQLite engine types from `loam-db`, the client-to-Authority `Authority` trait from `loam-authority` (with the in-memory `MemoryAuthority` / `AuthorityService` / `BlindCrdtEngine` / `CausalRouter` test engine gated behind the opt-in `authority-memory` feature), the `#[collection]` macro from `loam-macros`, and the `rusqlite` parameter macros `params!` and `named_params!`. The crate uses Rust Edition 2024 and holds only re-exports and global integration tests.
+The `loam` crate is the single entry point for applications. It re-exports core CRDT, sync, `PayloadCipher`, Merkle multiproof, `SyncFilter`/`SyncMode`, and Authority v1 DTO types from `loam-core`, SQLite engine types from `loam-db`, the client-to-Authority `Authority` trait and `OPENAPI_SPEC_YAML` from `loam-authority`, the `#[collection]` macro from `loam-macros`, and the `rusqlite` parameter macros `params!` and `named_params!`. Behind opt-in features, `authority-memory` exposes the example in-memory `MemoryAuthority` / `AuthorityService` / `BlindCrdtEngine` / `CausalRouter` engine (`crates/loam/src/example-implementation/`), and `authority-server` exposes the Axum reference server (`crates/loam/src/example-implementation/server/`) and enables the `loam-authority-server` binary. The crate uses Rust Edition 2024 and holds re-exports, the example Authority implementation, and global integration tests.
 
 ### 3.2. Schema macro (`loam-macros`)
 
@@ -180,7 +179,7 @@ Its internal modules divide into eight areas:
 
 ### 3.5. Authority trait contract (`loam-authority`)
 
-The `loam-authority` crate defaults to a pure client-to-Authority API trait (`Authority: Send + Sync`) and embedded OpenAPI 3.1 spec (`OPENAPI_SPEC_YAML`, from [crates/loam-authority/openapi.yaml](crates/loam-authority/openapi.yaml)) matching the 13 routes documented in [docs/authority-api.md](docs/authority-api.md), so applications supply their own HTTP/RPC client and durable server backend. Behind the opt-in `memory` feature (`serde_json` and `sha2`), it provides `MemoryAuthority` wrapping the in-memory `AuthorityService` reference engine (`CausalRouter` in `causal_router.rs` and `BlindCrdtEngine` in `blind_crdt.rs`). Behind `server` (`axum`, `tokio`, `utoipa`, `utoipa-axum`), it exposes `server::router`, `server::openapi`, `server::openapi_yaml`, live `/v1/authority/openapi.{json,yaml}` endpoints, and the `loam-authority-server` binary (`--print-openapi` regenerates `openapi.yaml`).
+The `loam-authority` crate provides only the pure client-to-Authority API trait (`Authority: Send + Sync`) and embedded OpenAPI 3.1 spec (`OPENAPI_SPEC_YAML`, from [crates/loam-authority/openapi.yaml](crates/loam-authority/openapi.yaml)) matching the 13 routes documented in [docs/authority-api.md](docs/authority-api.md), with zero optional features, so applications supply their own HTTP/RPC client and durable server backend. The example in-memory engine (`MemoryAuthority` wrapping `AuthorityService` in `crates/loam/src/example-implementation/memory.rs`, `CausalRouter` in `causal_router.rs`, and `BlindCrdtEngine` in `blind_crdt.rs`) lives in `loam` behind `authority-memory`. The Axum reference HTTP server (`server::router`, `server::openapi`, `server::openapi_yaml`, live `/v1/authority/openapi.{json,yaml}` endpoints in `crates/loam/src/example-implementation/server/`) and `loam-authority-server` binary (`--print-openapi` regenerates `openapi.yaml`) live in `loam` behind `authority-server`.
 
 ## 4. Data stores
 

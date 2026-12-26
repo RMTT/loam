@@ -43,12 +43,27 @@
 //! assert_eq!(db.sync().export_since(&[]).unwrap().len(), 2, "local-only collection emits no EventBlock");
 //! ```
 
-pub use loam_authority::{Authority, OPENAPI_SPEC_YAML};
 #[cfg(feature = "authority-memory")]
-pub use loam_authority::{
-    AuthorityService, BlindCrdtEngine, CausalRouter, ChunkId, CompactionSummary,
-    HorizonPruneSummary, MemoryAuthority, compute_chunk_set_hash,
-};
+/// Value-free Blind CRDT Metadata Engine, horizon GC, checkpoints, and Causal-Cut Bootstrap.
+#[path = "example-implementation/blind_crdt.rs"]
+pub mod blind_crdt;
+#[cfg(feature = "authority-memory")]
+/// Metadata-only causal DAG router, slice indexes, and memoized `projected_parents` engine.
+#[path = "example-implementation/causal_router.rs"]
+pub mod causal_router;
+#[cfg(feature = "authority-memory")]
+#[path = "example-implementation/memory.rs"]
+mod memory;
+#[cfg(feature = "authority-server")]
+/// Optional Axum HTTP reference server and `utoipa`-generated OpenAPI 3.1 specification.
+#[path = "example-implementation/server/mod.rs"]
+pub mod server;
+
+#[cfg(feature = "authority-memory")]
+pub use blind_crdt::{BlindCrdtEngine, ChunkId, CompactionSummary, compute_chunk_set_hash};
+#[cfg(feature = "authority-memory")]
+pub use causal_router::{CausalRouter, HorizonPruneSummary};
+pub use loam_authority::{Authority, OPENAPI_SPEC_YAML};
 pub use loam_core::{
     AUTHORITY_HORIZON_KEY, AUTHORITY_PROTOCOL_VERSION, AUTHORITY_SYSTEM_PREFIX, AuthorityApiError,
     AuthorityErrorBody, AuthorityRecord, AuthorityStatusResponse, BootstrapCursor,
@@ -79,4 +94,10 @@ pub use loam_db::{
     WalSynchronous, Writer, generate_uuid_v7,
 };
 pub use loam_macros::collection;
+#[cfg(feature = "authority-memory")]
+pub use memory::{
+    AuthorityService, DEFAULT_MAX_KV_KEY_BYTES, DEFAULT_MAX_KV_VALUE_BYTES,
+    DEFAULT_MAX_RELAY_BATCH_BLOCKS, DEFAULT_MAX_RELAY_BATCH_BYTES, DEFAULT_MAX_RELAY_TOTAL_BYTES,
+    DEFAULT_PULL_LIMIT, MAX_PULL_LIMIT, MemoryAuthority,
+};
 pub use rusqlite::{self, named_params, params};

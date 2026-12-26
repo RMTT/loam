@@ -4,8 +4,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use loam_authority::server::{DEFAULT_HTTP_BODY_LIMIT_BYTES, openapi_yaml, router};
-use loam_authority::{Authority, MemoryAuthority, OPENAPI_SPEC_YAML};
+use loam::server::{DEFAULT_HTTP_BODY_LIMIT_BYTES, openapi_yaml, router};
+use loam::{Authority, MemoryAuthority, OPENAPI_SPEC_YAML};
 use loam_core::{
     AUTHORITY_PROTOCOL_VERSION, Cid, CompactedDocCheckpointRequest, ConsensusAckRequest,
     ConsensusKvPutRequest, CoreError, DocOp, DocOpMeta, EncryptedRelayBlock, EncryptionContext,
@@ -143,7 +143,7 @@ async fn openapi_yaml_matches_generated_axum_spec_and_docs_endpoints_serve_it() 
     let generated = openapi_yaml();
     assert_eq!(
         generated, OPENAPI_SPEC_YAML,
-        "crates/loam-authority/openapi.yaml drifted from Axum utoipa spec; regenerate with `cargo run -p loam-authority --features server --bin loam-authority-server -- --print-openapi > crates/loam-authority/openapi.yaml`"
+        "crates/loam-authority/openapi.yaml drifted from Axum utoipa spec; regenerate with `cargo run -p loam --features authority-server --bin loam-authority-server -- --print-openapi > crates/loam-authority/openapi.yaml`"
     );
 
     let auth: Arc<dyn Authority> = Arc::new(MemoryAuthority::new(

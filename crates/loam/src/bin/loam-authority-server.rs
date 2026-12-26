@@ -3,8 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use loam_authority::{MemoryAuthority, server};
-use loam_core::SystemClock;
+use loam::{MemoryAuthority, SystemClock, server};
 
 #[derive(Debug)]
 struct CliArgs {

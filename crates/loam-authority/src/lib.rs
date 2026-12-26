@@ -1,6 +1,5 @@
 //! Client-to-**Authority** API trait contract matching **Authority REST API v1**
-//! (`crates/loam-authority/openapi.yaml`), plus an optional feature-gated in-memory reference engine
-//! (`feature = "memory"`).
+//! (`crates/loam-authority/openapi.yaml`).
 
 /// Embedded OpenAPI 3.1 (Swagger) specification for **Authority REST API v1**
 /// (`crates/loam-authority/openapi.yaml`).
@@ -23,29 +22,6 @@ use loam_core::{
     ConsensusKvListResponse, ConsensusKvPutRequest, Hlc, HorizonState, JoinNodeRequest,
     JoinNodeResponse, NodeId, RelayPullRequest, RelayPullResponse, RelayPushRequest,
     RelayPushResponse,
-};
-
-#[cfg(feature = "memory")]
-/// Value-free Blind CRDT Metadata Engine, horizon GC, checkpoints, and Causal-Cut Bootstrap.
-pub mod blind_crdt;
-#[cfg(feature = "memory")]
-/// Metadata-only causal DAG router, slice indexes, and memoized `projected_parents` engine.
-pub mod causal_router;
-#[cfg(feature = "memory")]
-mod memory;
-#[cfg(feature = "server")]
-/// Optional Axum HTTP reference server and `utoipa`-generated OpenAPI 3.1 specification.
-pub mod server;
-
-#[cfg(feature = "memory")]
-pub use blind_crdt::{BlindCrdtEngine, ChunkId, CompactionSummary, compute_chunk_set_hash};
-#[cfg(feature = "memory")]
-pub use causal_router::{CausalRouter, HorizonPruneSummary};
-#[cfg(feature = "memory")]
-pub use memory::{
-    AuthorityService, DEFAULT_MAX_KV_KEY_BYTES, DEFAULT_MAX_KV_VALUE_BYTES,
-    DEFAULT_MAX_RELAY_BATCH_BLOCKS, DEFAULT_MAX_RELAY_BATCH_BYTES, DEFAULT_MAX_RELAY_TOTAL_BYTES,
-    DEFAULT_PULL_LIMIT, MAX_PULL_LIMIT, MemoryAuthority,
 };
 
 /// Transport-agnostic client-to-**Authority** contract implementing the 13 endpoints of

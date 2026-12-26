@@ -7,15 +7,41 @@ description = "Local-first Document database based on SQLite"
 
 [features]
 default = []
-authority-memory = ["loam-authority/memory"]
+authority-memory = ["dep:serde_json", "dep:sha2"]
+authority-server = [
+    "authority-memory",
+    "dep:axum",
+    "dep:serde",
+    "dep:tokio",
+    "dep:utoipa",
+    "dep:utoipa-axum",
+]
+
+[[bin]]
+name = "loam-authority-server"
+path = "src/bin/loam-authority-server.rs"
+required-features = ["authority-server"]
 
 [dependencies]
+axum = { workspace = true, optional = true }
 loam-authority = { path = "../loam-authority" }
 loam-core = { path = "../loam-core" }
 loam-db = { path = "../loam-db" }
 loam-macros = { path = "../loam-macros" }
 rusqlite.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+utoipa = { workspace = true, optional = true }
+utoipa-axum = { workspace = true, optional = true }
 
 [dev-dependencies]
-loam = { path = ".", features = ["authority-memory"] }
+axum.workspace = true
+http-body-util.workspace = true
+loam = { path = ".", features = ["authority-server"] }
+serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
+tower.workspace = true
