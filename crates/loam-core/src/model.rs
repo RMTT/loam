@@ -898,6 +898,10 @@ impl EventBlock {
                 "cannot encrypt a sliced EventBlock".to_string(),
             ));
         }
+        // TODO: Consolidate into a single pass reusing encoded `doc_op_bytes` and precomputed
+        // `payload_commitment`s; `self.verify()`, `self.to_meta(Some(cipher))`, and the loop below
+        // (`encode_doc_op_bytes` + `seal_doc_payload`) currently encode each `DocOp` and hash its
+        // commitment 3x.
         self.verify()?;
         let meta = self.to_meta(Some(cipher))?;
         let mut ciphertexts = Vec::new();
@@ -1015,6 +1019,9 @@ impl EventBlock {
             hlc_ts: meta.hlc_ts,
             node_id: meta.node_id,
         };
+        // TODO: Remove this redundant `block.verify()`; `meta.verify_full()`/`verify_sliced()` and
+        // `open_doc_payload()` already verified `meta.cid`, commitments, and structural `DocOp`
+        // equivalence, so re-encoding every `DocOp` and re-hashing the Merkle tree wastes CPU.
         block.verify()?;
         Ok(block)
     }
