@@ -398,6 +398,9 @@ impl<'a> LoamAuthority<'a> {
             Some(hlc) => hlc,
             None => self.last_pushed_hlc()?,
         };
+        // TODO: Encrypt directly from stored `_loam_history_log.ops_blob` (which already holds
+        // canonical `(salt, doc_op_bytes)`) into `EncryptedRelayBlock` instead of decoding full
+        // `EventBlock` maps and re-encoding `DocOp`s on push.
         let blocks = load_local_unpushed_blocks_limit(
             &self.db.conn,
             self.db.config().node_id,

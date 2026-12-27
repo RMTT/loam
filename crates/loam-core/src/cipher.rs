@@ -112,6 +112,15 @@ pub trait PayloadCipher: Send + Sync {
         field_name: &str,
         path: &[&MapKey],
     ) -> Result<[u8; 16], CoreError>;
+
+    // TODO: Design note — evaluate per-Document vs. per-`(collection, scope)` encryption:
+    // - Per-Document + batch `encrypt_docs`/`decrypt_docs` (replacing `encrypt_doc`/`decrypt_doc`)
+    //   captures `(collection, scope)` locality, KMS/HSM batching, and parallelism while keeping
+    //   fine-grained Authority Blind CRDT GC, Merkle slicing, and OpenAPI v1 intact.
+    // - Per-`(collection, scope)` encryption yields 1 AEAD/ciphertext per `(collection, scope)`
+    //   slice per EventBlock and smaller Merkle trees (since `SyncFilter` never slices inside a
+    //   scope), at the cost of Blind CRDT GC pinning: 1 live doc pins an uncompacted multi-doc
+    //   slice on the Authority until overwritten or folded by a checkpoint.
 }
 
 /// Generates a fresh 16-byte random salt or `block_nonce` using the OS CSPRNG.
