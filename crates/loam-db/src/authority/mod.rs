@@ -1014,6 +1014,16 @@ pub(super) fn read_horizon_row(
     Ok((Some(version), Some(parsed)))
 }
 
+// TODO: Drop stored `is_stable` flags across `_loam_history_log`, Present Tables (`_loam_flags` /
+// `_loam_deltas`), `DocStamps`/`DocState`/`MapStampNode`, and `_loam_dormant_state`, deriving
+// stability from `hlc_ts <= _loam_meta['stable_horizon_hlc']` instead. This turns `apply_horizon`
+// from an O(N) multi-table sweep into O(1) and lets `<collection>_meta` compare 10-byte BE HLC
+// blobs in SQL with zero UDFs. Edge cases to handle:
+// 1. Preserve `_loam_meta['stable_horizon_hlc']` across `leave()` (clear only on
+//    `leave_and_reset_to_full()`).
+// 2. Quarantine tentative P2P blocks with `hlc_ts <= stable_horizon_hlc` immediately once set
+//    (not only after compaction) so unratified pre-horizon blocks are never treated as stable.
+// 3. Omit `stable_horizon_hlc` when horizon is `Hlc::ZERO` so zero/empty rows are not marked stable.
 fn project_horizon_stability_in_tx(
     conn: &Connection,
     catalog: &CollectionCatalog,
