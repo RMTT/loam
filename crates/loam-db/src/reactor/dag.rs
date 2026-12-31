@@ -68,6 +68,13 @@ struct PendingEntry {
 /// Tracks `MaterializedSet`, `PendingPool`, `MissingCounter`, `ReverseListeners`, and
 /// topologically ordered `ReadyQueue` (`(hlc_ts, cid)`), rehydrated from `_loam_history_log` on
 /// database open.
+// TODO: Replace full in-memory `known_hlcs`, `materialized`, and `rejected_cids` maps with a
+// fixed-size LRU cache backed by SQLite PK lookups against `_loam_history_log(cid)` and
+// `_loam_rejected_log(cid)` (every caller only does point lookups by `Cid` while holding
+// `&Connection`). Keep only `anchored`, `pending_pool`, `reverse_listeners`, and `ready_queue`
+// in RAM, drop the full `_loam_history_log` scan in `ReactorState::load` (using
+// `idx_loam_history_pending` for `is_materialized = 0`), and return `Vec<(Hlc, Cid)>` from
+// `plan_batch` so `commit_materialized_batch` avoids looking up `hlc_ts`.
 #[derive(Debug, Default)]
 pub(crate) struct ReactorState {
     materialized: HashSet<Cid>,
