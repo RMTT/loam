@@ -104,6 +104,13 @@ pub trait PayloadCipher: Send + Sync {
     /// # Errors
     ///
     /// Returns [`CoreError::Crypto`] if key lookup or PRF computation fails.
+    // TODO: Consider removing `hash_map_path` (plus `MapKeyOpMeta` / `MapKeyOpKind` and nested
+    // `parent_hashes` dominance in `BlindCrdtEngine`): it is unused by `Collection + Scope` partial
+    // sync and only supports automatic per-key GC of `MapDelta` chunks. Treat `MapDelta` chunks as
+    // opaque on the Authority and reclaim them via `MapFull` / `Null` overwrite, `DeleteDoc`, or
+    // client-uploaded `CompactedDocCheckpoint` to simplify `PayloadCipher`, codecs, OpenAPI, and
+    // `BlindCrdtEngine` while keeping full map-key confidentiality (trade-off: repeated `MapDelta`
+    // edits to the same key accumulate until folded by a checkpoint or full overwrite).
     fn hash_map_path(
         &self,
         collection: &str,
